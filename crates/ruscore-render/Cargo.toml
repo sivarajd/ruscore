@@ -1,0 +1,9 @@
+[package]
+name = "ruscore-render"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+acorde-render-svg = "3.3"
+ruscore-core = { path = "../ruscore-core" }
+ruscore-layout = { path = "../ruscore-layout" }

@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/ruscore-core",
+  "crates/ruscore-io",
+  "crates/ruscore-layout",
+  "crates/ruscore-render",
+  "crates/ruscore-lilypond",
+  "crates/ruscore-audio",
+  "crates/ruscore-ui",
+  "crates/ruscore",
+]
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+opt-level = 3

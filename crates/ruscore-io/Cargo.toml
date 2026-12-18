@@ -1,0 +1,14 @@
+[package]
+name = "ruscore-io"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+acorde-io = { version = "3.3", features = ["mscz"] }
+ruscore-core = { path = "../ruscore-core" }
+
+[features]
+default = ["musicxml", "midi", "mscz"]
+musicxml = ["acorde-io/musicxml"]
+midi = ["acorde-io/midi"]
+mscz = ["acorde-io/mscz"]

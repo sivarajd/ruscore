@@ -1,0 +1,18 @@
+[package]
+name = "ruscore-ui"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+egui = "0.37"
+eframe = "0.37"
+ruscore-core = { path = "../ruscore-core" }
+ruscore-io = { path = "../ruscore-io" }
+ruscore-layout = { path = "../ruscore-layout" }
+ruscore-render = { path = "../ruscore-render" }
+ruscore-audio = { path = "../ruscore-audio" }
+resvg = "0.44"
+windows = "0.62"
+arboard = "3.7"
+rfd = "0.13"
+ruscore-lilypond = { path = "../ruscore-lilypond" }

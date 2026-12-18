@@ -1,0 +1,12 @@
+[package]
+name = "ruscore"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "ruscore"
+path = "src/main.rs"
+
+[dependencies]
+eframe = "0.37"
+ruscore-ui = { path = "../ruscore-ui" }

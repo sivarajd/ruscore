@@ -1,0 +1,34 @@
+# Cargo
+target/
+Cargo.lock
+
+# IDE / Editor
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Kilo
+.kilo/
+
+# Rust
+rust-analyzer/
+*.rs.bk
+
+# Build artifacts
+*.dll
+*.dylib
+*.so
+*.exe
+*.lib
+
+# Logs
+*.log
+
+# Temporary files
+*.tmp
+*.temp

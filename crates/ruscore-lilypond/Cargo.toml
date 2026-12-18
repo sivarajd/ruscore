@@ -1,0 +1,11 @@
+[package]
+name = "ruscore-lilypond"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ruscore-core = { path = "../ruscore-core" }
+
+[features]
+default = []
+lilypond-cli = []

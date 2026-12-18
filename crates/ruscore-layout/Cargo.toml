@@ -1,0 +1,7 @@
+[package]
+name = "ruscore-layout"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+acorde-layout = "3.3"

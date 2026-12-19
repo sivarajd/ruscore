@@ -1,24 +1,46 @@
-use ruscore_core::{AppScore, Score};
 use ruscore_audio::AudioEngine;
+use ruscore_core::{
+    AddMeasureCmd, AddPartCmd, AddStaffCmd, AppScore, Articulation, Clef, Command, DeleteMeasureCmd,
+    DeletePartCmd, DeleteStaffCmd, Duration, Dynamic, NoteAddr, Score, SetClefCmd,
+    SetKeySignatureCmd, SetTempoCmd, SetTimeSignatureCmd, SetTransposeCmd,
+};
 use ruscore_io::{load_app_score, save_app_score};
-use ruscore_lilypond::to_ly;
-use std::path::Path;
+use ruscore_lilypond::{render_with_lilypond, to_ly};
+use std::path::{Path, PathBuf};
 
-/// Backend owning the score state and dispatching commands.
+pub use ruscore_lilypond::LilypondFormat as LilyPondFormat;
+
+/// Backend owning the score state, audio engine, and command dispatch.
 ///
-/// Called synchronously from the egui update loop.
+/// Tracks `score_revision` so views reliably re-render on every mutation,
+/// undo, redo, load, or new score.
 pub struct Backend {
     app: AppScore,
-    audio: AudioEngine,
+    audio: Option<AudioEngine>,
     dirty: bool,
+    score_revision: u64,
+    current_path: Option<PathBuf>,
+    tempo_multiplier: f32,
+    status_message: Option<(String, bool)>,
 }
 
 impl Backend {
     pub fn new() -> Self {
+        let (audio, status_message) = match AudioEngine::new() {
+            Ok(engine) => (Some(engine), None),
+            Err(e) => (
+                None,
+                Some((format!("Audio unavailable: {e}"), true)),
+            ),
+        };
         Self {
-            app: AppScore::default(),
-            audio: AudioEngine::new().expect("failed to initialize audio engine"),
+            app: AppScore::default_score(),
+            audio,
             dirty: false,
+            score_revision: 1,
+            current_path: None,
+            tempo_multiplier: 1.0,
+            status_message,
         }
     }
 
@@ -26,17 +48,12 @@ impl Backend {
         &self.app
     }
 
-    pub fn app_mut(&mut self) -> &mut AppScore {
-        self.dirty = true;
-        &mut self.app
-    }
-
     pub fn score(&self) -> &Score {
         self.app.score()
     }
 
-    pub fn audio(&self) -> &AudioEngine {
-        &self.audio
+    pub fn audio(&self) -> Option<&AudioEngine> {
+        self.audio.as_ref()
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -47,233 +64,368 @@ impl Backend {
         self.dirty = false;
     }
 
-    pub fn undo(&mut self) {
-        if self.app.can_undo() {
-            let _ = self.app.undo();
-            self.dirty = true;
+    pub fn score_revision(&self) -> u64 {
+        self.score_revision
+    }
+
+    pub fn current_path(&self) -> Option<&Path> {
+        self.current_path.as_deref()
+    }
+
+    pub fn status_message(&self) -> Option<(&str, bool)> {
+        self.status_message
+            .as_ref()
+            .map(|(msg, is_err)| (msg.as_str(), *is_err))
+    }
+
+    pub fn set_status(&mut self, msg: impl Into<String>, is_error: bool) {
+        self.status_message = Some((msg.into(), is_error));
+    }
+
+    pub fn clear_status(&mut self) {
+        self.status_message = None;
+    }
+
+    pub fn tempo_multiplier(&self) -> f32 {
+        self.tempo_multiplier
+    }
+
+    pub fn set_tempo_multiplier(&mut self, mult: f32) {
+        self.tempo_multiplier = mult.clamp(0.5, 2.0);
+    }
+
+    pub fn apply_command(&mut self, cmd: Command) -> bool {
+        match self.app.apply(cmd) {
+            Ok(_) => {
+                self.dirty = true;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                true
+            }
+            Err(e) => {
+                self.set_status(format!("Command failed: {e}"), true);
+                false
+            }
         }
     }
 
-    pub fn redo(&mut self) {
-        if self.app.can_redo() {
-            let _ = self.app.redo();
-            self.dirty = true;
+    pub fn undo(&mut self) -> bool {
+        if !self.app.can_undo() {
+            return false;
+        }
+        match self.app.undo() {
+            Ok(_) => {
+                self.dirty = true;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                self.set_status("Undid last action", false);
+                true
+            }
+            Err(e) => {
+                self.set_status(format!("Undo failed: {e}"), true);
+                false
+            }
+        }
+    }
+
+    pub fn redo(&mut self) -> bool {
+        if !self.app.can_redo() {
+            return false;
+        }
+        match self.app.redo() {
+            Ok(_) => {
+                self.dirty = true;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                self.set_status("Redid action", false);
+                true
+            }
+            Err(e) => {
+                self.set_status(format!("Redo failed: {e}"), true);
+                false
+            }
         }
     }
 
     pub fn new_score(&mut self) {
+        self.stop_audio();
         self.app = AppScore::default_score();
-        // Seed a new score with one part (Treble clef staff) and an empty measure
-        // so the score sheet has something to render.
-        let mut part_cmd = ruscore_core::AddPartCmd::default();
-        part_cmd.name = "Part 1".to_string();
-        part_cmd.short_name = "P1".to_string();
-        part_cmd.clefs = vec!["Treble".to_string()];
-        let _ = self.app_mut().apply(ruscore_core::Command::AddPart(part_cmd));
-        let _ = self.app_mut().apply(ruscore_core::Command::AddStaff(ruscore_core::AddStaffCmd {
-            part_index: 0,
-            clef: ruscore_core::Clef::Treble,
-        }));
-        let _ = self.app_mut().apply(ruscore_core::Command::AddMeasure(
-            ruscore_core::AddMeasureCmd { after_index: 0 },
-        ));
-        self.dirty = true;
+        self.current_path = None;
+        self.dirty = false;
+        self.score_revision = self.score_revision.wrapping_add(1);
+        self.set_status("Created new score (Piano, 4/4, 8 measures)", false);
     }
 
-    pub fn delete_note(&mut self, part: usize, staff: usize, measure: usize, voice: usize, note: usize) {
-        self.app.delete_note(part, staff, measure, voice, note);
-        self.dirty = true;
+    pub fn delete_note(
+        &mut self,
+        part: usize,
+        staff: usize,
+        measure: usize,
+        voice: usize,
+        note: usize,
+    ) -> bool {
+        match self.app.delete_note(part, staff, measure, voice, note) {
+            Ok(_) => {
+                self.dirty = true;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                self.set_status("Deleted note", false);
+                true
+            }
+            Err(e) => {
+                self.set_status(format!("Delete failed: {e}"), true);
+                false
+            }
+        }
     }
 
-    pub fn delete_measure(&mut self, part: usize, staff: usize, measure: usize) {
-        self.app.delete_measure(part, staff, measure);
-        self.dirty = true;
+    pub fn delete_measure(&mut self, part: usize, staff: usize, measure: usize) -> bool {
+        match self.app.delete_measure(part, staff, measure) {
+            Ok(_) => {
+                self.dirty = true;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                self.set_status(format!("Deleted measure {}", measure + 1), false);
+                true
+            }
+            Err(e) => {
+                self.set_status(format!("Delete measure failed: {e}"), true);
+                false
+            }
+        }
     }
 
-    pub fn play_score(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        self.audio.play_score(self.app.score())
+    pub fn set_note_duration(&mut self, addr: &NoteAddr, duration: Duration, dot_count: u8) -> bool {
+        match self.app.set_note_duration(addr, duration, dot_count) {
+            Ok(_) => {
+                self.dirty = true;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                true
+            }
+            Err(e) => {
+                self.set_status(format!("Set duration failed: {e}"), true);
+                false
+            }
+        }
+    }
+
+    pub fn toggle_tie(&mut self, addr: &NoteAddr) -> bool {
+        match self.app.toggle_tie(addr) {
+            Ok(_) => {
+                self.dirty = true;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                true
+            }
+            Err(e) => {
+                self.set_status(format!("Toggle tie failed: {e}"), true);
+                false
+            }
+        }
+    }
+
+    pub fn toggle_articulation(&mut self, addr: &NoteAddr, articulation: Articulation) -> bool {
+        match self.app.toggle_articulation(addr, articulation) {
+            Ok(_) => {
+                self.dirty = true;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                true
+            }
+            Err(e) => {
+                self.set_status(format!("Toggle articulation failed: {e}"), true);
+                false
+            }
+        }
+    }
+
+    pub fn set_dynamic(&mut self, addr: &NoteAddr, dynamic: Option<Dynamic>) -> bool {
+        match self.app.set_dynamic(addr, dynamic) {
+            Ok(_) => {
+                self.dirty = true;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                true
+            }
+            Err(e) => {
+                self.set_status(format!("Set dynamic failed: {e}"), true);
+                false
+            }
+        }
+    }
+
+    pub fn play_score(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let Some(audio) = &self.audio else {
+            let err = "No audio output device available";
+            self.set_status(err, true);
+            return Err(err.into());
+        };
+        if let Err(e) = audio.play_score_with_tempo(self.app.score(), self.tempo_multiplier as f64) {
+            self.set_status(format!("Playback failed: {e}"), true);
+            return Err(e);
+        }
+        self.clear_status();
+        Ok(())
+    }
+
+    pub fn pause_audio(&self) {
+        if let Some(audio) = &self.audio {
+            audio.pause();
+        }
     }
 
     pub fn stop_audio(&self) {
-        self.audio.stop();
+        if let Some(audio) = &self.audio {
+            audio.stop();
+        }
     }
 
     pub fn is_playing(&self) -> bool {
-        self.audio.is_playing()
+        self.audio.as_ref().is_some_and(AudioEngine::is_playing)
     }
 
-    /// Returns the estimated playback position in seconds.
     pub fn get_position_secs(&self) -> f64 {
-        self.audio.get_position_secs()
+        self.audio
+            .as_ref()
+            .map_or(0.0, AudioEngine::get_position_secs)
     }
 
-    /// Load a score from a file path (MSCX/MSCZ/MusicXML/MIDI).
+    pub fn total_duration_secs(&self) -> f64 {
+        self.audio
+            .as_ref()
+            .map_or(0.0, AudioEngine::total_duration_secs)
+    }
+
     pub fn load_score(&mut self, path: &Path) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        self.app = load_app_score(path)?;
-        self.dirty = false;
-        Ok(())
+        self.stop_audio();
+        match load_app_score(path) {
+            Ok(app) => {
+                self.app = app;
+                self.current_path = Some(path.to_path_buf());
+                self.dirty = false;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                self.set_status(
+                    format!(
+                        "Opened {}",
+                        path.file_name().and_then(|n| n.to_str()).unwrap_or("score")
+                    ),
+                    false,
+                );
+                Ok(())
+            }
+            Err(e) => {
+                self.set_status(format!("Failed to open score: {e}"), true);
+                Err(e)
+            }
+        }
     }
 
-    /// Save the current score to a file path (MSCX/MSCZ/MusicXML/MIDI).
-    pub fn save_score(&self, path: &Path) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        save_app_score(&self.app, path)
+    pub fn save_score(&mut self, path: &Path) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        match save_app_score(&self.app, path) {
+            Ok(()) => {
+                self.current_path = Some(path.to_path_buf());
+                self.dirty = false;
+                self.set_status(
+                    format!(
+                        "Saved {}",
+                        path.file_name().and_then(|n| n.to_str()).unwrap_or("score")
+                    ),
+                    false,
+                );
+                Ok(())
+            }
+            Err(e) => {
+                self.set_status(format!("Failed to save score: {e}"), true);
+                Err(e)
+            }
+        }
     }
 
-    /// Export the current score as LilyPond `.ly` text to a file path.
-    pub fn export_lilypond(&self, path: &Path) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    pub fn export_lilypond(
+        &mut self,
+        path: &Path,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let ly = to_ly(self.app.score());
         std::fs::write(path, ly)?;
+        self.set_status(format!("Exported LilyPond to {}", path.display()), false);
         Ok(())
     }
 
-    /// Export the current score and compile it with GNU LilyPond to produce PDF/PS/SVG/MIDI.
-    ///
-    /// Exports to a temporary `.ly` file in the same directory as `output_path`, runs
-    /// `lilypond` on it, and returns the path to the compiled output (e.g. `.pdf`).
-    /// Returns an error if `lilypond` is not installed or fails.
     pub fn compile_lilypond(
-        &self,
+        &mut self,
         output_path: &Path,
         format: LilyPondFormat,
-    ) -> Result<std::path::PathBuf, Box<dyn std::error::Error + Send + Sync>> {
-        // Export to a temporary .ly file next to the output path.
-        let ly_path = output_path.with_extension("ly");
-        self.export_lilypond(&ly_path)?;
-
-        // Determine output format flag.
-        let format_flag = match format {
-            LilyPondFormat::Pdf => "--pdf",
-            LilyPondFormat::Ps => "--ps",
-            LilyPondFormat::Svg => "--svg",
-            LilyPondFormat::Midi => "--midi",
-        };
-
-        // Run lilypond.
-        let output_dir = output_path.parent().unwrap_or(std::path::Path::new("."));
-        let status = std::process::Command::new("lilypond")
-            .arg(format_flag)
-            .arg("--output=")
-            .arg(output_dir.to_string_lossy().as_ref())
-            .arg(&ly_path)
-            .status()?;
-
-        if !status.success() {
-            return Err(format!("lilypond failed with status: {status}").into());
+    ) -> Result<PathBuf, Box<dyn std::error::Error + Send + Sync>> {
+        let ly = to_ly(self.app.score());
+        match render_with_lilypond(&ly, output_path, format) {
+            Ok(out_path) => {
+                self.set_status(format!("Compiled LilyPond: {}", out_path.display()), false);
+                Ok(out_path)
+            }
+            Err(e) => {
+                self.set_status(format!("LilyPond failed: {e}"), true);
+                Err(e)
+            }
         }
-
-        // Determine the output file extension.
-        let out_ext = match format {
-            LilyPondFormat::Pdf => "pdf",
-            LilyPondFormat::Ps => "ps",
-            LilyPondFormat::Svg => "svg",
-            LilyPondFormat::Midi => "midi",
-        };
-
-        let stem = output_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("out");
-        let compiled_path = output_dir.join(format!("{stem}.{out_ext}"));
-
-        Ok(compiled_path)
     }
 
-    /// Set the global time signature (numerator/denominator).
-    pub fn set_time_signature(&mut self, numerator: u8, denominator: u8) {
-        let cmd = ruscore_core::Command::SetTimeSignature(ruscore_core::SetTimeSignatureCmd {
+    pub fn set_time_signature(&mut self, numerator: u8, denominator: u8) -> bool {
+        self.apply_command(Command::SetTimeSignature(SetTimeSignatureCmd {
             numerator,
             denominator,
-        });
-        let _ = self.app_mut().apply(cmd);
+        }))
     }
 
-    /// Set the global key signature (fifths: -7..=7).
-    pub fn set_key_signature(&mut self, fifths: i8) {
-        let cmd = ruscore_core::Command::SetKeySignature(ruscore_core::SetKeySignatureCmd {
-            fifths,
-        });
-        let _ = self.app_mut().apply(cmd);
+    pub fn set_key_signature(&mut self, fifths: i8) -> bool {
+        self.apply_command(Command::SetKeySignature(SetKeySignatureCmd { fifths }))
     }
 
-    /// Set the global tempo (BPM).
-    pub fn set_tempo(&mut self, bpm: u16) {
-        let cmd = ruscore_core::Command::SetTempo(ruscore_core::SetTempoCmd { bpm });
-        let _ = self.app_mut().apply(cmd);
+    pub fn set_tempo(&mut self, bpm: u16) -> bool {
+        self.apply_command(Command::SetTempo(SetTempoCmd { bpm }))
     }
 
-    /// Add a new part with the given name and clefs.
-    pub fn add_part(&mut self, name: &str, short_name: &str, clefs: Vec<String>) {
-        let mut cmd = ruscore_core::AddPartCmd::default();
+    pub fn add_part(&mut self, name: &str, short_name: &str, clefs: Vec<String>) -> bool {
+        let mut cmd = AddPartCmd::default();
         cmd.name = name.to_string();
         cmd.short_name = short_name.to_string();
         cmd.clefs = clefs;
-        let cmd = ruscore_core::Command::AddPart(cmd);
-        let _ = self.app_mut().apply(cmd);
+        self.apply_command(Command::AddPart(cmd))
     }
 
-    /// Delete a part by index.
-    pub fn delete_part(&mut self, part_index: usize) {
-        let cmd = ruscore_core::Command::DeletePart(ruscore_core::DeletePartCmd { part_index });
-        let _ = self.app_mut().apply(cmd);
+    pub fn delete_part(&mut self, part_index: usize) -> bool {
+        self.apply_command(Command::DeletePart(DeletePartCmd { part_index }))
     }
 
-    /// Add a staff to a part with the given clef.
-    pub fn add_staff(&mut self, part_index: usize, clef: ruscore_core::Clef) {
-        let cmd = ruscore_core::Command::AddStaff(ruscore_core::AddStaffCmd {
-            part_index,
-            clef,
-        });
-        let _ = self.app_mut().apply(cmd);
+    pub fn add_staff(&mut self, part_index: usize, clef: Clef) -> bool {
+        self.apply_command(Command::AddStaff(AddStaffCmd { part_index, clef }))
     }
 
-    /// Delete a staff from a part.
-    pub fn delete_staff(&mut self, part_index: usize, staff_index: usize) {
-        let cmd = ruscore_core::Command::DeleteStaff(ruscore_core::DeleteStaffCmd {
+    pub fn delete_staff(&mut self, part_index: usize, staff_index: usize) -> bool {
+        self.apply_command(Command::DeleteStaff(DeleteStaffCmd {
             part_index,
             staff_index,
-        });
-        let _ = self.app_mut().apply(cmd);
+        }))
     }
 
-    /// Add a measure after the given index.
-    pub fn add_measure(&mut self, after_index: usize) {
-        let cmd = ruscore_core::Command::AddMeasure(ruscore_core::AddMeasureCmd {
-            after_index,
-        });
-        let _ = self.app_mut().apply(cmd);
+    pub fn add_measure(&mut self, after_index: usize) -> bool {
+        self.apply_command(Command::AddMeasure(AddMeasureCmd { after_index }))
     }
 
-    /// Delete a measure by index.
-    pub fn delete_measure_by_index(&mut self, measure_index: usize) {
-        let cmd = ruscore_core::Command::DeleteMeasure(ruscore_core::DeleteMeasureCmd {
-            measure_index,
-        });
-        let _ = self.app_mut().apply(cmd);
+    pub fn append_measure(&mut self) -> bool {
+        let count = self.app.score().measure_count();
+        self.add_measure(count.saturating_sub(1))
     }
 
-    /// Set the clef for a staff.
-    pub fn set_clef(&mut self, part_index: usize, staff_index: usize, clef: ruscore_core::Clef) {
-        let cmd = ruscore_core::Command::SetClef(ruscore_core::SetClefCmd {
+    pub fn delete_measure_by_index(&mut self, measure_index: usize) -> bool {
+        self.apply_command(Command::DeleteMeasure(DeleteMeasureCmd { measure_index }))
+    }
+
+    pub fn set_clef(&mut self, part_index: usize, staff_index: usize, clef: Clef) -> bool {
+        self.apply_command(Command::SetClef(SetClefCmd {
             part_index,
             staff_index,
             clef,
-        });
-        let _ = self.app_mut().apply(cmd);
+        }))
     }
 
-    /// Set transposition in semitones for a staff.
-    pub fn set_transpose(
-        &mut self,
-        part_index: usize,
-        staff_index: usize,
-        semitones: i8,
-    ) {
-        let cmd = ruscore_core::Command::SetTranspose(ruscore_core::SetTransposeCmd {
+    pub fn set_transpose(&mut self, part_index: usize, staff_index: usize, semitones: i8) -> bool {
+        self.apply_command(Command::SetTranspose(SetTransposeCmd {
             part_index,
             staff_index,
             semitones,
-        });
-        let _ = self.app_mut().apply(cmd);
+        }))
     }
 }
 
@@ -281,12 +433,4 @@ impl Default for Backend {
     fn default() -> Self {
         Self::new()
     }
-}
-
-/// Output format for LilyPond compilation.
-pub enum LilyPondFormat {
-    Pdf,
-    Ps,
-    Svg,
-    Midi,
 }

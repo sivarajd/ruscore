@@ -1,37 +1,48 @@
-use crate::Backend;
-use egui::{vec2, Color32, RichText, ScrollArea, TextureHandle, TextureOptions, Vec2};
+use crate::fonts;
+use crate::{Backend, Theme};
+use egui::{vec2, Color32, Pos2, Rect, ScrollArea, Sense, Stroke, TextureHandle, TextureOptions, Vec2};
 use ruscore_core::NoteAddr;
 use ruscore_layout::LayoutConfig;
 use ruscore_render::{
-    AddressBounds, compute_layout_for_score, render_svg, render_svg_metadata,
+    compute_layout_for_score, default_sheet_config, render_svg_metadata_with_config,
+    render_svg_with_layout_config, AddressBounds,
 };
 
-/// Score canvas: renders a score with hit-test note selection via render bounds.
+/// Click event emitted when the user clicks inside the score sheet.
+#[derive(Debug, Clone)]
+pub struct ScoreClick {
+    pub svg_pos: Pos2,
+    pub hit: Option<NoteAddr>,
+    pub nearest: Option<NoteAddr>,
+}
+
+/// Score canvas: renders a score SVG via resvg into a reusable egui texture.
 ///
-/// SVG is rasterized via resvg 0.44 into an egui texture for display.
-/// Supports note placement on staff click (Phase 5, item 19).
+/// Automatically re-renders whenever `backend.score_revision()` advances.
 pub struct ScoreView {
     /// Zoom factor (1.0 = 100%).
     pub zoom: f32,
-    /// Pan offset in screen pixels.
+    /// Pan offset in screen pixels (kept for compatibility).
     pub pan_offset: Vec2,
     /// Currently selected note address.
     pub selected: Option<NoteAddr>,
-    /// Last rendered SVG text (for debugging/fallback).
+    /// Last rendered SVG text.
     svg_text: String,
-    /// Last rendered SVG dimensions.
+    /// Last rendered SVG logical size.
     svg_size: Vec2,
     /// Hit-test bounds for the current render.
     address_bounds: Vec<AddressBounds>,
-    /// Whether we need to re-render (score changed).
+    /// Backend score revision reflected in the current texture.
+    rendered_revision: u64,
+    /// Manual dirty flag.
     dirty: bool,
-    /// egui texture handle of the rasterized score image.
+    /// Reusable egui texture handle for the rasterized SVG.
     rasterized_texture: Option<TextureHandle>,
-    /// Rasterized image dimensions.
+    /// Rasterized image pixel size.
     rasterized_size: Vec2,
-    /// Last click position in SVG coordinates (for note placement).
-    click_svg_pos: Option<egui::Pos2>,
-    /// Nearest address bound at last click (staff/measure/voice for placement).
+    /// Last click event pending consumption by `EditorPage`.
+    pending_click: Option<ScoreClick>,
+    /// Nearest note address from most recent click.
     click_addr: Option<NoteAddr>,
 }
 
@@ -44,10 +55,11 @@ impl Default for ScoreView {
             svg_text: String::new(),
             svg_size: Vec2::ZERO,
             address_bounds: Vec::new(),
+            rendered_revision: 0,
             dirty: true,
             rasterized_texture: None,
             rasterized_size: Vec2::ZERO,
-            click_svg_pos: None,
+            pending_click: None,
             click_addr: None,
         }
     }
@@ -58,42 +70,107 @@ impl ScoreView {
         Self::default()
     }
 
-    /// Render the score view into the given egui UI area.
-    pub fn ui(&mut self, ui: &mut egui::Ui, backend: &mut Backend) {
-        let score = backend.score();
-
-        // Re-render if dirty or if not yet rendered.
-        if self.dirty {
-            match self.render_score(score, ui.ctx()) {
-                Ok(()) => self.dirty = false,
+    pub fn ui(&mut self, ui: &mut egui::Ui, backend: &Backend) {
+        let rev = backend.score_revision();
+        if self.dirty || self.rendered_revision != rev {
+            match self.render_score(backend.score(), ui.ctx()) {
+                Ok(()) => {
+                    self.dirty = false;
+                    self.rendered_revision = rev;
+                }
                 Err(e) => {
-                    ui.label(format!("Render error: {e}"));
+                    ui.colored_label(Theme::ERROR_TEXT, format!("Render error: {e}"));
                     return;
                 }
             }
         }
 
-        // Display the rasterized SVG image (if available).
-        if let Some(tex_handle) = &self.rasterized_texture {
-            ui.add(egui::Image::new(tex_handle).max_size(self.rasterized_size * self.zoom));
-        } else {
-            ScrollArea::both().show(ui, |ui| {
-                ui.label(RichText::new(format!(
-                    "SVG bounds: {} notes",
-                    self.address_bounds.len()
-                ))
-                .color(Color32::WHITE));
-                if !self.svg_text.is_empty() {
-                    ui.label(RichText::new(&self.svg_text).color(Color32::WHITE));
-                }
-            });
-        }
+        let mut clicked_svg_pos: Option<Pos2> = None;
 
-        // Handle click-to-select notes using address bounds.
-        let response = ui.response();
-        if response.clicked_by(egui::PointerButton::Primary) {
-            let pointer_pos = ui.ctx().pointer_interact_pos().unwrap_or_default();
-            self.handle_hit_test(pointer_pos);
+        // Studio desk background around the white score page.
+        egui::Frame::new()
+            .fill(Theme::CANVAS_BG)
+            .inner_margin(egui::Margin::same(16))
+            .show(ui, |ui| {
+                ScrollArea::both()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.vertical_centered(|ui| {
+                            if let Some(tex) = &self.rasterized_texture {
+                                let display_size = self.rasterized_size * self.zoom;
+                                let frame_resp = egui::Frame::new()
+                                    .fill(Color32::WHITE)
+                                    .stroke(Stroke::new(1.0, Color32::from_gray(180)))
+                                    .show(ui, |ui| {
+                                        let response = ui.add(
+                                            egui::Image::new(tex)
+                                                .fit_to_exact_size(display_size)
+                                                .sense(Sense::click()),
+                                        );
+
+                                        // Draw selection highlight over the selected note's bounds.
+                                        if let Some(sel) = &self.selected {
+                                            if let Some(b) = self.address_bounds.iter().find(|b| {
+                                                b.part == sel.part
+                                                    && b.staff == sel.staff
+                                                    && b.measure == sel.measure
+                                                    && b.voice == sel.voice
+                                                    && b.note == sel.note
+                                            }) {
+                                                let scale_x =
+                                                    display_size.x / self.svg_size.x.max(1.0);
+                                                let scale_y =
+                                                    display_size.y / self.svg_size.y.max(1.0);
+                                                let rect = Rect::from_min_size(
+                                                    Pos2::new(
+                                                        response.rect.min.x + b.x * scale_x - 3.0,
+                                                        response.rect.min.y + b.y * scale_y - 3.0,
+                                                    ),
+                                                    vec2(
+                                                        b.width * scale_x + 6.0,
+                                                        b.height * scale_y + 6.0,
+                                                    ),
+                                                );
+                                                ui.painter().rect(
+                                                    rect,
+                                                    3.0,
+                                                    Color32::from_rgba_unmultiplied(
+                                                        38, 128, 235, 50,
+                                                    ),
+                                                    Stroke::new(1.5, Theme::ACCENT),
+                                                    egui::StrokeKind::Outside,
+                                                );
+                                            }
+                                        }
+
+                                        if response.clicked() {
+                                            if let Some(pointer) =
+                                                response.interact_pointer_pos()
+                                            {
+                                                let scale_x =
+                                                    self.svg_size.x.max(1.0) / display_size.x.max(1.0);
+                                                let scale_y =
+                                                    self.svg_size.y.max(1.0) / display_size.y.max(1.0);
+                                                clicked_svg_pos = Some(Pos2::new(
+                                                    (pointer.x - response.rect.min.x) * scale_x,
+                                                    (pointer.y - response.rect.min.y) * scale_y,
+                                                ));
+                                            }
+                                        }
+                                    });
+                                let _ = frame_resp;
+                            } else {
+                                ui.label(
+                                    egui::RichText::new("No score rendered")
+                                        .color(Theme::MUTED_TEXT),
+                                );
+                            }
+                        });
+                    });
+            });
+
+        if let Some(svg_pos) = clicked_svg_pos {
+            self.handle_hit_test(svg_pos);
         }
     }
 
@@ -102,112 +179,133 @@ impl ScoreView {
         score: &ruscore_core::Score,
         ctx: &egui::Context,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let layout = compute_layout_for_score(score, &LayoutConfig::default());
-        let svg = render_svg(score)?;
-        let metadata = render_svg_metadata(score, &layout)?;
+        let config = default_sheet_config();
+        let layout = compute_layout_for_score(
+            score,
+            &LayoutConfig {
+                measures_per_row: config.measures_per_system,
+                ..Default::default()
+            },
+        );
+        let svg = render_svg_with_layout_config(score, &layout, &config)?;
+        let metadata = render_svg_metadata_with_config(score, &layout, &config)?;
 
         self.svg_text = svg.clone();
         self.svg_size = vec2(metadata.width.max(1.0), metadata.height.max(1.0));
         self.address_bounds = metadata.address_bounds;
 
-        // Rasterize SVG using resvg 0.44.
-        // Parse SVG string into usvg::Tree, render to tiny_skia Pixmap, upload as egui texture.
-        let tree = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default())?;
-        let size = tree.size().to_int_size();
-        let width = size.width() as u32;
-        let height = size.height() as u32;
-        let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height).ok_or("Pixmap creation failed")?;
-        // Fill the pixmap with white first: the SVG background is transparent, so
-        // without an opaque backing the dark UI shows through and the black staff
-        // lines become almost invisible in dark themes.
+        // Rasterize at 2x scale using the embedded Leland SMuFL font.
+        let supersample = 2.0_f32;
+        let tree = resvg::usvg::Tree::from_str(&svg, &fonts::usvg_options())?;
+        let base_size = tree.size();
+        let logical_w = base_size.width().max(1.0);
+        let logical_h = base_size.height().max(1.0);
+        let px_w = (logical_w * supersample).ceil().max(1.0) as u32;
+        let px_h = (logical_h * supersample).ceil().max(1.0) as u32;
+        let mut pixmap =
+            resvg::tiny_skia::Pixmap::new(px_w, px_h).ok_or("Pixmap creation failed")?;
+        // Fill opaque white backing so transparent SVG renders crisply over dark UI.
         pixmap.fill(resvg::tiny_skia::Color::from_rgba8(255, 255, 255, 255));
         resvg::render(
             &tree,
-            resvg::tiny_skia::Transform::default(),
+            resvg::tiny_skia::Transform::from_scale(supersample, supersample),
             &mut pixmap.as_mut(),
         );
 
-        // Pixmap data is BGRA, premultiplied alpha. Convert to RGBA unmultiplied for egui.
-        let rgba_bytes: Vec<u8> = pixmap.data().to_vec();
+        // tiny_skia stores RGBA premultiplied; since the backing is opaque white, alpha is 255.
+        let img = egui::ColorImage::from_rgba_unmultiplied(
+            [px_w as usize, px_h as usize],
+            pixmap.data(),
+        );
 
-        let img = egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], &rgba_bytes);
-        let tex_handle = ctx.load_texture("svg_rasterized", img, TextureOptions::default());
-
-        self.rasterized_texture = Some(tex_handle);
-        self.rasterized_size = vec2(width as f32, height as f32);
+        if let Some(handle) = &mut self.rasterized_texture {
+            handle.set(img, TextureOptions::LINEAR);
+        } else {
+            self.rasterized_texture =
+                Some(ctx.load_texture("svg_rasterized", img, TextureOptions::LINEAR));
+        }
+        // Display at logical SVG size so staff proportions match MuseScore (~44px staves).
+        self.rasterized_size = vec2(logical_w, logical_h);
 
         Ok(())
     }
 
-    fn handle_hit_test(&mut self, pointer_pos: egui::Pos2) {
-        // Convert pointer position to SVG coordinates (account for pan + zoom).
-        let svg_x = (pointer_pos.x - self.pan_offset.x) / self.zoom;
-        let svg_y = (pointer_pos.y - self.pan_offset.y) / self.zoom;
+    fn handle_hit_test(&mut self, svg_pos: Pos2) {
+        let hit = self
+            .address_bounds
+            .iter()
+            .find(|b| {
+                svg_pos.x >= b.x
+                    && svg_pos.x <= b.x + b.width
+                    && svg_pos.y >= b.y
+                    && svg_pos.y <= b.y + b.height
+            })
+            .map(|b| NoteAddr {
+                part: b.part,
+                staff: b.staff,
+                measure: b.measure,
+                voice: b.voice,
+                note: b.note,
+            });
 
-        self.click_svg_pos = Some(egui::Pos2::new(svg_x, svg_y));
+        let nearest = hit.clone().or_else(|| {
+            self.address_bounds
+                .iter()
+                .map(|b| {
+                    let cx = b.x + b.width / 2.0;
+                    let cy = b.y + b.height / 2.0;
+                    let dist = ((svg_pos.x - cx).powi(2) + (svg_pos.y - cy).powi(2)).sqrt();
+                    (
+                        dist,
+                        NoteAddr {
+                            part: b.part,
+                            staff: b.staff,
+                            measure: b.measure,
+                            voice: b.voice,
+                            note: b.note,
+                        },
+                    )
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, addr)| addr)
+        });
 
-        // Find the address bound that contains this point (for selection).
-        let mut hit: Option<NoteAddr> = None;
-        for bounds in &self.address_bounds {
-            if svg_x >= bounds.x
-                && svg_x <= bounds.x + bounds.width
-                && svg_y >= bounds.y
-                && svg_y <= bounds.y + bounds.height
-            {
-                hit = Some(NoteAddr {
-                    part: bounds.part,
-                    staff: bounds.staff,
-                    measure: bounds.measure,
-                    voice: bounds.voice,
-                    note: bounds.note,
-                });
-                break;
-            }
-        }
-
-        // If nothing directly hit, find nearest bound by center distance (for placement).
-        if hit.is_none() {
-            let mut nearest: Option<(f32, NoteAddr)> = None;
-            for bounds in &self.address_bounds {
-                let cx = bounds.x + bounds.width / 2.0;
-                let cy = bounds.y + bounds.height / 2.0;
-                let dist = ((svg_x - cx).powi(2) + (svg_y - cy).powi(2)).sqrt();
-                match nearest {
-                    Some((d, _)) if dist >= d => {}
-                    _ => nearest = Some((dist, NoteAddr {
-                        part: bounds.part,
-                        staff: bounds.staff,
-                        measure: bounds.measure,
-                        voice: bounds.voice,
-                        note: bounds.note,
-                    })),
-                }
-            }
-            self.click_addr = nearest.map(|(_, a)| a);
-        } else {
-            self.click_addr = hit.clone();
-        }
-
-        self.selected = hit;
+        self.click_addr = nearest.clone();
+        self.selected = hit.clone();
+        self.pending_click = Some(ScoreClick {
+            svg_pos,
+            hit,
+            nearest,
+        });
     }
 
-    /// Returns the last click position in SVG coordinates, if any.
-    pub fn click_svg_pos(&self) -> Option<egui::Pos2> {
-        self.click_svg_pos
+    pub fn take_click(&mut self) -> Option<ScoreClick> {
+        self.pending_click.take()
     }
 
-    /// Returns the nearest address bound at last click (staff/measure/voice for placement).
+    pub fn clear_selection(&mut self) {
+        self.selected = None;
+        self.click_addr = None;
+        self.pending_click = None;
+    }
+
     pub fn click_addr(&self) -> Option<NoteAddr> {
         self.click_addr.clone()
     }
 
-    /// Returns the rendered SVG size.
     pub fn svg_size(&self) -> Vec2 {
         self.svg_size
     }
 
-    /// Mark the view as dirty so it re-renders on the next frame.
     pub fn mark_dirty(&mut self) {
         self.dirty = true;
+    }
+
+    pub fn adjust_zoom(&mut self, delta: f32) {
+        self.zoom = (self.zoom + delta).clamp(0.4, 3.0);
+    }
+
+    pub fn reset_zoom(&mut self) {
+        self.zoom = 1.0;
     }
 }

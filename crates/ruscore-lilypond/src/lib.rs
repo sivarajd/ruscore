@@ -2,8 +2,8 @@ use ruscore_core::Score;
 
 /// Convert a score to LilyPond `.ly` text.
 ///
-/// Produces human-readable LilyPond source that can be processed by
-/// GNU LilyPond to produce PDF, PS, SVG, or MIDI output.
+/// Produces valid LilyPond absolute-pitch source that can be compiled by
+/// GNU LilyPond to PDF, PS, SVG, PNG, or MIDI output.
 pub fn to_ly(score: &Score) -> String {
     let mut out = String::new();
     out.push_str("\\version \"2.26.0\"\n\n");
@@ -18,71 +18,142 @@ pub fn to_ly(score: &Score) -> String {
 
     out.push_str("\\header {\n");
     out.push_str("  tagline = ##f\n");
-    out.push_str(&format!("  title = \"{}\"\n", escape_ly(&score.metadata.title)));
-    out.push_str(&format!("  composer = \"{}\"\n", escape_ly(&score.metadata.composer)));
+    out.push_str(&format!(
+        "  title = \"{}\"\n",
+        escape_ly(&score.metadata.title)
+    ));
+    out.push_str(&format!(
+        "  composer = \"{}\"\n",
+        escape_ly(&score.metadata.composer)
+    ));
     out.push_str("}\n\n");
 
-    for (i, part) in score.parts.iter().enumerate() {
-        out.push_str(&format!("\n%% Part {}\n", i + 1));
-        out.push_str("\\new Staff \\with {\n");
-        out.push_str(&format!("  instrumentName = \"{}\"\n", escape_ly(&part.name)));
-        out.push_str("} {\n");
+    out.push_str("\\score {\n  <<\n");
 
-        for staff in &part.staves {
-            out.push_str(&format!("  \\clef {}\n", clef_to_ly(&staff.clef)));
-            for measure in &staff.measures {
-                for voice in &measure.voices {
-                    for note in voice {
-                        out.push_str(&format!("  {}\n", note_to_ly(note)));
-                    }
-                }
-            }
+    let ts = &score.settings.time_signature;
+    let ks = &score.settings.key_signature;
+    let tempo_bpm = score.settings.tempo_bpm;
+
+    for (i, part) in score.parts.iter().enumerate() {
+        out.push_str(&format!("    %% Part {}: {}\n", i + 1, part.name));
+        let multi_staff = part.staves.len() > 1;
+        if multi_staff {
+            out.push_str("    \\new StaffGroup \\with {\n");
+            out.push_str(&format!(
+                "      instrumentName = \"{}\"\n",
+                escape_ly(&part.name)
+            ));
+            out.push_str("    } <<\n");
         }
 
-        out.push_str("}\n");
+        for (s_idx, staff) in part.staves.iter().enumerate() {
+            let indent = if multi_staff { "      " } else { "    " };
+            if multi_staff {
+                out.push_str(&format!("{indent}\\new Staff {{\n"));
+            } else {
+                out.push_str(&format!("{indent}\\new Staff \\with {{\n"));
+                out.push_str(&format!(
+                    "{indent}  instrumentName = \"{}\"\n",
+                    escape_ly(&part.name)
+                ));
+                out.push_str(&format!("{indent}}} {{\n"));
+            }
+
+            out.push_str(&format!("{indent}  \\clef {}\n", clef_to_ly(&staff.clef)));
+            out.push_str(&format!(
+                "{indent}  \\key {} \\{}\n",
+                key_tonic_to_ly(ks.fifths, &ks.mode),
+                if ks.mode.eq_ignore_ascii_case("minor") {
+                    "minor"
+                } else {
+                    "major"
+                }
+            ));
+            out.push_str(&format!(
+                "{indent}  \\time {}/{}\n",
+                ts.numerator, ts.denominator
+            ));
+            if i == 0 && s_idx == 0 {
+                out.push_str(&format!("{indent}  \\tempo 4 = {tempo_bpm}\n"));
+            }
+
+            for measure in &staff.measures {
+                let non_empty_voices: Vec<&Vec<ruscore_core::Note>> =
+                    measure.voices.iter().filter(|v| !v.is_empty()).collect();
+                if non_empty_voices.len() <= 1 {
+                    if let Some(voice) = non_empty_voices.first() {
+                        let tokens: Vec<String> = voice.iter().map(note_to_ly).collect();
+                        out.push_str(&format!("{indent}  {} |\n", tokens.join(" ")));
+                    }
+                } else {
+                    let voice_blocks: Vec<String> = non_empty_voices
+                        .iter()
+                        .map(|voice| {
+                            let tokens: Vec<String> = voice.iter().map(note_to_ly).collect();
+                            format!("{{ {} }}", tokens.join(" "))
+                        })
+                        .collect();
+                    out.push_str(&format!(
+                        "{indent}  << {} >> |\n",
+                        voice_blocks.join(" \\\\ ")
+                    ));
+                }
+            }
+
+            out.push_str(&format!("{indent}}}\n"));
+        }
+
+        if multi_staff {
+            out.push_str("    >>\n");
+        }
     }
+
+    out.push_str("  >>\n");
+    out.push_str("  \\layout { }\n");
+    out.push_str("  \\midi { }\n");
+    out.push_str("}\n");
 
     out
 }
 
-/// Render a LilyPond file to PDF/PS/SVG/MIDI using the `lilypond` CLI.
+/// Render a LilyPond file to PDF/PS/SVG/PNG/MIDI using the `lilypond` CLI.
 ///
 /// Requires GNU LilyPond to be installed and available on PATH.
-/// Only available with the `lilypond-cli` feature.
-#[cfg(feature = "lilypond-cli")]
 pub fn render_with_lilypond(
     ly_text: &str,
-    output_dir: &std::path::Path,
+    output_path: &std::path::Path,
     format: LilypondFormat,
 ) -> Result<std::path::PathBuf, Box<dyn std::error::Error + Send + Sync>> {
     use std::process::Command;
 
+    let output_dir = output_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
     std::fs::create_dir_all(output_dir)?;
-    let ly_path = output_dir.join("score.ly");
+
+    let stem = output_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("score");
+    let ly_path = output_dir.join(format!("{stem}.ly"));
     std::fs::write(&ly_path, ly_text)?;
 
-    let mut cmd = Command::new("lilypond");
-    cmd.current_dir(output_dir);
-    match format {
-        LilypondFormat::Pdf => {
-            cmd.arg("--pdf");
-        }
-        LilypondFormat::Png => {
-            cmd.arg("--png");
-        }
-        LilypondFormat::Svg => {
-            cmd.arg("--svg");
-        }
-        LilypondFormat::Midi => {
-            cmd.arg("--midi");
-        }
-        LilypondFormat::Ps => {
-            cmd.arg("--ps");
-        }
-    }
-    cmd.arg(&ly_path);
+    let out_base = output_dir.join(stem);
+    let format_flag = match format {
+        LilypondFormat::Pdf => "--pdf",
+        LilypondFormat::Png => "--png",
+        LilypondFormat::Svg => "--svg",
+        LilypondFormat::Midi => "--midi",
+        LilypondFormat::Ps => "--ps",
+    };
 
-    let status = cmd.status()?;
+    let status = Command::new("lilypond")
+        .arg(format_flag)
+        .arg(format!("--output={}", out_base.to_string_lossy()))
+        .arg(&ly_path)
+        .status()?;
+
     if !status.success() {
         return Err(format!("lilypond failed with status: {status}").into());
     }
@@ -95,7 +166,7 @@ pub fn render_with_lilypond(
         LilypondFormat::Ps => "ps",
     };
 
-    Ok(output_dir.join(format!("score.{ext}")))
+    Ok(output_dir.join(format!("{stem}.{ext}")))
 }
 
 /// LilyPond output formats.
@@ -112,29 +183,77 @@ fn escape_ly(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-fn clef_to_ly(clef: &ruscore_core::Clef) -> String {
+fn clef_to_ly(clef: &ruscore_core::Clef) -> &'static str {
     match clef {
-        ruscore_core::Clef::Treble => "treble".to_string(),
-        ruscore_core::Clef::Bass => "bass".to_string(),
-        ruscore_core::Clef::Alto => "alto".to_string(),
-        ruscore_core::Clef::Tenor => "tenor".to_string(),
-        ruscore_core::Clef::Percussion => "percussion".to_string(),
-        _ => "treble".to_string(),
+        ruscore_core::Clef::Treble => "treble",
+        ruscore_core::Clef::Bass => "bass",
+        ruscore_core::Clef::Alto => "alto",
+        ruscore_core::Clef::Tenor => "tenor",
+        ruscore_core::Clef::Percussion => "percussion",
+        _ => "treble",
+    }
+}
+
+fn key_tonic_to_ly(fifths: i8, mode: &str) -> &'static str {
+    let minor = mode.eq_ignore_ascii_case("minor");
+    if minor {
+        match fifths {
+            -7 => "aes",
+            -6 => "ees",
+            -5 => "bes",
+            -4 => "f",
+            -3 => "c",
+            -2 => "g",
+            -1 => "d",
+            0 => "a",
+            1 => "e",
+            2 => "b",
+            3 => "fis",
+            4 => "cis",
+            5 => "gis",
+            6 => "dis",
+            7 => "ais",
+            _ => "a",
+        }
+    } else {
+        match fifths {
+            -7 => "ces",
+            -6 => "ges",
+            -5 => "des",
+            -4 => "aes",
+            -3 => "ees",
+            -2 => "bes",
+            -1 => "f",
+            0 => "c",
+            1 => "g",
+            2 => "d",
+            3 => "a",
+            4 => "e",
+            5 => "b",
+            6 => "fis",
+            7 => "cis",
+            _ => "c",
+        }
     }
 }
 
 fn note_to_ly(note: &ruscore_core::Note) -> String {
+    let dur = duration_to_ly(&note.duration);
+    let dots = ".".repeat(note.dot_count as usize);
+    let tie = if note.tie_start { "~" } else { "" };
+
     if note.is_rest {
-        format!("r{}", duration_to_ly(&note.duration))
+        format!("r{dur}{dots}")
     } else if note.pitches.len() > 1 {
         let pitches: Vec<String> = note.pitches.iter().map(pitch_to_ly).collect();
-        format!("<{}> {}", pitches.join(" "), duration_to_ly(&note.duration))
+        format!("<{}>{dur}{dots}{tie}", pitches.join(" "))
     } else {
         let pitch = note.pitches.first().map(pitch_to_ly).unwrap_or_default();
-        format!("{}{}", pitch, duration_to_ly(&note.duration))
+        format!("{pitch}{dur}{dots}{tie}")
     }
 }
 
+/// Convert a pitch to valid LilyPond absolute-pitch syntax (e.g. C4 -> `c'`, F#4 -> `fis'`, Bb2 -> `bes,`).
 fn pitch_to_ly(pitch: &ruscore_core::Pitch) -> String {
     let step = match pitch.step {
         ruscore_core::Step::C => "c",
@@ -145,7 +264,6 @@ fn pitch_to_ly(pitch: &ruscore_core::Pitch) -> String {
         ruscore_core::Step::A => "a",
         ruscore_core::Step::B => "b",
     };
-    let octave = pitch.octave;
     let accidental = match pitch.alter {
         0 => "",
         1 => "is",
@@ -154,26 +272,35 @@ fn pitch_to_ly(pitch: &ruscore_core::Pitch) -> String {
         -2 => "eses",
         _ => "",
     };
-    format!("{accidental}{step}{octave}")
+    // In LilyPond absolute notation, c3 is unmarked, c4 is c', c2 is c,.
+    let octave_diff = pitch.octave as i32 - 3;
+    let octave_marks = if octave_diff > 0 {
+        "'".repeat(octave_diff as usize)
+    } else if octave_diff < 0 {
+        ",".repeat((-octave_diff) as usize)
+    } else {
+        String::new()
+    };
+    format!("{step}{accidental}{octave_marks}")
 }
 
-fn duration_to_ly(duration: &ruscore_core::Duration) -> String {
+fn duration_to_ly(duration: &ruscore_core::Duration) -> &'static str {
     match duration {
-        ruscore_core::Duration::Whole => "1".to_string(),
-        ruscore_core::Duration::Half => "2".to_string(),
-        ruscore_core::Duration::Quarter => "4".to_string(),
-        ruscore_core::Duration::Eighth => "8".to_string(),
-        ruscore_core::Duration::Sixteenth => "16".to_string(),
-        ruscore_core::Duration::ThirtySecond => "32".to_string(),
-        ruscore_core::Duration::SixtyFourth => "64".to_string(),
-        _ => "4".to_string(),
+        ruscore_core::Duration::Whole => "1",
+        ruscore_core::Duration::Half => "2",
+        ruscore_core::Duration::Quarter => "4",
+        ruscore_core::Duration::Eighth => "8",
+        ruscore_core::Duration::Sixteenth => "16",
+        ruscore_core::Duration::ThirtySecond => "32",
+        ruscore_core::Duration::SixtyFourth => "64",
+        _ => "4",
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ruscore_core::{Score, Note, Pitch, Step, Duration, Clef, Staff, Measure, Part};
+    use ruscore_core::{Clef, Duration, Measure, Note, Part, Pitch, Score, Staff, Step};
 
     fn score_with_note() -> Score {
         let mut score = Score::new("Test Score", 120, 4, 4, 0, 1);
@@ -181,13 +308,18 @@ mod tests {
         let mut staff = Staff::new(Clef::Treble);
         let mut measure = Measure::default();
         let note = Note::new(
-            Pitch { step: Step::C, octave: 4, alter: 0, microtone_cents: 0 },
+            Pitch {
+                step: Step::C,
+                octave: 4,
+                alter: 0,
+                microtone_cents: 0,
+            },
             Duration::Quarter,
         );
         measure.voices[0].push(note);
         staff.measures.push(measure);
         part.staves.push(staff);
-        score.parts.push(part);
+        score.parts = vec![part];
         score
     }
 
@@ -197,12 +329,16 @@ mod tests {
         assert!(ly.contains("\\version \"2.26.0\""));
         assert!(ly.contains("\\paper"));
         assert!(ly.contains("\\header"));
+        assert!(ly.contains("\\score"));
+        assert!(ly.contains("\\time 4/4"));
+        assert!(ly.contains("\\key c \\major"));
+        assert!(ly.contains("\\tempo 4 = 120"));
     }
 
     #[test]
-    fn to_ly_includes_note() {
+    fn to_ly_includes_valid_absolute_note() {
         let ly = to_ly(&score_with_note());
-        assert!(ly.contains("c4"));
+        assert!(ly.contains("c'4"), "expected c'4 in:\n{ly}");
         assert!(ly.contains("Piano"));
         assert!(ly.contains("treble"));
     }
@@ -210,20 +346,62 @@ mod tests {
     #[test]
     fn to_ly_rest_note() {
         let mut score = Score::new("Test", 120, 4, 4, 0, 1);
-        let mut part = Part::new("Piano", "Pno.");
-        let mut staff = Staff::new(Clef::Treble);
-        let mut measure = Measure::default();
-        let mut rest_note = Note::new(
-            Pitch { step: Step::C, octave: 4, alter: 0, microtone_cents: 0 },
-            Duration::Half,
-        );
-        rest_note.is_rest = true;
-        rest_note.pitches.clear();
-        measure.voices[0].push(rest_note);
-        staff.measures.push(measure);
-        part.staves.push(staff);
-        score.parts.push(part);
+        let mut rest_note = Note::rest(Duration::Half);
+        rest_note.dot_count = 1;
+        score.parts[0].staves[0].measures[0].voices[0] = vec![rest_note];
         let ly = to_ly(&score);
-        assert!(ly.contains("r2"));
+        assert!(ly.contains("r2."), "expected r2. in:\n{ly}");
+    }
+
+    #[test]
+    fn pitch_accidental_and_octave_syntax() {
+        assert_eq!(
+            pitch_to_ly(&Pitch {
+                step: Step::F,
+                octave: 4,
+                alter: 1,
+                microtone_cents: 0
+            }),
+            "fis'"
+        );
+        assert_eq!(
+            pitch_to_ly(&Pitch {
+                step: Step::B,
+                octave: 2,
+                alter: -1,
+                microtone_cents: 0
+            }),
+            "bes,"
+        );
+        assert_eq!(
+            pitch_to_ly(&Pitch {
+                step: Step::C,
+                octave: 3,
+                alter: 0,
+                microtone_cents: 0
+            }),
+            "c"
+        );
+    }
+
+    #[test]
+    fn chord_and_tie_formatting() {
+        let mut note = Note::new(
+            Pitch {
+                step: Step::C,
+                octave: 4,
+                alter: 0,
+                microtone_cents: 0,
+            },
+            Duration::Quarter,
+        );
+        note.pitches.push(Pitch {
+            step: Step::E,
+            octave: 4,
+            alter: 0,
+            microtone_cents: 0,
+        });
+        note.tie_start = true;
+        assert_eq!(note_to_ly(&note), "<c' e'>4~");
     }
 }

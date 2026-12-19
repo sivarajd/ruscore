@@ -11,7 +11,7 @@ const CHANNELS: u16 = 1;
 
 /// Audio playback engine backed by rodio.
 ///
-/// Handles play/stop/seek/tempo for score playback.
+/// Handles play/pause/stop/volume/tempo-multiplier for score playback.
 pub struct AudioEngine {
     _stream: OutputStream,
     sink: Sink,
@@ -22,6 +22,8 @@ struct PlaybackState {
     playing: bool,
     volume: f32,
     start_time: Option<Instant>,
+    paused_offset_secs: f64,
+    total_duration_secs: f64,
 }
 
 impl AudioEngine {
@@ -36,6 +38,8 @@ impl AudioEngine {
                 playing: false,
                 volume: 1.0,
                 start_time: None,
+                paused_offset_secs: 0.0,
+                total_duration_secs: 0.0,
             })),
         })
     }
@@ -46,21 +50,41 @@ impl AudioEngine {
         let file = File::open(path)?;
         let reader = BufReader::new(file);
         let source = Decoder::new(reader)?;
+        let dur = source.total_duration().map_or(0.0, |d| d.as_secs_f64());
         self.sink.append(source);
         self.sink.play();
-        self.state.lock().unwrap().playing = true;
+        let mut state = self.state.lock().unwrap();
+        state.playing = true;
+        state.paused_offset_secs = 0.0;
+        state.total_duration_secs = dur;
+        state.start_time = Some(Instant::now());
         Ok(())
     }
 
     /// Play a score by synthesizing sine-wave tones from its playback events.
     pub fn play_score(&self, score: &Score) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.play_score_with_tempo(score, 1.0)
+    }
+
+    /// Play a score with a tempo multiplier (1.0 = written tempo).
+    pub fn play_score_with_tempo(
+        &self,
+        score: &Score,
+        tempo_multiplier: f64,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         self.sink.stop();
-        let events = to_playback_events(score, &PlaybackOptions::default());
+        let mut options = PlaybackOptions::default();
+        options.tempo_multiplier = tempo_multiplier.clamp(0.25, 4.0);
+        let events = to_playback_events(score, &options);
         let source = PlaybackSource::new(events);
+        let total_secs = source.total_duration().map_or(0.0, |d| d.as_secs_f64());
+        self.sink.set_volume(self.state.lock().unwrap().volume);
         self.sink.append(source);
         self.sink.play();
         let mut state = self.state.lock().unwrap();
-        state.playing = true;
+        state.playing = total_secs > 0.0;
+        state.paused_offset_secs = 0.0;
+        state.total_duration_secs = total_secs;
         state.start_time = Some(Instant::now());
         Ok(())
     }
@@ -70,31 +94,69 @@ impl AudioEngine {
         let mut state = self.state.lock().unwrap();
         state.playing = false;
         state.start_time = None;
+        state.paused_offset_secs = 0.0;
     }
 
     pub fn pause(&self) {
-        self.sink.pause();
         let mut state = self.state.lock().unwrap();
-        state.playing = false;
+        if state.playing {
+            if let Some(start) = state.start_time.take() {
+                state.paused_offset_secs += start.elapsed().as_secs_f64();
+            }
+            state.playing = false;
+            self.sink.pause();
+        }
+    }
+
+    pub fn resume(&self) {
+        let mut state = self.state.lock().unwrap();
+        if !state.playing && !self.sink.empty() {
+            state.playing = true;
+            state.start_time = Some(Instant::now());
+            self.sink.play();
+        }
     }
 
     pub fn set_volume(&self, volume: f32) {
-        self.sink.set_volume(volume);
-        self.state.lock().unwrap().volume = volume;
+        let v = volume.clamp(0.0, 2.0);
+        self.sink.set_volume(v);
+        self.state.lock().unwrap().volume = v;
+    }
+
+    pub fn volume(&self) -> f32 {
+        self.state.lock().unwrap().volume
     }
 
     pub fn is_playing(&self) -> bool {
-        self.state.lock().unwrap().playing
+        let mut state = self.state.lock().unwrap();
+        if state.playing && self.sink.empty() {
+            state.playing = false;
+            state.start_time = None;
+            state.paused_offset_secs = 0.0;
+        }
+        state.playing
     }
 
     /// Returns the estimated playback position in seconds.
     pub fn get_position_secs(&self) -> f64 {
-        let state = self.state.lock().unwrap();
-        if let Some(start) = state.start_time {
-            start.elapsed().as_secs_f64()
-        } else {
-            0.0
+        let mut state = self.state.lock().unwrap();
+        if state.playing && self.sink.empty() {
+            state.playing = false;
+            state.start_time = None;
+            state.paused_offset_secs = 0.0;
+            return 0.0;
         }
+        let pos = state.paused_offset_secs
+            + state.start_time.map_or(0.0, |s| s.elapsed().as_secs_f64());
+        if state.total_duration_secs > 0.0 {
+            pos.min(state.total_duration_secs)
+        } else {
+            pos
+        }
+    }
+
+    pub fn total_duration_secs(&self) -> f64 {
+        self.state.lock().unwrap().total_duration_secs
     }
 
     pub fn set_position_secs(&self, _secs: f64) {
@@ -107,35 +169,71 @@ impl AudioEngine {
     }
 }
 
-impl Default for AudioEngine {
-    fn default() -> Self {
-        Self::new().expect("failed to initialize audio engine")
-    }
+/// Precomputed voice data for O(active) per-sample synthesis.
+struct ScheduledEvent {
+    start_sample: u64,
+    end_sample: u64,
+    phase_inc: f64,
+    gain: f32,
 }
 
-/// A rodio `Source` that synthesizes sine-wave tones from a list of
-/// [`PlaybackEvent`]s. Each event generates a sine wave at `pitch_midi`
-/// for `duration_secs`, starting at `time_secs`.
+struct ActiveEvent {
+    start_sample: u64,
+    end_sample: u64,
+    phase: f64,
+    phase_inc: f64,
+    gain: f32,
+}
+
+/// A rodio `Source` that synthesizes sine-wave tones from a list of [`PlaybackEvent`]s.
 struct PlaybackSource {
-    events: Vec<PlaybackEvent>,
+    pending: Vec<ScheduledEvent>,
+    next_pending: usize,
+    active: Vec<ActiveEvent>,
     sample_rate: u32,
     current_sample: u64,
     total_samples: u64,
+    attack_release_samples: u64,
 }
 
 impl PlaybackSource {
     fn new(events: Vec<PlaybackEvent>) -> Self {
-        let total_samples = (events
+        let sr = SAMPLE_RATE as f64;
+        let mut pending: Vec<ScheduledEvent> = events
+            .into_iter()
+            .filter_map(|e| {
+                let start = (e.time_secs.max(0.0) * sr).round() as u64;
+                let end = ((e.time_secs + e.duration_secs).max(0.0) * sr).ceil() as u64;
+                if end <= start {
+                    return None;
+                }
+                let freq = Self::midi_to_freq(e.pitch_midi) as f64;
+                Some(ScheduledEvent {
+                    start_sample: start,
+                    end_sample: end,
+                    phase_inc: 2.0 * std::f64::consts::PI * freq / sr,
+                    gain: (e.velocity as f32 / 127.0) * 0.3,
+                })
+            })
+            .collect();
+
+        pending.sort_by_key(|e| e.start_sample);
+
+        let total_samples = pending
             .iter()
-            .map(|e| (e.time_secs + e.duration_secs) * SAMPLE_RATE as f64)
-            .fold(0.0f64, f64::max)
-            .ceil() as u64)
+            .map(|e| e.end_sample)
+            .max()
+            .unwrap_or(0)
             .max(1);
+
         Self {
-            events,
+            pending,
+            next_pending: 0,
+            active: Vec::new(),
             sample_rate: SAMPLE_RATE,
             current_sample: 0,
             total_samples,
+            attack_release_samples: (0.01 * sr) as u64,
         }
     }
 
@@ -153,30 +251,39 @@ impl Iterator for PlaybackSource {
             return None;
         }
 
-        let time_secs = self.current_sample as f64 / self.sample_rate as f64;
-        let mut sample: f32 = 0.0;
+        let now = self.current_sample;
 
-        for event in &self.events {
-            let start = event.time_secs;
-            let end = start + event.duration_secs;
-            if time_secs >= start && time_secs < end {
-                // Apply a simple envelope (attack/release) to avoid clicks.
-                let env: f32 = if time_secs - start < 0.01 {
-                    ((time_secs - start) / 0.01) as f32
-                } else if end - time_secs < 0.01 {
-                    ((end - time_secs) / 0.01) as f32
-                } else {
-                    1.0
-                };
-                let freq = Self::midi_to_freq(event.pitch_midi);
-                let velocity = event.velocity as f32 / 127.0_f32;
-                let phase = 2.0_f32 * std::f32::consts::PI * freq * time_secs as f32;
-                sample += (phase.sin() * velocity * env * 0.3_f32).clamp(-1.0, 1.0);
+        while let Some(ev) = self.pending.get(self.next_pending) {
+            if ev.start_sample > now {
+                break;
             }
+            self.active.push(ActiveEvent {
+                start_sample: ev.start_sample,
+                end_sample: ev.end_sample,
+                phase: 0.0,
+                phase_inc: ev.phase_inc,
+                gain: ev.gain,
+            });
+            self.next_pending += 1;
         }
 
+        let mut sample: f32 = 0.0;
+        let ramp = self.attack_release_samples.max(1) as f32;
+
+        self.active.retain_mut(|ev| {
+            if now >= ev.end_sample {
+                return false;
+            }
+            let elapsed = (now - ev.start_sample) as f32;
+            let remaining = (ev.end_sample - now) as f32;
+            let env = (elapsed / ramp).min(remaining / ramp).min(1.0);
+            sample += (ev.phase.sin() as f32) * ev.gain * env;
+            ev.phase += ev.phase_inc;
+            true
+        });
+
         self.current_sample += 1;
-        Some(sample)
+        Some(sample.clamp(-1.0, 1.0))
     }
 }
 
@@ -203,7 +310,10 @@ impl Source for PlaybackSource {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ruscore_core::{to_playback_events, PlaybackOptions, Score, Note, Pitch, Step, Duration, Clef, Staff, Measure, Part};
+    use ruscore_core::{
+        to_playback_events, Clef, Duration, Measure, Note, Part, Pitch, PlaybackOptions, Score,
+        Staff, Step,
+    };
 
     fn score_with_notes() -> Score {
         let mut score = Score::new("Test", 120, 4, 4, 0, 1);
@@ -211,18 +321,28 @@ mod tests {
         let mut staff = Staff::new(Clef::Treble);
         let mut measure = Measure::default();
         let note1 = Note::new(
-            Pitch { step: Step::C, octave: 4, alter: 0, microtone_cents: 0 },
+            Pitch {
+                step: Step::C,
+                octave: 4,
+                alter: 0,
+                microtone_cents: 0,
+            },
             Duration::Quarter,
         );
         let note2 = Note::new(
-            Pitch { step: Step::E, octave: 4, alter: 0, microtone_cents: 0 },
+            Pitch {
+                step: Step::E,
+                octave: 4,
+                alter: 0,
+                microtone_cents: 0,
+            },
             Duration::Quarter,
         );
         measure.voices[0].push(note1);
         measure.voices[0].push(note2);
         staff.measures.push(measure);
         part.staves.push(staff);
-        score.parts.push(part);
+        score.parts = vec![part];
         score
     }
 
@@ -230,17 +350,13 @@ mod tests {
     fn compute_playback_events_returns_events() {
         let score = score_with_notes();
         let events = to_playback_events(&score, &PlaybackOptions::default());
-        assert!(!events.is_empty());
-        // Should have one event per pitch (2 notes = 2 events)
         assert_eq!(events.len(), 2);
     }
 
     #[test]
     fn midi_to_freq_converts_correctly() {
-        // A4 = 69 = 440 Hz
         let freq_a4 = PlaybackSource::midi_to_freq(69);
         assert!((freq_a4 - 440.0).abs() < 0.01);
-        // C4 = 60 should be lower than A4
         let freq_c4 = PlaybackSource::midi_to_freq(60);
         assert!(freq_c4 < freq_a4);
     }
@@ -252,7 +368,6 @@ mod tests {
         let source = PlaybackSource::new(events);
         let samples: Vec<f32> = source.take(100).collect();
         assert_eq!(samples.len(), 100);
-        // Should not all be zero (some notes should be sounding)
         assert!(samples.iter().any(|s| *s != 0.0));
     }
 
@@ -268,9 +383,9 @@ mod tests {
     #[test]
     fn audio_engine_compute_playback_events() {
         let score = score_with_notes();
-        let engine = AudioEngine::new().unwrap();
         let events = AudioEngine::compute_playback_events(&score);
         assert!(!events.is_empty());
-        let _ = engine;
+        // Only exercise device construction when an output device is available.
+        if let Ok(_engine) = AudioEngine::new() {}
     }
 }

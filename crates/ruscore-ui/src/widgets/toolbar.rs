@@ -1,128 +1,292 @@
-use crate::{Backend, LilyPondFormat};
+use crate::icons::{icon_button, icon_text_button, Icon};
+use crate::{Backend, LilyPondFormat, Theme};
 
-/// Toolbar widget (Phase 4, item 16): top toolbar with file ops, undo/redo, view.
-///
-/// Buttons:
-/// - Open (load MSCX/MSCZ/MusicXML via native file dialog)
-/// - Save (save score as MSCZ via native file dialog)
-/// - New Score
-/// - Undo / Redo (enabled based on engine state)
-/// - Back to Start
-///
-/// Returns `true` if the score was modified (new score or file loaded).
+/// Actions requested from the main toolbar.
+#[derive(Default)]
+pub struct ToolbarActions {
+    pub open_editor: bool,
+    pub go_home: bool,
+    pub toggle_palettes: bool,
+    pub toggle_inspector: bool,
+    pub zoom_delta: f32,
+    pub zoom_reset: bool,
+    pub score_replaced: bool,
+}
+
+/// Top MuseScore-style main toolbar with crisp vector icons.
 pub struct Toolbar<'a> {
     backend: &'a mut Backend,
+    show_start: bool,
+    show_palettes: bool,
+    show_inspector: bool,
+    zoom: f32,
 }
 
 impl<'a> Toolbar<'a> {
-    pub fn new(backend: &'a mut Backend) -> Self {
-        Self { backend }
+    pub fn new(
+        backend: &'a mut Backend,
+        show_start: bool,
+        show_palettes: bool,
+        show_inspector: bool,
+        zoom: f32,
+    ) -> Self {
+        Self {
+            backend,
+            show_start,
+            show_palettes,
+            show_inspector,
+            zoom,
+        }
     }
 
-    /// Show the toolbar in the given UI.
-    /// Returns `true` if the score was modified (new score or file loaded).
-    pub fn ui(&mut self, ui: &mut egui::Ui) -> bool {
-        let mut score_changed = false;
+    pub fn ui(&mut self, ui: &mut egui::Ui) -> ToolbarActions {
+        let mut actions = ToolbarActions::default();
 
-        // Open
-        if ui.button("Open").on_hover_text("Open a score (Ctrl+O)").clicked() {
-            if let Some(path) = rfd::FileDialog::new()
-                .add_filter("MuseScore MSCZ", &["mscz"])
-                .add_filter("MuseScore MSCX", &["mscx"])
-                .add_filter("MusicXML", &["xml", "musicxml"])
-                .pick_file()
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+
+            if icon_text_button(ui, Icon::Home, "Home", self.show_start, true, "Start center")
+                .clicked()
             {
-                if let Err(e) = self.backend.load_score(&path) {
-                    eprintln!("Failed to load score: {e}");
-                } else {
-                    score_changed = true;
-                }
+                actions.go_home = true;
             }
-        }
 
-        // Save
-        if ui.button("Save").on_hover_text("Save score (Ctrl+S)").clicked() {
-            if let Some(path) = rfd::FileDialog::new()
-                .add_filter("MuseScore MSCZ", &["mscz"])
-                .add_filter("MuseScore MSCX", &["mscx"])
-                .save_file()
+            ui.separator();
+
+            if icon_text_button(
+                ui,
+                Icon::NewFile,
+                "New",
+                false,
+                true,
+                "New score (Ctrl+N)",
+            )
+            .clicked()
             {
-                if let Err(e) = self.backend.save_score(&path) {
-                    eprintln!("Failed to save score: {e}");
-                }
+                self.backend.new_score();
+                actions.open_editor = true;
+                actions.score_replaced = true;
             }
-        }
 
-        ui.separator();
-
-        // Export LilyPond
-        if ui.button("Export LilyPond").on_hover_text("Export as LilyPond .ly").clicked() {
-            if let Some(path) = rfd::FileDialog::new()
-                .add_filter("LilyPond source", &["ly"])
-                .save_file()
+            if icon_text_button(
+                ui,
+                Icon::OpenFolder,
+                "Open",
+                false,
+                true,
+                "Open score (Ctrl+O)",
+            )
+            .clicked()
+                && Self::open_file_dialog(self.backend)
             {
-                if let Err(e) = self.backend.export_lilypond(&path) {
-                    eprintln!("Failed to export LilyPond: {e}");
-                }
+                actions.open_editor = true;
+                actions.score_replaced = true;
             }
-        }
 
-        ui.separator();
-
-        // Compile LilyPond
-        if ui.button("Compile LilyPond").on_hover_text("Compile with GNU LilyPond").clicked() {
-            if let Some(path) = rfd::FileDialog::new()
-                .add_filter("PDF", &["pdf"])
-                .add_filter("PostScript", &["ps"])
-                .add_filter("SVG", &["svg"])
-                .add_filter("MIDI", &["midi"])
-                .save_file()
+            if icon_text_button(ui, Icon::Save, "Save", false, true, "Save score (Ctrl+S)")
+                .clicked()
             {
-                let format = if path.extension().and_then(|e| e.to_str()) == Some("midi") {
-                    LilyPondFormat::Midi
-                } else if path.extension().and_then(|e| e.to_str()) == Some("ps") {
-                    LilyPondFormat::Ps
-                } else if path.extension().and_then(|e| e.to_str()) == Some("svg") {
-                    LilyPondFormat::Svg
-                } else {
-                    LilyPondFormat::Pdf
-                };
-                match self.backend.compile_lilypond(&path, format) {
-                    Ok(out_path) => {
-                        eprintln!("LilyPond output: {out_path:?}");
+                Self::save_file_dialog(self.backend);
+            }
+
+            ui.menu_button("Export", |ui| {
+                if ui.button("MusicXML (.musicxml)").clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("MusicXML", &["musicxml", "xml"])
+                        .save_file()
+                    {
+                        let _ = self.backend.save_score(&path);
                     }
-                    Err(e) => {
-                        eprintln!("Failed to compile LilyPond: {e}");
+                    ui.close();
+                }
+                if ui.button("MIDI (.mid)").clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("MIDI", &["mid", "midi"])
+                        .save_file()
+                    {
+                        let _ = self.backend.save_score(&path);
                     }
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("LilyPond Source (.ly)").clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("LilyPond source", &["ly"])
+                        .save_file()
+                    {
+                        let _ = self.backend.export_lilypond(&path);
+                    }
+                    ui.close();
+                }
+                if ui.button("Compile with LilyPond...").clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("PDF", &["pdf"])
+                        .add_filter("SVG", &["svg"])
+                        .add_filter("PostScript", &["ps"])
+                        .add_filter("MIDI", &["mid", "midi"])
+                        .save_file()
+                    {
+                        let format = match path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(|s| s.to_ascii_lowercase())
+                            .as_deref()
+                        {
+                            Some("mid" | "midi") => LilyPondFormat::Midi,
+                            Some("ps") => LilyPondFormat::Ps,
+                            Some("svg") => LilyPondFormat::Svg,
+                            _ => LilyPondFormat::Pdf,
+                        };
+                        let _ = self.backend.compile_lilypond(&path, format);
+                    }
+                    ui.close();
+                }
+            });
+
+            ui.separator();
+
+            let can_undo = self.backend.app().can_undo();
+            if icon_button(ui, Icon::Undo, 26.0, false, can_undo, "Undo (Ctrl+Z)").clicked()
+                && can_undo
+            {
+                self.backend.undo();
+            }
+
+            let can_redo = self.backend.app().can_redo();
+            if icon_button(
+                ui,
+                Icon::Redo,
+                26.0,
+                false,
+                can_redo,
+                "Redo (Ctrl+Y / Ctrl+Shift+Z)",
+            )
+            .clicked()
+                && can_redo
+            {
+                self.backend.redo();
+            }
+
+            if !self.show_start {
+                ui.separator();
+
+                if icon_text_button(
+                    ui,
+                    Icon::AddBar,
+                    "Add Bar",
+                    false,
+                    true,
+                    "Append measure (Ctrl+B)",
+                )
+                .clicked()
+                {
+                    self.backend.append_measure();
+                }
+
+                ui.separator();
+
+                if icon_button(ui, Icon::ZoomOut, 26.0, false, true, "Zoom out (Ctrl+-)")
+                    .clicked()
+                {
+                    actions.zoom_delta = -0.15;
+                }
+                if ui
+                    .button(format!("{:.0}%", self.zoom * 100.0))
+                    .on_hover_text("Reset zoom to 100% (Ctrl+0)")
+                    .clicked()
+                {
+                    actions.zoom_reset = true;
+                }
+                if icon_button(ui, Icon::ZoomIn, 26.0, false, true, "Zoom in (Ctrl++)")
+                    .clicked()
+                {
+                    actions.zoom_delta = 0.15;
+                }
+
+                ui.separator();
+
+                if icon_text_button(
+                    ui,
+                    Icon::Palettes,
+                    "Palettes",
+                    self.show_palettes,
+                    true,
+                    "Toggle Palettes panel (F9)",
+                )
+                .clicked()
+                {
+                    actions.toggle_palettes = true;
+                }
+
+                if icon_text_button(
+                    ui,
+                    Icon::Properties,
+                    "Properties",
+                    self.show_inspector,
+                    true,
+                    "Toggle Properties/Inspector panel (F8)",
+                )
+                .clicked()
+                {
+                    actions.toggle_inspector = true;
                 }
             }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(4.0);
+                if !self.show_start {
+                    let dirty_mark = if self.backend.is_dirty() { " *" } else { "" };
+                    let title = if self.backend.score().metadata.title.is_empty() {
+                        "Untitled Score"
+                    } else {
+                        &self.backend.score().metadata.title
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!("{title}{dirty_mark}"))
+                                .color(Theme::MUTED_TEXT)
+                                .small(),
+                        )
+                        .truncate(),
+                    );
+                }
+            });
+        });
+
+        actions
+    }
+
+    pub fn open_file_dialog(backend: &mut Backend) -> bool {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter(
+                "All Score Files",
+                &["mscz", "mscx", "xml", "musicxml", "mxl", "mid", "midi"],
+            )
+            .add_filter("MuseScore", &["mscz", "mscx"])
+            .add_filter("MusicXML", &["xml", "musicxml", "mxl"])
+            .add_filter("MIDI", &["mid", "midi"])
+            .pick_file()
+        {
+            backend.load_score(&path).is_ok()
+        } else {
+            false
         }
+    }
 
-        ui.separator();
-
-        // New Score
-        if ui.button("New Score").on_hover_text("Create a new score").clicked() {
-            self.backend.new_score();
-            score_changed = true;
+    pub fn save_file_dialog(backend: &mut Backend) -> bool {
+        if let Some(path) = backend.current_path().map(|p| p.to_path_buf()) {
+            return backend.save_score(&path).is_ok();
         }
-
-        // Undo
-        let undo_enabled = self.backend.app().can_undo();
-        if ui.button("Undo").on_hover_text("Undo (Ctrl+Z)").clicked() && undo_enabled {
-            self.backend.undo();
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("MuseScore MSCZ", &["mscz"])
+            .add_filter("MuseScore MSCX", &["mscx"])
+            .add_filter("MusicXML", &["musicxml", "xml"])
+            .add_filter("MIDI", &["mid", "midi"])
+            .save_file()
+        {
+            backend.save_score(&path).is_ok()
+        } else {
+            false
         }
-
-        // Redo
-        let redo_enabled = self.backend.app().can_redo();
-        if ui.button("Redo").on_hover_text("Redo (Ctrl+Y)").clicked() && redo_enabled {
-            self.backend.redo();
-        }
-
-        ui.separator();
-
-        // Back to Start
-        let _ = ui.button("Back to Start");
-
-        score_changed
     }
 }

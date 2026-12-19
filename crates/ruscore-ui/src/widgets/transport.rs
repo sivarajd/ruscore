@@ -1,6 +1,7 @@
-use crate::Backend;
+use crate::icons::{icon_button, icon_text_button, Icon};
+use crate::{Backend, Theme};
 
-/// Transport widget: play/stop/loop controls for score playback.
+/// Bottom MuseScore-style transport & status bar with vector icons.
 pub struct Transport {}
 
 impl Default for Transport {
@@ -14,16 +15,26 @@ impl Transport {
         Self {}
     }
 
-    /// Show the transport in the given UI.
-    /// Returns true if playback state changed.
-    pub fn ui(&mut self, ui: &mut egui::Ui, backend: &Backend) -> bool {
+    pub fn ui(&mut self, ui: &mut egui::Ui, backend: &mut Backend, note_input_active: bool) -> bool {
         let mut changed = false;
         let playing = backend.is_playing();
 
         ui.horizontal(|ui| {
-            let play_label = if playing { "Stop" } else { "Play" };
-            let play_icon = if playing { "■" } else { "▶" };
-            if ui.button(format!("{} {}", play_icon, play_label)).clicked() {
+            ui.spacing_mut().item_spacing.x = 6.0;
+
+            if icon_button(ui, Icon::Rewind, 26.0, false, true, "Rewind to start (Home)")
+                .clicked()
+            {
+                backend.stop_audio();
+                changed = true;
+            }
+
+            let (icon, label, tip) = if playing {
+                (Icon::Stop, "Stop", "Stop playback (Space)")
+            } else {
+                (Icon::Play, "Play", "Play score (Space)")
+            };
+            if icon_text_button(ui, icon, label, playing, true, tip).clicked() {
                 if playing {
                     backend.stop_audio();
                 } else {
@@ -34,18 +45,58 @@ impl Transport {
 
             ui.separator();
 
-            // Position display.
             let pos_secs = backend.get_position_secs();
-            let pos_str = format_pos(pos_secs);
-            ui.label(format!("Position: {pos_str}"));
+            let total_secs = backend.total_duration_secs();
+            if total_secs > 0.0 {
+                ui.label(format!("{} / {}", format_pos(pos_secs), format_pos(total_secs)));
+            } else {
+                ui.label(format_pos(pos_secs));
+            }
 
             ui.separator();
 
-            ui.label("Tempo:");
-            let _ = ui.add(egui::Slider::new(&mut 1.0_f32, 0.5..=2.0).text("×"));
+            ui.label("Speed:");
+            let mut mult = backend.tempo_multiplier();
+            if ui
+                .add(
+                    egui::Slider::new(&mut mult, 0.5..=2.0)
+                        .fixed_decimals(2)
+                        .suffix("x"),
+                )
+                .changed()
+            {
+                backend.set_tempo_multiplier(mult);
+            }
+
+            ui.separator();
+
+            // Reserve space on the right so mode badge never clips.
+            let mode_badge = if note_input_active {
+                ("NOTE INPUT (N)", Theme::ACCENT)
+            } else {
+                ("NORMAL", Theme::MUTED_TEXT)
+            };
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(mode_badge.0)
+                        .small()
+                        .strong()
+                        .color(mode_badge.1),
+                );
+                ui.separator();
+                if let Some((msg, is_error)) = backend.status_message() {
+                    let color = if is_error {
+                        Theme::ERROR_TEXT
+                    } else {
+                        Theme::MUTED_TEXT
+                    };
+                    ui.add(egui::Label::new(egui::RichText::new(msg).small().color(color)).truncate());
+                }
+            });
         });
 
-        // Request repaint while playing to update position display.
         if playing {
             ui.ctx().request_repaint();
         }
@@ -54,11 +105,12 @@ impl Transport {
     }
 }
 
-/// Format seconds as MM:SS.
+/// Format seconds as M:SS.cc.
 fn format_pos(secs: f64) -> String {
-    let total = secs as u64;
+    let clamped = secs.max(0.0);
+    let total = clamped as u64;
     let minutes = total / 60;
     let seconds = total % 60;
-    let centis = ((secs.fract() * 100.0) as u64) % 100;
+    let centis = ((clamped.fract() * 100.0) as u64) % 100;
     format!("{minutes}:{seconds:02}.{centis:02}")
 }

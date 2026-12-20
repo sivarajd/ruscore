@@ -79,7 +79,14 @@ pub mod smufl {
     pub const NOTEHEAD_HALF: &str = "\u{E0A3}";
     pub const NOTEHEAD_BLACK: &str = "\u{E0A4}";
 
+    pub const REST_BREVE: &str = "\u{E4E2}";
+    pub const REST_WHOLE: &str = "\u{E4E3}";
+    pub const REST_HALF: &str = "\u{E4E4}";
     pub const REST_QUARTER: &str = "\u{E4E5}";
+    pub const REST_EIGHTH: &str = "\u{E4E6}";
+    pub const REST_SIXTEENTH: &str = "\u{E4E7}";
+    pub const REST_THIRTY_SECOND: &str = "\u{E4E8}";
+    pub const REST_SIXTY_FOURTH: &str = "\u{E4E9}";
 
     pub const FLAT: &str = "\u{E260}";
     pub const NATURAL: &str = "\u{E261}";

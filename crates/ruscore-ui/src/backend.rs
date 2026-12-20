@@ -24,6 +24,7 @@ pub struct Backend {
     metronome_enabled: bool,
     playback_events: Vec<PlaybackEvent>,
     status_message: Option<(String, bool)>,
+    bg_tasks: Vec<std::sync::mpsc::Receiver<(String, bool)>>,
 }
 
 impl Backend {
@@ -45,6 +46,7 @@ impl Backend {
             metronome_enabled: false,
             playback_events: Vec::new(),
             status_message,
+            bg_tasks: Vec::new(),
         }
     }
 
@@ -970,6 +972,7 @@ impl Backend {
                 self.current_path = Some(path.to_path_buf());
                 self.dirty = false;
                 self.score_revision = self.score_revision.wrapping_add(1);
+                crate::pages::start::record_recent_score(path);
                 self.set_status(
                     format!(
                         "Opened {}",
@@ -991,6 +994,7 @@ impl Backend {
             Ok(()) => {
                 self.current_path = Some(path.to_path_buf());
                 self.dirty = false;
+                crate::pages::start::record_recent_score(path);
                 self.set_status(
                     format!(
                         "Saved {}",
@@ -1032,6 +1036,37 @@ impl Backend {
                 self.set_status(format!("LilyPond failed: {e}"), true);
                 Err(e)
             }
+        }
+    }
+
+    /// Run LilyPond compilation on a background thread so the UI stays responsive.
+    pub fn compile_lilypond_async(&mut self, output_path: PathBuf, format: LilyPondFormat) {
+        let ly = to_ly(self.app.score());
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.bg_tasks.push(rx);
+        self.set_status("Compiling LilyPond...", false);
+        std::thread::spawn(move || {
+            let msg = match render_with_lilypond(&ly, &output_path, format) {
+                Ok(out_path) => (format!("Compiled LilyPond: {}", out_path.display()), false),
+                Err(e) => (format!("LilyPond failed: {e}"), true),
+            };
+            let _ = tx.send(msg);
+        });
+    }
+
+    /// Poll finished background IO/compile tasks and surface their status message.
+    pub fn poll_background_tasks(&mut self) {
+        let mut finished = Vec::new();
+        self.bg_tasks.retain(|rx| match rx.try_recv() {
+            Ok(msg) => {
+                finished.push(msg);
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => true,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => false,
+        });
+        for (msg, is_err) in finished {
+            self.set_status(msg, is_err);
         }
     }
 

@@ -1,6 +1,8 @@
 pub use acorde_core::*;
 
+mod commands;
 pub mod editing;
+use commands::*;
 pub use editing::SelectionFilter;
 
 /// Application-level wrapper around the score engine.
@@ -364,6 +366,14 @@ impl AppScore {
 
         let cap = staff.measure_beats(addr.measure, &score.settings.time_signature);
         let pos = addr.note.min(bar.len());
+        let mut note = note;
+        if note.tuplet.is_none() {
+            if let Some(existing) = bar.get(pos) {
+                if existing.tuplet.is_some() && existing.duration == note.duration {
+                    note.tuplet = existing.tuplet.clone();
+                }
+            }
+        }
         let start_beat: f64 = bar.iter().take(pos).map(Note::beats).sum();
         let end_beat = start_beat + note.beats();
 
@@ -1235,16 +1245,88 @@ impl AppScore {
     /// Replaces pitched notes with same-duration rests in-place (MuseScore behavior).
     pub fn delete_notes(&mut self, addrs: &[NoteAddr]) -> Result<ChangeHint, acorde_core::Error> {
         let sorted = dedup_sorted_desc(addrs);
+        // Group deleted note indices by (part, staff, measure, voice) in deterministic order.
+        type VoiceKey = (usize, usize, usize, usize);
+        let mut groups: Vec<(VoiceKey, Vec<usize>)> = Vec::new();
+        for addr in &sorted {
+            let key = (addr.part, addr.staff, addr.measure, addr.voice);
+            if let Some((_, list)) = groups.iter_mut().find(|(k, _)| *k == key) {
+                list.push(addr.note);
+            } else {
+                groups.push((key, vec![addr.note]));
+            }
+        }
+
         let mut commands = Vec::new();
-        for addr in sorted {
-            let Some(note) = self.note_at(&addr).cloned() else {
+        for ((part, staff, measure, voice), indices) in groups {
+            let Some(voice_notes) = self
+                .score()
+                .parts
+                .get(part)
+                .and_then(|p| p.staves.get(staff))
+                .and_then(|s| s.measures.get(measure))
+                .and_then(|m| m.voices.get(voice))
+                .cloned()
+            else {
                 continue;
             };
-            if note.is_rest {
+
+            let had_target = indices.iter().any(|&i| {
+                voice_notes
+                    .get(i)
+                    .is_some_and(|n| !n.is_rest)
+            });
+            if !had_target {
                 continue;
             }
-            commands.extend(replace_with_rest_commands(&addr, note)?);
+
+            let any_pitched_left = voice_notes
+                .iter()
+                .enumerate()
+                .any(|(i, n)| !n.is_rest && !indices.contains(&i));
+
+            if !any_pitched_left {
+                // Every pitched note in this bar/voice was deleted -> collapse to a single whole rest.
+                for n in voice_notes.iter().rev() {
+                    commands.push(build_delete_note_cmd(
+                        n.id.clone(),
+                        part,
+                        staff,
+                        measure,
+                        voice,
+                    )?);
+                }
+                if voice == 0 {
+                    let mut whole_rest = AddNoteCmd::default();
+                    whole_rest.part_index = part;
+                    whole_rest.staff_index = staff;
+                    whole_rest.measure_index = measure;
+                    whole_rest.voice = voice;
+                    whole_rest.position = 0;
+                    whole_rest.duration = Duration::Whole;
+                    whole_rest.is_rest = true;
+                    commands.push(Command::AddNote(whole_rest));
+                }
+            } else {
+                for idx in indices {
+                    let Some(note) = voice_notes.get(idx).cloned() else {
+                        continue;
+                    };
+                    if note.is_rest {
+                        continue;
+                    }
+                    let addr = NoteAddr {
+                        part,
+                        staff,
+                        measure,
+                        voice,
+                        note: idx,
+                    };
+                    commands.extend(replace_with_rest_commands(&addr, note)?);
+                }
+            }
         }
+
         if commands.is_empty() {
             return Err(acorde_core::Error::InvalidCommand("no notes to delete".into()));
         }
@@ -1377,8 +1459,32 @@ impl AppScore {
         }))
     }
 
-    /// Toggle a 3:2 triplet on the given notes (clears if any selected note already has a tuplet).
+    /// Toggle a 3:2 triplet:
+    /// - When 1 non-tuplet note/rest is selected, splits it into 3 triplet slots of the
+    ///   subdivided duration (e.g. Quarter -> 3 Eighth triplet slots, Whole -> 3 Half triplet slots).
+    /// - When an existing 3:2 triplet note/group is selected, unwraps the 3-slot triplet back
+    ///   into 1 normal note/rest of the parent duration (preserving the first pitched note, or a rest).
     pub fn toggle_triplet(&mut self, addrs: &[NoteAddr]) -> Result<ChangeHint, acorde_core::Error> {
+        if let Some(first) = addrs.first() {
+            if let Some(existing) = self.note_at(first).cloned() {
+                if existing.tuplet.is_none() && addrs.len() == 1 {
+                    return self.split_note_into_triplet(first, &existing);
+                }
+                if existing.tuplet.is_some() {
+                    let all_same_measure_voice = addrs.iter().all(|a| {
+                        a.part == first.part
+                            && a.staff == first.staff
+                            && a.measure == first.measure
+                            && a.voice == first.voice
+                    });
+                    if all_same_measure_voice {
+                        if let Some(res) = self.try_unwrap_triplet_at(first) {
+                            return res;
+                        }
+                    }
+                }
+            }
+        }
         let any_tuplet = addrs
             .iter()
             .filter_map(|a| self.note_at(a))
@@ -1392,6 +1498,200 @@ impl AppScore {
             })
         };
         self.set_tuplet(addrs, target)
+    }
+
+    fn try_unwrap_triplet_at(
+        &mut self,
+        addr: &NoteAddr,
+    ) -> Option<Result<ChangeHint, acorde_core::Error>> {
+        let voice = self
+            .score()
+            .parts
+            .get(addr.part)?
+            .staves
+            .get(addr.staff)?
+            .measures
+            .get(addr.measure)?
+            .voices
+            .get(addr.voice)?
+            .clone();
+        let target = voice.get(addr.note)?;
+        let tuplet = target.tuplet.as_ref()?;
+        if tuplet.actual_notes != 3 || tuplet.normal_notes != 2 {
+            return None;
+        }
+        let parent_dur = parent_duration(&target.duration)?;
+
+        // Find the contiguous run of matching 3:2 triplet notes around `addr.note`.
+        let mut run_start = addr.note;
+        while run_start > 0 {
+            let prev = &voice[run_start - 1];
+            if prev.tuplet.as_ref() == Some(tuplet) && prev.duration == target.duration {
+                run_start -= 1;
+            } else {
+                break;
+            }
+        }
+        let mut run_end = addr.note + 1;
+        while run_end < voice.len() {
+            let next = &voice[run_end];
+            if next.tuplet.as_ref() == Some(tuplet) && next.duration == target.duration {
+                run_end += 1;
+            } else {
+                break;
+            }
+        }
+        let run_len = run_end - run_start;
+        if run_len < 3 {
+            return None;
+        }
+        // Align to the 3-note group containing `addr.note`.
+        let group_start = run_start + ((addr.note - run_start) / 3) * 3;
+        if group_start + 3 > run_end {
+            return None;
+        }
+        let group = &voice[group_start..group_start + 3];
+        let keeper = group.iter().find(|n| !n.is_rest && !n.pitches.is_empty());
+
+        let mut commands = Vec::new();
+        for n in group.iter().rev() {
+            match build_delete_note_cmd(
+                n.id.clone(),
+                addr.part,
+                addr.staff,
+                addr.measure,
+                addr.voice,
+            ) {
+                Ok(cmd) => commands.push(cmd),
+                Err(e) => return Some(Err(e)),
+            }
+        }
+
+        let insert_addr = NoteAddr {
+            note: group_start,
+            ..addr.clone()
+        };
+        let mut add_cmd = AddNoteCmd::default();
+        add_cmd.part_index = addr.part;
+        add_cmd.staff_index = addr.staff;
+        add_cmd.measure_index = addr.measure;
+        add_cmd.voice = addr.voice;
+        add_cmd.position = group_start;
+        add_cmd.duration = parent_dur;
+        add_cmd.dot_count = keeper.map_or(group[0].dot_count, |k| k.dot_count);
+        add_cmd.is_rest = keeper.is_none();
+        add_cmd.pitch = keeper.and_then(|k| k.pitches.first().cloned());
+        add_cmd.tuplet = None;
+        commands.push(Command::AddNote(add_cmd));
+
+        if let Some(k) = keeper {
+            for extra in k.pitches.iter().skip(1) {
+                match build_add_pitch_cmd(&insert_addr, extra.clone()) {
+                    Ok(c) => commands.push(c),
+                    Err(e) => return Some(Err(e)),
+                }
+            }
+            if k.tie_start {
+                match build_toggle_tie_cmd(&insert_addr) {
+                    Ok(c) => commands.push(c),
+                    Err(e) => return Some(Err(e)),
+                }
+            }
+            for art in &k.articulations {
+                match build_toggle_articulation_cmd(&insert_addr, art.clone()) {
+                    Ok(c) => commands.push(c),
+                    Err(e) => return Some(Err(e)),
+                }
+            }
+            if k.dynamic.is_some() {
+                match build_set_dynamic_cmd(&insert_addr, k.dynamic) {
+                    Ok(c) => commands.push(c),
+                    Err(e) => return Some(Err(e)),
+                }
+            }
+        }
+
+        Some(self.engine.apply(Command::Batch(BatchCmd {
+            commands,
+            label: Some("Unwrap Triplet".to_string()),
+        })))
+    }
+
+    fn split_note_into_triplet(
+        &mut self,
+        addr: &NoteAddr,
+        existing: &Note,
+    ) -> Result<ChangeHint, acorde_core::Error> {
+        let sub_dur = subdivide_duration(&existing.duration).ok_or_else(|| {
+            acorde_core::Error::InvalidCommand("duration too short to split into triplet".into())
+        })?;
+        let tuplet = Some(TupletInfo {
+            actual_notes: 3,
+            normal_notes: 2,
+        });
+
+        let mut commands = Vec::new();
+        commands.push(build_delete_note_cmd(
+            existing.id.clone(),
+            addr.part,
+            addr.staff,
+            addr.measure,
+            addr.voice,
+        )?);
+
+        // Slot 0: keep original pitch(es) if pitched, or rest if rest.
+        let mut slot0 = AddNoteCmd::default();
+        slot0.part_index = addr.part;
+        slot0.staff_index = addr.staff;
+        slot0.measure_index = addr.measure;
+        slot0.voice = addr.voice;
+        slot0.position = addr.note;
+        slot0.duration = sub_dur.clone();
+        slot0.dot_count = existing.dot_count;
+        slot0.is_rest = existing.is_rest || existing.pitches.is_empty();
+        slot0.pitch = if slot0.is_rest {
+            None
+        } else {
+            existing.pitches.first().cloned()
+        };
+        slot0.tuplet = tuplet.clone();
+        commands.push(Command::AddNote(slot0));
+
+        if !existing.is_rest {
+            for extra in existing.pitches.iter().skip(1) {
+                commands.push(build_add_pitch_cmd(addr, extra.clone())?);
+            }
+            if existing.tie_start {
+                commands.push(build_toggle_tie_cmd(addr)?);
+            }
+            for art in &existing.articulations {
+                commands.push(build_toggle_articulation_cmd(addr, art.clone())?);
+            }
+            if existing.dynamic.is_some() {
+                commands.push(build_set_dynamic_cmd(addr, existing.dynamic)?);
+            }
+        }
+
+        // Slots 1 & 2: triplet rests of `sub_dur`.
+        for offset in 1..=2 {
+            let mut rest_cmd = AddNoteCmd::default();
+            rest_cmd.part_index = addr.part;
+            rest_cmd.staff_index = addr.staff;
+            rest_cmd.measure_index = addr.measure;
+            rest_cmd.voice = addr.voice;
+            rest_cmd.position = addr.note + offset;
+            rest_cmd.duration = sub_dur.clone();
+            rest_cmd.dot_count = existing.dot_count;
+            rest_cmd.is_rest = true;
+            rest_cmd.pitch = None;
+            rest_cmd.tuplet = tuplet.clone();
+            commands.push(Command::AddNote(rest_cmd));
+        }
+
+        self.engine.apply(Command::Batch(BatchCmd {
+            commands,
+            label: Some("Split into Triplet".to_string()),
+        }))
     }
 
     /// Update score metadata fields.
@@ -1655,20 +1955,6 @@ fn step_diatonic_with_key(pitch: &Pitch, diatonic_steps: i32, fifths: i8) -> Pit
     }
 }
 
-fn build_cycle_enharmonic_cmd(addr: &NoteAddr) -> Result<Command, acorde_core::Error> {
-    let val = serde_json::json!({
-        "part_index": addr.part,
-        "staff_index": addr.staff,
-        "measure_index": addr.measure,
-        "voice": addr.voice,
-        "note_index": addr.note,
-        "pitch_index": serde_json::Value::Null,
-    });
-    serde_json::from_value::<CycleEnharmonicSpellingCmd>(val)
-        .map(Command::CycleEnharmonicSpelling)
-        .map_err(|e| acorde_core::Error::InvalidCommand(e.to_string()))
-}
-
 /// Prefix for RuScore's versioned multi-note JSON clipboard payload.
 pub const CLIPBOARD_PREFIX: &str = "RUSCORE_CLIP_V2:";
 
@@ -1717,145 +2003,34 @@ fn shift_pitch(pitch: &Pitch, semitones: i8, prefer_flat: bool) -> Pitch {
     }
 }
 
-fn build_add_pitch_cmd(addr: &NoteAddr, pitch: Pitch) -> Result<Command, acorde_core::Error> {
-    let val = serde_json::json!({
-        "part_index": addr.part,
-        "staff_index": addr.staff,
-        "measure_index": addr.measure,
-        "voice": addr.voice,
-        "note_index": addr.note,
-        "pitch": pitch,
-    });
-    serde_json::from_value::<AddPitchCmd>(val)
-        .map(Command::AddPitch)
-        .map_err(|e| acorde_core::Error::InvalidCommand(e.to_string()))
+fn subdivide_duration(dur: &Duration) -> Option<Duration> {
+    match dur {
+        Duration::Longa => Some(Duration::Breve),
+        Duration::Breve => Some(Duration::Whole),
+        Duration::Whole => Some(Duration::Half),
+        Duration::Half => Some(Duration::Quarter),
+        Duration::Quarter => Some(Duration::Eighth),
+        Duration::Eighth => Some(Duration::Sixteenth),
+        Duration::Sixteenth => Some(Duration::ThirtySecond),
+        Duration::ThirtySecond => Some(Duration::SixtyFourth),
+        Duration::SixtyFourth => Some(Duration::HundredTwentyEighth),
+        _ => None,
+    }
 }
 
-fn replace_with_rest_commands(
-    addr: &NoteAddr,
-    existing: Note,
-) -> Result<Vec<Command>, acorde_core::Error> {
-    let del_cmd = build_delete_note_cmd(
-        existing.id,
-        addr.part,
-        addr.staff,
-        addr.measure,
-        addr.voice,
-    )?;
-    let mut add_rest = AddNoteCmd::default();
-    add_rest.part_index = addr.part;
-    add_rest.staff_index = addr.staff;
-    add_rest.measure_index = addr.measure;
-    add_rest.voice = addr.voice;
-    add_rest.position = addr.note;
-    add_rest.pitch = None;
-    add_rest.duration = existing.duration;
-    add_rest.dot_count = existing.dot_count;
-    add_rest.is_rest = true;
-    add_rest.tuplet = existing.tuplet;
-    Ok(vec![del_cmd, Command::AddNote(add_rest)])
-}
-
-fn build_delete_note_cmd(
-    note_id: String,
-    part_index: usize,
-    staff_index: usize,
-    measure_index: usize,
-    voice: usize,
-) -> Result<Command, acorde_core::Error> {
-    let val = serde_json::json!({
-        "note_id": note_id,
-        "part_index": part_index,
-        "staff_index": staff_index,
-        "measure_index": measure_index,
-        "voice": voice,
-    });
-    serde_json::from_value::<DeleteNoteCmd>(val)
-        .map(Command::DeleteNote)
-        .map_err(|e| acorde_core::Error::InvalidCommand(e.to_string()))
-}
-
-fn build_set_duration_cmd(
-    addr: &NoteAddr,
-    duration: Duration,
-    dot_count: u8,
-) -> Result<Command, acorde_core::Error> {
-    let val = serde_json::json!({
-        "part_index": addr.part,
-        "staff_index": addr.staff,
-        "measure_index": addr.measure,
-        "voice": addr.voice,
-        "note_index": addr.note,
-        "duration": duration,
-        "dot_count": dot_count,
-    });
-    serde_json::from_value::<SetDurationCmd>(val)
-        .map(Command::SetDuration)
-        .map_err(|e| acorde_core::Error::InvalidCommand(e.to_string()))
-}
-
-fn build_toggle_tie_cmd(addr: &NoteAddr) -> Result<Command, acorde_core::Error> {
-    let val = serde_json::json!({
-        "part_index": addr.part,
-        "staff_index": addr.staff,
-        "measure_index": addr.measure,
-        "voice": addr.voice,
-        "note_index": addr.note,
-    });
-    serde_json::from_value::<ToggleTieCmd>(val)
-        .map(Command::ToggleTie)
-        .map_err(|e| acorde_core::Error::InvalidCommand(e.to_string()))
-}
-
-fn build_toggle_articulation_cmd(
-    addr: &NoteAddr,
-    articulation: Articulation,
-) -> Result<Command, acorde_core::Error> {
-    let val = serde_json::json!({
-        "part_index": addr.part,
-        "staff_index": addr.staff,
-        "measure_index": addr.measure,
-        "voice": addr.voice,
-        "note_index": addr.note,
-        "articulation": articulation,
-    });
-    serde_json::from_value::<ToggleArticulationCmd>(val)
-        .map(Command::ToggleArticulation)
-        .map_err(|e| acorde_core::Error::InvalidCommand(e.to_string()))
-}
-
-fn build_set_dynamic_cmd(
-    addr: &NoteAddr,
-    dynamic: Option<Dynamic>,
-) -> Result<Command, acorde_core::Error> {
-    let val = serde_json::json!({
-        "part_index": addr.part,
-        "staff_index": addr.staff,
-        "measure_index": addr.measure,
-        "voice": addr.voice,
-        "note_index": addr.note,
-        "dynamic": dynamic,
-    });
-    serde_json::from_value::<SetDynamicCmd>(val)
-        .map(Command::SetDynamic)
-        .map_err(|e| acorde_core::Error::InvalidCommand(e.to_string()))
-}
-
-fn build_set_tuplet_cmd(
-    addr: &NoteAddr,
-    tuplet: Option<TupletInfo>,
-) -> Result<Command, acorde_core::Error> {
-    let val = serde_json::json!({
-        "part_index": addr.part,
-        "staff_index": addr.staff,
-        "measure_index": addr.measure,
-        "voice_index": addr.voice,
-        "note_index": addr.note,
-        "tuplet": tuplet,
-    });
-    serde_json::from_value::<SetTupletCmd>(val)
-        .map(Command::SetTuplet)
-        .map_err(|e| acorde_core::Error::InvalidCommand(e.to_string()))
+fn parent_duration(dur: &Duration) -> Option<Duration> {
+    match dur {
+        Duration::HundredTwentyEighth => Some(Duration::SixtyFourth),
+        Duration::SixtyFourth => Some(Duration::ThirtySecond),
+        Duration::ThirtySecond => Some(Duration::Sixteenth),
+        Duration::Sixteenth => Some(Duration::Eighth),
+        Duration::Eighth => Some(Duration::Quarter),
+        Duration::Quarter => Some(Duration::Half),
+        Duration::Half => Some(Duration::Whole),
+        Duration::Whole => Some(Duration::Breve),
+        Duration::Breve => Some(Duration::Longa),
+        _ => None,
+    }
 }
 
 /// Parse a user-entered chord symbol string (e.g. `"Cmaj7"`, `"F#m7/A"`, `"G7"`).
@@ -2202,7 +2377,7 @@ mod tests {
             app.note_at(&a0).unwrap().tuplet,
             Some(TupletInfo { actual_notes: 3, normal_notes: 2 })
         );
-        app.toggle_triplet(&[a0.clone(), a1.clone(), a2.clone()]).unwrap();
+        app.set_tuplet(&[a0.clone(), a1.clone(), a2.clone()], None).unwrap();
         assert_eq!(app.note_at(&a0).unwrap().tuplet, None);
 
         // Metadata
@@ -2266,5 +2441,67 @@ mod tests {
 
         app.undo().unwrap();
         assert_eq!(app.note_at(&a0).unwrap().pitches.len(), 3);
+    }
+
+    #[test]
+    fn ctrl3_splits_quarter_whole_and_rest_into_triplets() {
+        // 1. Quarter note -> 1 Eighth note + 2 Eighth rests (all 3:2)
+        let mut app = AppScore::default();
+        app.apply(make_add_note(Step::C, 4, Duration::Quarter)).unwrap();
+        let a0 = NoteAddr { part: 0, staff: 0, measure: 0, voice: 0, note: 0 };
+        app.toggle_triplet(std::slice::from_ref(&a0)).unwrap();
+        let v = &app.score().parts[0].staves[0].measures[0].voices[0];
+        assert_eq!(v[0].duration, Duration::Eighth);
+        assert!(!v[0].is_rest);
+        assert_eq!(v[0].tuplet, Some(TupletInfo { actual_notes: 3, normal_notes: 2 }));
+        assert_eq!(v[1].duration, Duration::Eighth);
+        assert!(v[1].is_rest);
+        assert_eq!(v[1].tuplet, Some(TupletInfo { actual_notes: 3, normal_notes: 2 }));
+        assert_eq!(v[2].duration, Duration::Eighth);
+        assert!(v[2].is_rest);
+        assert_eq!(v[2].tuplet, Some(TupletInfo { actual_notes: 3, normal_notes: 2 }));
+
+        // 2. Whole rest in bar 1 -> 3 Half rests (all 3:2)
+        let m1_a0 = NoteAddr { part: 0, staff: 0, measure: 1, voice: 0, note: 0 };
+        app.toggle_triplet(std::slice::from_ref(&m1_a0)).unwrap();
+        let v1 = &app.score().parts[0].staves[0].measures[1].voices[0];
+        assert_eq!(v1.len(), 3);
+        assert!(v1.iter().all(|n| n.is_rest
+            && n.duration == Duration::Half
+            && n.tuplet == Some(TupletInfo { actual_notes: 3, normal_notes: 2 })));
+
+        // 3. Pressing Ctrl+3 again on any slot of the triplet unwraps back to parent duration!
+        let a2 = NoteAddr { part: 0, staff: 0, measure: 0, voice: 0, note: 2 };
+        app.toggle_triplet(std::slice::from_ref(&a2)).unwrap();
+        let v0_unwrapped = &app.score().parts[0].staves[0].measures[0].voices[0];
+        assert_eq!(v0_unwrapped[0].duration, Duration::Quarter);
+        assert!(!v0_unwrapped[0].is_rest);
+        assert_eq!(v0_unwrapped[0].pitches[0].step, Step::C);
+        assert_eq!(v0_unwrapped[0].tuplet, None);
+    }
+
+    #[test]
+    fn deleting_all_notes_in_bar_collapses_to_single_whole_rest() {
+        let mut app = AppScore::default();
+        app.apply(make_add_note(Step::C, 4, Duration::Eighth)).unwrap();
+        app.apply(make_add_note(Step::D, 4, Duration::Eighth)).unwrap();
+        let a0 = NoteAddr { part: 0, staff: 0, measure: 0, voice: 0, note: 0 };
+        let a1 = NoteAddr { part: 0, staff: 0, measure: 0, voice: 0, note: 1 };
+
+        // Delete only 1 note -> leaves same-duration rest in bar.
+        app.delete_notes(std::slice::from_ref(&a0)).unwrap();
+        assert_eq!(app.score().parts[0].staves[0].measures[0].voices[0][0].duration, Duration::Eighth);
+        assert!(app.score().parts[0].staves[0].measures[0].voices[0][0].is_rest);
+
+        // Delete remaining note -> entire bar collapses to 1 Whole rest.
+        app.delete_notes(std::slice::from_ref(&a1)).unwrap();
+        let v = &app.score().parts[0].staves[0].measures[0].voices[0];
+        assert_eq!(v.len(), 1);
+        assert!(v[0].is_rest);
+        assert_eq!(v[0].duration, Duration::Whole);
+
+        // Undo restores the previous state cleanly.
+        app.undo().unwrap();
+        assert!(app.score().parts[0].staves[0].measures[0].voices[0].len() >= 2);
     }
 }

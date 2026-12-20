@@ -241,32 +241,25 @@ impl ScoreView {
                                                 let sel_pis = self.selected_pitches_for(sel);
 
                                                 if head_ys.is_empty() {
-                                                    // Rest: draw selection box around rest glyph.
-                                                    let rect = Rect::from_min_size(
-                                                        to_screen(b.x, b.y) - vec2(3.0, 3.0),
-                                                        vec2(
-                                                            b.width * scale_to_screen_x + 6.0,
-                                                            b.height * scale_to_screen_y + 6.0,
+                                                    // Rest: color the rest glyph itself in Theme::ACCENT (no box).
+                                                    let (rest_glyph, y_off) =
+                                                        rest_glyph_and_offset(sel, backend.score(), space);
+                                                    let font_id = egui::FontId::new(
+                                                        4.0 * space * scale_to_screen_y,
+                                                        egui::FontFamily::Name(
+                                                            fonts::MUSIC_FONT_FAMILY.into(),
                                                         ),
                                                     );
-                                                    let fill = if is_primary {
-                                                        Color32::from_rgba_unmultiplied(
-                                                            38, 128, 235, 65,
-                                                        )
-                                                    } else {
-                                                        Color32::from_rgba_unmultiplied(
-                                                            38, 128, 235, 42,
-                                                        )
-                                                    };
-                                                    painter.rect(
-                                                        rect,
-                                                        3.0,
-                                                        fill,
-                                                        Stroke::new(
-                                                            if is_primary { 1.8 } else { 1.2 },
-                                                            Theme::ACCENT,
-                                                        ),
-                                                        egui::StrokeKind::Outside,
+                                                    let pos = to_screen(
+                                                        b.x + b.width * 0.5,
+                                                        b.y + b.height * 0.5 + y_off,
+                                                    );
+                                                    painter.text(
+                                                        pos,
+                                                        egui::Align2::CENTER_CENTER,
+                                                        rest_glyph,
+                                                        font_id,
+                                                        Theme::ACCENT,
                                                     );
                                                 } else if let Some(pis) = sel_pis {
                                                     // Individual notehead(s) selected: color each head, no square.
@@ -452,15 +445,14 @@ impl ScoreView {
                                             if response.hovered() {
                                                 if let Some(hover_pos) = response.hover_pos() {
                                                     let svg_hover = to_svg(hover_pos);
-                                                    let center_y = self.svg_size.y / 2.0;
-                                                    let snapped_steps =
-                                                        ((center_y - svg_hover.y) / 14.0).round();
-                                                    let snapped_y = center_y - snapped_steps * 14.0;
+                                                    let snapped_y = self
+                                                        .snap_pitch_at(svg_hover, backend.score())
+                                                        .map_or(svg_hover.y, |(y, _)| y);
                                                     let screen_ghost =
                                                         to_screen(svg_hover.x, snapped_y);
                                                     painter.circle(
                                                         screen_ghost,
-                                                        5.0 * self.zoom.clamp(0.7, 1.8),
+                                                        4.5 * self.zoom.clamp(0.7, 1.8),
                                                         Color32::from_rgba_unmultiplied(
                                                             caret_color.r(),
                                                             caret_color.g(),
@@ -795,6 +787,100 @@ impl ScoreView {
     pub fn reset_zoom(&mut self) {
         self.zoom = 1.0;
     }
+
+    /// Snap `svg_pos.y` to the nearest diatonic line/space of the staff nearest `svg_pos`
+    /// and return `(snapped_svg_y, Pitch)` using that staff's actual clef.
+    pub fn snap_pitch_at(
+        &self,
+        svg_pos: Pos2,
+        score: &ruscore_core::Score,
+    ) -> Option<(f32, ruscore_core::Pitch)> {
+        let b = self.address_bounds.iter().min_by(|a, b| {
+            let da = (a.x + a.width * 0.5 - svg_pos.x).powi(2)
+                + (a.y + a.height * 0.5 - svg_pos.y).powi(2);
+            let db = (b.x + b.width * 0.5 - svg_pos.x).powi(2)
+                + (b.y + b.height * 0.5 - svg_pos.y).powi(2);
+            da.total_cmp(&db)
+        })?;
+
+        let staff = score.parts.get(b.part)?.staves.get(b.staff)?;
+        let note = staff
+            .measures
+            .get(b.measure)
+            .and_then(|m| m.voices.get(b.voice))
+            .and_then(|v| v.get(b.note))?;
+
+        let space = (b.height / 1.2).max(1.0);
+        let half_space = 0.5 * space;
+        let anchor_y = b.y + b.height * 0.5;
+        let clef_bottom = clef_bottom_diatonic(&staff.clef);
+
+        // Compute Y of the staff middle line (4 diatonic steps above bottom line).
+        let mid_line_y = if note.is_rest || note.pitches.is_empty() {
+            anchor_y
+        } else {
+            let positions: Vec<i32> = note
+                .pitches
+                .iter()
+                .map(|p| pitch_diatonic(p) - clef_bottom)
+                .collect();
+            let sum: i32 = positions.iter().sum();
+            let stem_up = sum < 4 * positions.len() as i32;
+            let anchor_pos = if stem_up {
+                *positions.iter().min().unwrap_or(&4)
+            } else {
+                *positions.iter().max().unwrap_or(&4)
+            };
+            anchor_y + (anchor_pos - 4) as f32 * half_space
+        };
+
+        let steps_from_mid = ((mid_line_y - svg_pos.y) / half_space).round() as i32;
+        let snapped_y = mid_line_y - steps_from_mid as f32 * half_space;
+        let total_diatonic = clef_bottom + 4 + steps_from_mid;
+
+        const STEPS: [ruscore_core::Step; 7] = [
+            ruscore_core::Step::C,
+            ruscore_core::Step::D,
+            ruscore_core::Step::E,
+            ruscore_core::Step::F,
+            ruscore_core::Step::G,
+            ruscore_core::Step::A,
+            ruscore_core::Step::B,
+        ];
+        let step = STEPS[total_diatonic.rem_euclid(7) as usize].clone();
+        let octave = total_diatonic.div_euclid(7).clamp(0, 8) as i8;
+        Some((
+            snapped_y,
+            ruscore_core::Pitch {
+                step,
+                octave,
+                alter: 0,
+                microtone_cents: 0,
+            },
+        ))
+    }
+}
+
+fn clef_bottom_diatonic(clef: &ruscore_core::Clef) -> i32 {
+    match clef {
+        ruscore_core::Clef::Bass => 2 * 7 + 4,  // G2
+        ruscore_core::Clef::Alto => 3 * 7 + 3,  // F3
+        ruscore_core::Clef::Tenor => 3 * 7 + 1, // D3
+        _ => 4 * 7 + 2,                         // Treble E4
+    }
+}
+
+fn pitch_diatonic(p: &ruscore_core::Pitch) -> i32 {
+    let step = match p.step {
+        ruscore_core::Step::C => 0,
+        ruscore_core::Step::D => 1,
+        ruscore_core::Step::E => 2,
+        ruscore_core::Step::F => 3,
+        ruscore_core::Step::G => 4,
+        ruscore_core::Step::A => 5,
+        ruscore_core::Step::B => 6,
+    };
+    p.octave as i32 * 7 + step
 }
 
 fn bound_to_addr(b: &AddressBounds) -> NoteAddr {
@@ -804,6 +890,31 @@ fn bound_to_addr(b: &AddressBounds) -> NoteAddr {
         measure: b.measure,
         voice: b.voice,
         note: b.note,
+    }
+}
+
+fn rest_glyph_and_offset(
+    addr: &NoteAddr,
+    score: &ruscore_core::Score,
+    space: f32,
+) -> (&'static str, f32) {
+    let dur = score
+        .parts
+        .get(addr.part)
+        .and_then(|p| p.staves.get(addr.staff))
+        .and_then(|s| s.measures.get(addr.measure))
+        .and_then(|m| m.voices.get(addr.voice))
+        .and_then(|v| v.get(addr.note))
+        .map(|n| &n.duration);
+    match dur {
+        Some(ruscore_core::Duration::Breve) => (fonts::smufl::REST_BREVE, 0.0),
+        Some(ruscore_core::Duration::Whole) => (fonts::smufl::REST_WHOLE, -space),
+        Some(ruscore_core::Duration::Half) => (fonts::smufl::REST_HALF, 0.0),
+        Some(ruscore_core::Duration::Eighth) => (fonts::smufl::REST_EIGHTH, 0.0),
+        Some(ruscore_core::Duration::Sixteenth) => (fonts::smufl::REST_SIXTEENTH, 0.0),
+        Some(ruscore_core::Duration::ThirtySecond) => (fonts::smufl::REST_THIRTY_SECOND, 0.0),
+        Some(ruscore_core::Duration::SixtyFourth) => (fonts::smufl::REST_SIXTY_FOURTH, 0.0),
+        _ => (fonts::smufl::REST_QUARTER, 0.0),
     }
 }
 

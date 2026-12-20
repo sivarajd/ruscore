@@ -1,21 +1,81 @@
 use crate::{Backend, Theme, Toolbar};
+use std::path::{Path, PathBuf};
 
 /// Action requested from the Start center.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StartAction {
     None,
     NewScore,
     OpenScore,
+    OpenRecent(PathBuf),
 }
 
-/// Start center page: New Score, Open Score, and MuseScore shortcut quick-reference.
+const MAX_RECENT_SCORES: usize = 8;
+
+/// Path where RuScore stores the recent scores list.
+pub fn recent_scores_path() -> PathBuf {
+    if let Some(dir) = std::env::var_os("APPDATA")
+        .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
+        .or_else(|| std::env::var_os("HOME"))
+    {
+        PathBuf::from(dir).join("RuScore").join("recent_scores.txt")
+    } else {
+        std::env::temp_dir().join("ruscore_recent_scores.txt")
+    }
+}
+
+/// Load persisted recent score paths (filtering out non-existent files).
+pub fn load_recent_scores() -> Vec<PathBuf> {
+    let Ok(raw) = std::fs::read_to_string(recent_scores_path()) else {
+        return Vec::new();
+    };
+    raw.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.exists())
+        .take(MAX_RECENT_SCORES)
+        .collect()
+}
+
+/// Record `path` at the top of the persisted recent scores list.
+pub fn record_recent_score(path: &Path) {
+    let canonical = path.to_path_buf();
+    let mut items: Vec<PathBuf> = load_recent_scores()
+        .into_iter()
+        .filter(|p| p != &canonical)
+        .collect();
+    items.insert(0, canonical);
+    items.truncate(MAX_RECENT_SCORES);
+
+    let dest = recent_scores_path();
+    if let Some(parent) = dest.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let text = items
+        .iter()
+        .filter_map(|p| p.to_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let _ = std::fs::write(dest, text);
+}
+
+/// Start center page: New Score, Open Score, Recent Scores, and MuseScore shortcut reference.
 pub struct StartPage {
     last_error: Option<String>,
+    recent_scores: Vec<PathBuf>,
 }
 
 impl StartPage {
     pub fn new() -> Self {
-        Self { last_error: None }
+        Self {
+            last_error: None,
+            recent_scores: load_recent_scores(),
+        }
+    }
+
+    pub fn refresh_recent(&mut self) {
+        self.recent_scores = load_recent_scores();
     }
 
     pub fn ui_action(&mut self, ui: &mut egui::Ui, backend: &Backend) -> StartAction {
@@ -77,6 +137,33 @@ impl StartPage {
                         }
                     });
                 });
+
+            if !self.recent_scores.is_empty() {
+                ui.add_space(16.0);
+                egui::Frame::new()
+                    .fill(Theme::PANEL_BG)
+                    .stroke(egui::Stroke::new(1.0, Theme::BORDER))
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .inner_margin(egui::Margin::same(14))
+                    .show(ui, |ui| {
+                        ui.set_width(420.0);
+                        ui.label(egui::RichText::new("Recent Scores").strong());
+                        ui.add_space(4.0);
+                        for path in &self.recent_scores {
+                            let name = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("score");
+                            if ui
+                                .button(name)
+                                .on_hover_text(path.display().to_string())
+                                .clicked()
+                            {
+                                action = StartAction::OpenRecent(path.clone());
+                            }
+                        }
+                    });
+            }
 
             ui.add_space(28.0);
 
@@ -145,6 +232,7 @@ impl StartPage {
                 true
             }
             StartAction::OpenScore => Toolbar::open_file_dialog(backend),
+            StartAction::OpenRecent(path) => backend.load_score(&path).is_ok(),
             StartAction::None => false,
         }
     }

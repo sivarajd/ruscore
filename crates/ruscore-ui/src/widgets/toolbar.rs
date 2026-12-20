@@ -127,7 +127,7 @@ impl<'a> Toolbar<'a> {
                             Some("svg") => LilyPondFormat::Svg,
                             _ => LilyPondFormat::Pdf,
                         };
-                        let _ = self.backend.compile_lilypond(&path, format);
+                        self.backend.compile_lilypond_async(path, format);
                     }
                     ui.close();
                 }

@@ -3,10 +3,7 @@ use crate::widgets::palette::Palette;
 use crate::widgets::score_view::ScoreView;
 use crate::widgets::toolbar::Toolbar;
 use crate::{Backend, Theme};
-use ruscore_core::{
-    deserialize_clipboard_notes, serialize_clipboard_notes, Duration, Note, NoteAddr, Pitch,
-    SelectionFilter, Step,
-};
+use ruscore_core::{Duration, Note, NoteAddr, Pitch, SelectionFilter, Step};
 
 /// Main MuseScore-compatible score editor workspace.
 ///
@@ -16,9 +13,9 @@ use ruscore_core::{
 /// - Center: ScoreView canvas (insertion caret, ghost note preview, voice dimming, selection highlight)
 /// - Right (F8): Properties / Inspector panel (selected note + persistent score structure controls)
 pub struct EditorPage {
-    palette: Palette,
+    pub(crate) palette: Palette,
     inspector: Inspector,
-    score_view: ScoreView,
+    pub(crate) score_view: ScoreView,
     /// Next insertion position used during sequential note input.
     entry_cursor: NoteAddr,
     pub selection_filter: SelectionFilter,
@@ -26,7 +23,7 @@ pub struct EditorPage {
     pub show_palettes: bool,
     pub show_inspector: bool,
     /// In-app clipboard fallback if OS clipboard is unavailable or empty.
-    internal_clipboard: Option<String>,
+    pub(crate) internal_clipboard: Option<String>,
 }
 
 impl EditorPage {
@@ -79,7 +76,7 @@ impl EditorPage {
         self.entry_cursor.voice = v;
     }
 
-    fn filtered_selection(&self, backend: &Backend) -> Vec<NoteAddr> {
+    pub(crate) fn filtered_selection(&self, backend: &Backend) -> Vec<NoteAddr> {
         if self.selection_filter.is_all_enabled() {
             return self.score_view.selected_items.clone();
         }
@@ -170,8 +167,7 @@ impl EditorPage {
                 self.toggle_slur_on_selection(backend);
             }
             if actions.toggle_triplet && has_selection {
-                let items = self.filtered_selection(backend);
-                backend.toggle_triplet(&items);
+                self.apply_triplet(backend);
             }
             if actions.beam_join && has_selection {
                 let items = self.filtered_selection(backend);
@@ -333,7 +329,7 @@ impl EditorPage {
 
     pub fn set_visible(&mut self, _visible: bool) {}
 
-    fn target_addr_for_insert(&self) -> NoteAddr {
+    pub(crate) fn target_addr_for_insert(&self) -> NoteAddr {
         self.entry_cursor.clone()
     }
 
@@ -344,31 +340,18 @@ impl EditorPage {
         addr: NoteAddr,
         backend: &mut Backend,
     ) {
-        let center_y = self.score_view.svg_size().y / 2.0;
-        let step_size = 14.0;
-        let steps_from_center = ((center_y - click_pos.y) / step_size).round() as i32;
-
-        let step_names = [
-            Step::C,
-            Step::D,
-            Step::E,
-            Step::F,
-            Step::G,
-            Step::A,
-            Step::B,
-        ];
-        let octave_offset = steps_from_center.div_euclid(7);
-        let step_idx = steps_from_center.rem_euclid(7) as usize;
-        let step = step_names[step_idx].clone();
-        let octave = (4i32 + octave_offset).clamp(0, 8) as i8;
-
-        let (_step, _octave, alter, duration, dot_count, is_rest) = self.palette.params();
-        let pitch = Pitch {
-            step,
-            octave,
-            alter,
-            microtone_cents: 0,
-        };
+        let (step, octave, alter, duration, dot_count, is_rest) = self.palette.params();
+        let mut pitch = self
+            .score_view
+            .snap_pitch_at(click_pos, backend.score())
+            .map(|(_, p)| p)
+            .unwrap_or_else(|| Pitch {
+                step,
+                octave,
+                alter: 0,
+                microtone_cents: 0,
+            });
+        pitch.alter = alter;
 
         self.insert_note_and_advance(backend, addr, Some(pitch), duration, dot_count, is_rest);
     }
@@ -491,7 +474,7 @@ impl EditorPage {
         }
     }
 
-    fn delete_selected(&mut self, backend: &mut Backend) {
+    pub(crate) fn delete_selected(&mut self, backend: &mut Backend) {
         if self.score_view.has_notehead_selection() {
             let entries = self.score_view.selected_pitches.clone();
             let mut whole_notes = Vec::new();
@@ -885,10 +868,7 @@ impl EditorPage {
                         }
                     }
                     egui::Key::Num3 => {
-                        let items = self.filtered_selection(backend);
-                        if !items.is_empty() {
-                            backend.toggle_triplet(&items);
-                        }
+                        self.apply_triplet(backend);
                     }
                     egui::Key::Enter => {
                         let m_idx = self.score_view.selected.as_ref().map_or(0, |a| a.measure);
@@ -1102,88 +1082,6 @@ impl EditorPage {
         }
     }
 
-    fn collect_clipboard_notes(&self, backend: &Backend) -> Vec<Note> {
-        let mut addrs = self.filtered_selection(backend);
-        if addrs.is_empty() {
-            if let Some(a) = &self.score_view.selected {
-                addrs.push(a.clone());
-            }
-        }
-        // Sort in chronological score order before serializing.
-        addrs.sort_by_key(|a| (a.part, a.staff, a.measure, a.voice, a.note));
-        addrs
-            .iter()
-            .filter_map(|addr| backend.app().note_at(addr).cloned())
-            .map(|mut n| {
-                if !self.selection_filter.dynamics {
-                    n.dynamic = None;
-                }
-                if !self.selection_filter.articulations {
-                    n.articulations.clear();
-                }
-                if !self.selection_filter.ties {
-                    n.tie_start = false;
-                    n.tie_end = false;
-                }
-                n
-            })
-            .collect()
-    }
-
-    fn copy_selected(&mut self, backend: &mut Backend) {
-        let notes = self.collect_clipboard_notes(backend);
-        if notes.is_empty() {
-            return;
-        }
-        let Ok(clip) = serialize_clipboard_notes(&notes) else {
-            return;
-        };
-        self.internal_clipboard = Some(clip.clone());
-        if let Ok(mut clipboard) = arboard::Clipboard::new() {
-            let _ = clipboard.set_text(clip);
-        }
-        backend.set_status(format!("Copied {} note(s)", notes.len()), false);
-    }
-
-    fn cut_selected(&mut self, backend: &mut Backend) {
-        let notes = self.collect_clipboard_notes(backend);
-        if notes.is_empty() {
-            return;
-        }
-        if let Ok(clip) = serialize_clipboard_notes(&notes) {
-            self.internal_clipboard = Some(clip.clone());
-            if let Ok(mut clipboard) = arboard::Clipboard::new() {
-                let _ = clipboard.set_text(clip);
-            }
-        }
-        let count = notes.len();
-        self.delete_selected(backend);
-        backend.set_status(format!("Cut {count} note(s)"), false);
-    }
-
-    fn paste_selected(&mut self, backend: &mut Backend) {
-        let os_text = arboard::Clipboard::new()
-            .ok()
-            .and_then(|mut c| c.get_text().ok());
-        self.paste_from_text_or_internal(backend, os_text.as_deref().unwrap_or(""));
-    }
-
-    fn paste_from_text_or_internal(&mut self, backend: &mut Backend, text: &str) {
-        let notes = deserialize_clipboard_notes(text).or_else(|| {
-            self.internal_clipboard
-                .as_deref()
-                .and_then(deserialize_clipboard_notes)
-        });
-        let Some(notes) = notes else {
-            return;
-        };
-        let target = self.target_addr_for_insert();
-        if self.palette.insert_mode {
-            backend.paste_notes_reflow(&target, notes);
-        } else {
-            backend.paste_notes_overwrite(&target, notes);
-        }
-    }
     fn transpose_selection(&mut self, backend: &mut Backend, semitones: i8) -> bool {
         if self.score_view.has_notehead_selection() {
             let entries = self.score_view.selected_pitches.clone();
@@ -1210,6 +1108,53 @@ impl EditorPage {
             return false;
         }
         backend.transpose_notes(&items, semitones)
+    }
+
+    fn apply_triplet(&mut self, backend: &mut Backend) {
+        let items = self.filtered_selection(backend);
+        if items.is_empty() {
+            return;
+        }
+        let was_single_split = items.len() == 1
+            && backend
+                .app()
+                .note_at(&items[0])
+                .is_some_and(|n| n.tuplet.is_none());
+        let was_pitched = was_single_split
+            && backend
+                .app()
+                .note_at(&items[0])
+                .is_some_and(|n| !n.is_rest);
+
+        if !backend.toggle_triplet(&items) {
+            return;
+        }
+        let first = &items[0];
+        if was_single_split {
+            if let Some(sub_dur) = backend.app().note_at(first).map(|n| n.duration.clone()) {
+                self.palette.set_duration(sub_dur);
+            }
+            if self.palette.note_input_active && was_pitched {
+                let next = NoteAddr {
+                    note: first.note + 1,
+                    ..first.clone()
+                };
+                self.score_view.set_single_selection(Some(next.clone()));
+                self.entry_cursor = next;
+            }
+        } else {
+            // Unwrapped a triplet: clamp selection to valid note index & sync palette duration.
+            let max_idx = voice_len_at(backend, first).unwrap_or(1).saturating_sub(1);
+            let clamped = NoteAddr {
+                note: first.note.min(max_idx),
+                ..first.clone()
+            };
+            if let Some(parent_dur) = backend.app().note_at(&clamped).map(|n| n.duration.clone()) {
+                self.palette.set_duration(parent_dur);
+            }
+            self.score_view.set_single_selection(Some(clamped.clone()));
+            self.entry_cursor = clamped;
+        }
     }
 
     fn toggle_slur_on_selection(&mut self, backend: &mut Backend) {
@@ -1363,6 +1308,7 @@ fn collect_all_note_addrs(score: &ruscore_core::Score) -> Vec<NoteAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ruscore_core::{deserialize_clipboard_notes, serialize_clipboard_notes};
 
     fn enter_pitch(editor: &mut EditorPage, backend: &mut Backend, step: Step) {
         editor.palette.set_step(step);

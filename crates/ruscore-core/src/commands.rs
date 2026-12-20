@@ -1,0 +1,159 @@
+use acorde_core::*;
+
+pub(crate) fn build_cycle_enharmonic_cmd(addr: &NoteAddr) -> Result<Command, acorde_core::Error> {
+    let val = serde_json::json!({
+        "part_index": addr.part,
+        "staff_index": addr.staff,
+        "measure_index": addr.measure,
+        "voice": addr.voice,
+        "note_index": addr.note,
+        "pitch_index": serde_json::Value::Null,
+    });
+    serde_json::from_value::<CycleEnharmonicSpellingCmd>(val)
+        .map(Command::CycleEnharmonicSpelling)
+        .map_err(|e| acorde_core::Error::InvalidCommand(e.to_string()))
+}
+
+pub(crate) fn build_add_pitch_cmd(
+    addr: &NoteAddr,
+    pitch: Pitch,
+) -> Result<Command, acorde_core::Error> {
+    let val = serde_json::json!({
+        "part_index": addr.part,
+        "staff_index": addr.staff,
+        "measure_index": addr.measure,
+        "voice": addr.voice,
+        "note_index": addr.note,
+        "pitch": pitch,
+    });
+    serde_json::from_value::<AddPitchCmd>(val)
+        .map(Command::AddPitch)
+        .map_err(|e| acorde_core::Error::InvalidCommand(e.to_string()))
+}
+
+pub(crate) fn replace_with_rest_commands(
+    addr: &NoteAddr,
+    existing: Note,
+) -> Result<Vec<Command>, acorde_core::Error> {
+    let del_cmd = build_delete_note_cmd(
+        existing.id,
+        addr.part,
+        addr.staff,
+        addr.measure,
+        addr.voice,
+    )?;
+    let mut add_rest = AddNoteCmd::default();
+    add_rest.part_index = addr.part;
+    add_rest.staff_index = addr.staff;
+    add_rest.measure_index = addr.measure;
+    add_rest.voice = addr.voice;
+    add_rest.position = addr.note;
+    add_rest.pitch = None;
+    add_rest.duration = existing.duration;
+    add_rest.dot_count = existing.dot_count;
+    add_rest.is_rest = true;
+    add_rest.tuplet = existing.tuplet;
+    Ok(vec![del_cmd, Command::AddNote(add_rest)])
+}
+
+pub(crate) fn build_delete_note_cmd(
+    note_id: String,
+    part_index: usize,
+    staff_index: usize,
+    measure_index: usize,
+    voice: usize,
+) -> Result<Command, acorde_core::Error> {
+    let val = serde_json::json!({
+        "note_id": note_id,
+        "part_index": part_index,
+        "staff_index": staff_index,
+        "measure_index": measure_index,
+        "voice": voice,
+    });
+    serde_json::from_value::<DeleteNoteCmd>(val)
+        .map(Command::DeleteNote)
+        .map_err(|e| acorde_core::Error::InvalidCommand(e.to_string()))
+}
+
+pub(crate) fn build_set_duration_cmd(
+    addr: &NoteAddr,
+    duration: Duration,
+    dot_count: u8,
+) -> Result<Command, acorde_core::Error> {
+    let val = serde_json::json!({
+        "part_index": addr.part,
+        "staff_index": addr.staff,
+        "measure_index": addr.measure,
+        "voice": addr.voice,
+        "note_index": addr.note,
+        "duration": duration,
+        "dot_count": dot_count,
+    });
+    serde_json::from_value::<SetDurationCmd>(val)
+        .map(Command::SetDuration)
+        .map_err(|e| acorde_core::Error::InvalidCommand(e.to_string()))
+}
+
+pub(crate) fn build_toggle_tie_cmd(addr: &NoteAddr) -> Result<Command, acorde_core::Error> {
+    let val = serde_json::json!({
+        "part_index": addr.part,
+        "staff_index": addr.staff,
+        "measure_index": addr.measure,
+        "voice": addr.voice,
+        "note_index": addr.note,
+    });
+    serde_json::from_value::<ToggleTieCmd>(val)
+        .map(Command::ToggleTie)
+        .map_err(|e| acorde_core::Error::InvalidCommand(e.to_string()))
+}
+
+pub(crate) fn build_toggle_articulation_cmd(
+    addr: &NoteAddr,
+    articulation: Articulation,
+) -> Result<Command, acorde_core::Error> {
+    let val = serde_json::json!({
+        "part_index": addr.part,
+        "staff_index": addr.staff,
+        "measure_index": addr.measure,
+        "voice": addr.voice,
+        "note_index": addr.note,
+        "articulation": articulation,
+    });
+    serde_json::from_value::<ToggleArticulationCmd>(val)
+        .map(Command::ToggleArticulation)
+        .map_err(|e| acorde_core::Error::InvalidCommand(e.to_string()))
+}
+
+pub(crate) fn build_set_dynamic_cmd(
+    addr: &NoteAddr,
+    dynamic: Option<Dynamic>,
+) -> Result<Command, acorde_core::Error> {
+    let val = serde_json::json!({
+        "part_index": addr.part,
+        "staff_index": addr.staff,
+        "measure_index": addr.measure,
+        "voice": addr.voice,
+        "note_index": addr.note,
+        "dynamic": dynamic,
+    });
+    serde_json::from_value::<SetDynamicCmd>(val)
+        .map(Command::SetDynamic)
+        .map_err(|e| acorde_core::Error::InvalidCommand(e.to_string()))
+}
+
+pub(crate) fn build_set_tuplet_cmd(
+    addr: &NoteAddr,
+    tuplet: Option<TupletInfo>,
+) -> Result<Command, acorde_core::Error> {
+    let val = serde_json::json!({
+        "part_index": addr.part,
+        "staff_index": addr.staff,
+        "measure_index": addr.measure,
+        "voice_index": addr.voice,
+        "note_index": addr.note,
+        "tuplet": tuplet,
+    });
+    serde_json::from_value::<SetTupletCmd>(val)
+        .map(Command::SetTuplet)
+        .map_err(|e| acorde_core::Error::InvalidCommand(e.to_string()))
+}

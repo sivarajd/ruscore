@@ -6,9 +6,9 @@ use ruscore_layout::{compute_layout, LayoutConfig, LayoutResult};
 /// Default SMuFL engraving font family (MuseScore 4's Leland, SIL OFL 1.1).
 pub const DEFAULT_SMUFL_FONT: &str = "Leland";
 
-/// Extra left clearance (in staff spaces) applied to SMuFL clefs so Leland's
-/// wider `gClef` has clean breathing room before time signatures and first notes.
-const SMUFL_CLEF_SHIFT_SPACES: f32 = 1.4;
+/// Extra left clearance (in staff spaces) applied to SMuFL clefs, key signatures,
+/// and time signatures so Leland's wider glyphs have clean breathing room before the first note.
+const SMUFL_CLEF_SHIFT_SPACES: f32 = 2.0;
 
 /// Default MuseScore-proportioned SVG rendering options.
 pub fn default_sheet_options() -> SvgRenderOptions {
@@ -120,6 +120,25 @@ fn shift_smufl_clefs_left(svg: &str, staff_size: f32) -> String {
     out = shift_attr_for_marker(&out, "class=\"acorde-clef ", "x=\"", -shift, Some(base_x1));
     out = shift_attr_for_marker(&out, "class=\"acorde-measure-number\"", "x=\"", -shift, Some(base_x1));
     out = shift_vertical_opening_barlines(&out, base_x1, -shift);
+
+    // Also shift opening key/time signatures left (by 60% of `shift`) so the first note
+    // gets extra breathing room after the time signature without crowding the clef.
+    let sig_shift = shift * 0.6;
+    if sig_shift > 0.1 {
+        let tx = format!("translate(-{sig_shift:.2}, 0)");
+        out = out.replace(
+            "<g class=\"acorde-key-sig\">",
+            &format!("<g transform=\"{tx}\" class=\"acorde-key-sig\">"),
+        );
+        out = out.replace(
+            "<g class=\"acorde-time-sig\">",
+            &format!("<g transform=\"{tx}\" class=\"acorde-time-sig\">"),
+        );
+        out = out.replace(
+            "<g class=\"acorde-time-sig ",
+            &format!("<g transform=\"{tx}\" class=\"acorde-time-sig "),
+        );
+    }
     out
 }
 
@@ -237,6 +256,11 @@ mod tests {
         assert!(
             adj_time_x - adj_clef_x > 38.0,
             "expected comfortable gap between clef and time signature"
+        );
+        assert!(
+            adjusted.contains("transform=\"translate(-")
+                && adjusted.contains("class=\"acorde-time-sig\""),
+            "expected time signature shifted left to open clearance before first note"
         );
     }
 }

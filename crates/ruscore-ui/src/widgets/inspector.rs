@@ -1,5 +1,8 @@
 use crate::{Backend, Theme};
-use ruscore_core::{Articulation, Clef, Duration, Dynamic, NoteAddr};
+use ruscore_core::{
+    format_chord_symbol, parse_chord_symbol, Articulation, Barline, Clef, Duration, Dynamic,
+    NoteAddr,
+};
 
 /// Right MuseScore-style Properties / Inspector panel (F8).
 ///
@@ -7,6 +10,7 @@ use ruscore_core::{Articulation, Clef, Duration, Dynamic, NoteAddr};
 #[derive(Default)]
 pub struct Inspector {
     selected: Option<NoteAddr>,
+    selected_count: usize,
     new_part_name: String,
     del_part_idx: usize,
     staff_part_idx: usize,
@@ -20,6 +24,17 @@ pub struct Inspector {
     transpose_part_idx: usize,
     transpose_staff_idx: usize,
     transpose_semitones: i8,
+    chord_input: String,
+    chord_addr: Option<NoteAddr>,
+    rehearsal_input: String,
+    rehearsal_meas: Option<usize>,
+    meta_title: String,
+    meta_subtitle: String,
+    meta_composer: String,
+    meta_lyricist: String,
+    meta_copyright: String,
+    meta_revision: u64,
+    copied_measure: Option<String>,
 }
 
 impl Inspector {
@@ -28,7 +43,13 @@ impl Inspector {
     }
 
     pub fn set_selected(&mut self, addr: Option<NoteAddr>) {
+        self.selected_count = usize::from(addr.is_some());
         self.selected = addr;
+    }
+
+    pub fn set_selection_count(&mut self, count: usize, primary: Option<NoteAddr>) {
+        self.selected_count = count;
+        self.selected = primary;
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, backend: &mut Backend) -> bool {
@@ -42,7 +63,23 @@ impl Inspector {
             egui::CollapsingHeader::new("Selection")
                 .default_open(true)
                 .show(ui, |ui| {
-                    if let Some(addr) = self.selected.clone() {
+                    if self.selected_count > 1 {
+                        ui.strong(format!("{} notes selected", self.selected_count));
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(
+                                    "Use Up/Down, Ctrl+Up/Down, Palettes, Tie, or Delete to edit all selected notes.",
+                                )
+                                .small()
+                                .color(Theme::MUTED_TEXT),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(4.0);
+                        if ui.button("Delete Selected").clicked() {
+                            deleted_selected = true;
+                        }
+                    } else if let Some(addr) = self.selected.clone() {
                         if let Some(note) = backend.app().note_at(&addr).cloned() {
                             ui.label(
                                 egui::RichText::new(format!(
@@ -118,6 +155,13 @@ impl Inspector {
                                     backend.toggle_tie(&addr);
                                 }
                                 if ui
+                                    .selectable_label(note.tuplet.is_some(), "3:2")
+                                    .on_hover_text("Toggle triplet (Ctrl+3)")
+                                    .clicked()
+                                {
+                                    backend.toggle_triplet(std::slice::from_ref(&addr));
+                                }
+                                if ui
                                     .selectable_label(
                                         note.articulations.contains(&Articulation::Staccato),
                                         "Staccato",
@@ -134,6 +178,34 @@ impl Inspector {
                                     .clicked()
                                 {
                                     backend.toggle_articulation(&addr, Articulation::Accent);
+                                }
+                            });
+
+                            // Chord symbol input
+                            if self.chord_addr.as_ref() != Some(&addr) {
+                                self.chord_addr = Some(addr.clone());
+                                self.chord_input = note
+                                    .chord_symbol
+                                    .as_ref()
+                                    .map(format_chord_symbol)
+                                    .unwrap_or_default();
+                            }
+                            ui.horizontal(|ui| {
+                                ui.label("Chord:");
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(&mut self.chord_input)
+                                        .desired_width(90.0)
+                                        .hint_text("e.g. Cmaj7"),
+                                );
+                                let enter =
+                                    resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                if enter || ui.button("Set").clicked() {
+                                    let parsed = parse_chord_symbol(&self.chord_input);
+                                    backend.set_chord_symbol(&addr, parsed);
+                                }
+                                if note.chord_symbol.is_some() && ui.button("×").clicked() {
+                                    self.chord_input.clear();
+                                    backend.set_chord_symbol(&addr, None);
                                 }
                             });
 
@@ -433,6 +505,186 @@ impl Inspector {
                         }
                     });
                 });
+
+            ui.add_space(6.0);
+
+            // Measure-level ops (Barlines, Breaks, Rehearsal Mark, Copy/Paste)
+            let active_meas = self.selected.as_ref().map_or(0, |a| a.measure);
+            let active_part = self.selected.as_ref().map_or(0, |a| a.part);
+            let active_staff = self.selected.as_ref().map_or(0, |a| a.staff);
+            egui::CollapsingHeader::new(format!("Measure {}", active_meas + 1))
+                .default_open(false)
+                .show(ui, |ui| {
+                    let meas_info = backend
+                        .score()
+                        .parts
+                        .get(active_part)
+                        .and_then(|p| p.staves.get(active_staff))
+                        .and_then(|s| s.measures.get(active_meas))
+                        .map(|m| {
+                            (
+                                m.barline_left.clone(),
+                                m.barline_right.clone(),
+                                m.system_break,
+                                m.page_break,
+                                m.rehearsal.clone(),
+                            )
+                        });
+                    if let Some((bl_left, bl_right, sys_brk, page_brk, reh)) = meas_info {
+                        ui.horizontal(|ui| {
+                            ui.label("Right Barline:");
+                            egui::ComboBox::from_id_salt("insp_barline_right")
+                                .selected_text(barline_label(&bl_right))
+                                .show_ui(ui, |ui| {
+                                    for b in [
+                                        Barline::Normal,
+                                        Barline::Double,
+                                        Barline::Final,
+                                        Barline::RepeatEnd,
+                                        Barline::RepeatBoth,
+                                        Barline::Dashed,
+                                        Barline::Dotted,
+                                        Barline::Invisible,
+                                    ] {
+                                        if ui
+                                            .selectable_label(bl_right == b, barline_label(&b))
+                                            .clicked()
+                                        {
+                                            backend.set_barline(active_meas, "right", b);
+                                        }
+                                    }
+                                });
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Left Barline:");
+                            egui::ComboBox::from_id_salt("insp_barline_left")
+                                .selected_text(barline_label(&bl_left))
+                                .show_ui(ui, |ui| {
+                                    for b in [
+                                        Barline::Normal,
+                                        Barline::RepeatStart,
+                                        Barline::Double,
+                                    ] {
+                                        if ui
+                                            .selectable_label(bl_left == b, barline_label(&b))
+                                            .clicked()
+                                        {
+                                            backend.set_barline(active_meas, "left", b);
+                                        }
+                                    }
+                                });
+                        });
+
+                        ui.horizontal(|ui| {
+                            let mut sb = sys_brk;
+                            if ui.checkbox(&mut sb, "System Break").changed() {
+                                backend.set_system_break(active_meas, sb);
+                            }
+                            let mut pb = page_brk;
+                            if ui.checkbox(&mut pb, "Page Break").changed() {
+                                backend.set_page_break(active_meas, pb);
+                            }
+                        });
+
+                        if self.rehearsal_meas != Some(active_meas) {
+                            self.rehearsal_meas = Some(active_meas);
+                            self.rehearsal_input = reh.clone().unwrap_or_default();
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label("Rehearsal:");
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.rehearsal_input)
+                                    .desired_width(60.0)
+                                    .hint_text("A, B..."),
+                            );
+                            let enter =
+                                resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            if enter || ui.button("Set").clicked() {
+                                backend.set_rehearsal_mark(
+                                    active_meas,
+                                    Some(self.rehearsal_input.clone()),
+                                );
+                            }
+                            if reh.is_some() && ui.button("×").clicked() {
+                                self.rehearsal_input.clear();
+                                backend.set_rehearsal_mark(active_meas, None);
+                            }
+                        });
+
+                        ui.horizontal(|ui| {
+                            if ui.button("Copy Measure").clicked() {
+                                if let Some(json) =
+                                    backend.copy_measure_json(active_part, active_staff, active_meas)
+                                {
+                                    self.copied_measure = Some(json);
+                                    backend.set_status(
+                                        format!("Copied measure {}", active_meas + 1),
+                                        false,
+                                    );
+                                }
+                            }
+                            ui.add_enabled_ui(self.copied_measure.is_some(), |ui| {
+                                if ui.button("Paste Measure").clicked() {
+                                    if let Some(json) = self.copied_measure.as_deref() {
+                                        backend.paste_measure_json(
+                                            active_part,
+                                            active_staff,
+                                            active_meas,
+                                            json,
+                                        );
+                                    }
+                                }
+                            });
+                        });
+                    }
+                });
+
+            ui.add_space(6.0);
+
+            // Score Metadata (Title, Subtitle, Composer, Lyricist, Copyright)
+            let rev = backend.score_revision();
+            if self.meta_revision != rev || (rev == 0 && self.meta_title.is_empty()) {
+                let m = &backend.score().metadata;
+                self.meta_title = m.title.clone();
+                self.meta_subtitle = m.print_subtitle.clone();
+                self.meta_composer = m.composer.clone();
+                self.meta_lyricist = m.lyricist.clone();
+                self.meta_copyright = m.copyright.clone();
+                self.meta_revision = rev;
+            }
+            egui::CollapsingHeader::new("Score Metadata")
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Title:");
+                        ui.text_edit_singleline(&mut self.meta_title);
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Subtitle:");
+                        ui.text_edit_singleline(&mut self.meta_subtitle);
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Composer:");
+                        ui.text_edit_singleline(&mut self.meta_composer);
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Lyricist:");
+                        ui.text_edit_singleline(&mut self.meta_lyricist);
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Copyright:");
+                        ui.text_edit_singleline(&mut self.meta_copyright);
+                    });
+                    if ui.button("Apply Metadata").clicked() {
+                        backend.set_metadata(
+                            Some(self.meta_title.clone()),
+                            Some(self.meta_subtitle.clone()),
+                            Some(self.meta_composer.clone()),
+                            Some(self.meta_lyricist.clone()),
+                            Some(self.meta_copyright.clone()),
+                        );
+                    }
+                });
         });
 
         deleted_selected
@@ -465,5 +717,20 @@ fn dynamic_label(dyn_val: &Dynamic) -> &'static str {
         Dynamic::Fp => "fp",
         Dynamic::Sfz => "sfz",
         _ => "?",
+    }
+}
+
+fn barline_label(b: &Barline) -> &'static str {
+    match b {
+        Barline::Normal => "Normal",
+        Barline::Double => "Double",
+        Barline::Final => "Final",
+        Barline::RepeatStart => "Repeat Start |:",
+        Barline::RepeatEnd => "Repeat End :|",
+        Barline::RepeatBoth => "Repeat Both :|:",
+        Barline::Dashed => "Dashed",
+        Barline::Dotted => "Dotted",
+        Barline::Invisible => "Invisible",
+        _ => "Normal",
     }
 }

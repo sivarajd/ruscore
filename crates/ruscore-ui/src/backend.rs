@@ -1,7 +1,7 @@
-use ruscore_audio::AudioEngine;
+use ruscore_audio::{AudioEngine, ScorePlaybackConfig};
 use ruscore_core::{
     AddMeasureCmd, AddPartCmd, AddStaffCmd, AppScore, Articulation, Clef, Command, DeleteMeasureCmd,
-    DeletePartCmd, DeleteStaffCmd, Duration, Dynamic, NoteAddr, Score, SetClefCmd,
+    DeletePartCmd, DeleteStaffCmd, Duration, Dynamic, NoteAddr, PlaybackEvent, Score, SetClefCmd,
     SetKeySignatureCmd, SetTempoCmd, SetTimeSignatureCmd, SetTransposeCmd,
 };
 use ruscore_io::{load_app_score, save_app_score};
@@ -21,6 +21,8 @@ pub struct Backend {
     score_revision: u64,
     current_path: Option<PathBuf>,
     tempo_multiplier: f32,
+    metronome_enabled: bool,
+    playback_events: Vec<PlaybackEvent>,
     status_message: Option<(String, bool)>,
 }
 
@@ -40,6 +42,8 @@ impl Backend {
             score_revision: 1,
             current_path: None,
             tempo_multiplier: 1.0,
+            metronome_enabled: false,
+            playback_events: Vec::new(),
             status_message,
         }
     }
@@ -92,6 +96,21 @@ impl Backend {
 
     pub fn set_tempo_multiplier(&mut self, mult: f32) {
         self.tempo_multiplier = mult.clamp(0.5, 2.0);
+    }
+
+    pub fn metronome_enabled(&self) -> bool {
+        self.metronome_enabled
+    }
+
+    pub fn set_metronome_enabled(&mut self, enabled: bool) {
+        self.metronome_enabled = enabled;
+    }
+
+    pub fn active_playback_addrs(&self) -> Vec<NoteAddr> {
+        if !self.is_playing() {
+            return Vec::new();
+        }
+        AudioEngine::active_note_addrs_at(&self.playback_events, self.get_position_secs())
     }
 
     pub fn apply_command(&mut self, cmd: Command) -> bool {
@@ -246,16 +265,657 @@ impl Backend {
         }
     }
 
+    pub fn transpose_note(&mut self, addr: &NoteAddr, semitones: i8) -> bool {
+        match self.app.transpose_note(addr, semitones) {
+            Ok(_) => {
+                self.dirty = true;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    pub fn transpose_notes(&mut self, addrs: &[NoteAddr], semitones: i8) -> bool {
+        if addrs.len() == 1 {
+            return self.transpose_note(&addrs[0], semitones);
+        }
+        match self.app.transpose_notes(addrs, semitones) {
+            Ok(_) => {
+                self.dirty = true;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    pub fn transpose_pitches_in_note(
+        &mut self,
+        addr: &NoteAddr,
+        pitch_indices: &[usize],
+        semitones: i8,
+    ) -> bool {
+        match self
+            .app
+            .transpose_pitches_in_note(addr, pitch_indices, semitones)
+        {
+            Ok(_) => {
+                self.dirty = true;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                true
+            }
+            Err(e) => {
+                self.set_status(format!("{e}"), true);
+                false
+            }
+        }
+    }
+
+    pub fn transpose_pitch_in_note(
+        &mut self,
+        addr: &NoteAddr,
+        pitch_index: usize,
+        semitones: i8,
+    ) -> bool {
+        self.transpose_pitches_in_note(addr, &[pitch_index], semitones)
+    }
+
+    pub fn delete_notes(&mut self, addrs: &[NoteAddr]) -> bool {
+        if addrs.is_empty() {
+            return false;
+        }
+        if addrs.len() == 1 {
+            let a = &addrs[0];
+            return self.delete_note(a.part, a.staff, a.measure, a.voice, a.note);
+        }
+        match self.app.delete_notes(addrs) {
+            Ok(_) => {
+                self.dirty = true;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                self.set_status(format!("Deleted {} notes", addrs.len()), false);
+                true
+            }
+            Err(e) => {
+                self.set_status(format!("Delete failed: {e}"), true);
+                false
+            }
+        }
+    }
+
+    pub fn remove_notes_ripple(&mut self, addrs: &[NoteAddr]) -> bool {
+        if addrs.is_empty() {
+            return false;
+        }
+        let res = self.app.remove_notes_ripple(addrs);
+        match res {
+            Ok(_) => {
+                self.dirty = true;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                self.set_status(
+                    if addrs.len() == 1 {
+                        "Removed note/rest slot".to_string()
+                    } else {
+                        format!("Removed {} slots", addrs.len())
+                    },
+                    false,
+                );
+                true
+            }
+            Err(e) => {
+                self.set_status(format!("Remove failed: {e}"), true);
+                false
+            }
+        }
+    }
+
+    pub fn set_notes_duration(
+        &mut self,
+        addrs: &[NoteAddr],
+        duration: Duration,
+        dot_count: u8,
+    ) -> bool {
+        if addrs.is_empty() {
+            return false;
+        }
+        if addrs.len() == 1 {
+            return self.set_note_duration(&addrs[0], duration, dot_count);
+        }
+        match self.app.set_notes_duration(addrs, duration, dot_count) {
+            Ok(_) => {
+                self.dirty = true;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                true
+            }
+            Err(e) => {
+                self.set_status(format!("Set duration failed: {e}"), true);
+                false
+            }
+        }
+    }
+
+    pub fn toggle_notes_tie(&mut self, addrs: &[NoteAddr]) -> bool {
+        if addrs.is_empty() {
+            return false;
+        }
+        if addrs.len() == 1 {
+            return self.toggle_tie(&addrs[0]);
+        }
+        match self.app.toggle_notes_tie(addrs) {
+            Ok(_) => {
+                self.dirty = true;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                true
+            }
+            Err(e) => {
+                self.set_status(format!("Toggle tie failed: {e}"), true);
+                false
+            }
+        }
+    }
+
+    pub fn toggle_notes_articulation(
+        &mut self,
+        addrs: &[NoteAddr],
+        articulation: Articulation,
+    ) -> bool {
+        if addrs.is_empty() {
+            return false;
+        }
+        if addrs.len() == 1 {
+            return self.toggle_articulation(&addrs[0], articulation);
+        }
+        match self.app.toggle_notes_articulation(addrs, articulation) {
+            Ok(_) => {
+                self.dirty = true;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                true
+            }
+            Err(e) => {
+                self.set_status(format!("Toggle articulation failed: {e}"), true);
+                false
+            }
+        }
+    }
+
+    pub fn set_notes_dynamic(&mut self, addrs: &[NoteAddr], dynamic: Option<Dynamic>) -> bool {
+        if addrs.is_empty() {
+            return false;
+        }
+        if addrs.len() == 1 {
+            return self.set_dynamic(&addrs[0], dynamic);
+        }
+        match self.app.set_notes_dynamic(addrs, dynamic) {
+            Ok(_) => {
+                self.dirty = true;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                true
+            }
+            Err(e) => {
+                self.set_status(format!("Set dynamic failed: {e}"), true);
+                false
+            }
+        }
+    }
+
+    pub fn insert_note_reflow(&mut self, addr: &NoteAddr, note: ruscore_core::Note) -> bool {
+        match self.app.insert_note_reflow(addr, note) {
+            Ok(_) => {
+                self.dirty = true;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                true
+            }
+            Err(e) => {
+                self.set_status(format!("Insert reflow failed: {e}"), true);
+                false
+            }
+        }
+    }
+
+    pub fn set_duration_reflow(
+        &mut self,
+        addr: &NoteAddr,
+        duration: Duration,
+        dot_count: u8,
+    ) -> bool {
+        match self.app.set_duration_reflow(addr, duration, dot_count) {
+            Ok(_) => {
+                self.dirty = true;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                true
+            }
+            Err(e) => {
+                self.set_status(format!("Reflow duration failed: {e}"), true);
+                false
+            }
+        }
+    }
+
+    pub fn overwrite_note_at(&mut self, addr: &NoteAddr, note: ruscore_core::Note) -> bool {
+        match self.app.overwrite_note_at(addr, note) {
+            Ok(_) => {
+                self.dirty = true;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                true
+            }
+            Err(e) => {
+                self.set_status(format!("Overwrite failed: {e}"), true);
+                false
+            }
+        }
+    }
+
+    pub fn remove_notes_ripple_cross_bar(&mut self, addrs: &[NoteAddr]) -> bool {
+        match self.app.remove_notes_ripple_cross_bar(addrs) {
+            Ok(_) => {
+                self.dirty = true;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                self.set_status("Removed time (reflowed across bars)", false);
+                true
+            }
+            Err(e) => {
+                self.set_status(format!("Cross-bar delete failed: {e}"), true);
+                false
+            }
+        }
+    }
+
+    pub fn hide_empty_voice_rests(&mut self, part: usize, staff: usize, voice: usize) -> usize {
+        match self.app.hide_empty_voice_rests(part, staff, voice) {
+            Ok(n) => {
+                if n > 0 {
+                    self.dirty = true;
+                    self.score_revision = self.score_revision.wrapping_add(1);
+                    self.set_status(format!("Hid {n} unused rest(s) in V{}", voice + 1), false);
+                } else {
+                    self.set_status(format!("No unused rests in V{}", voice + 1), false);
+                }
+                n
+            }
+            Err(e) => {
+                self.set_status(format!("Hide rests failed: {e}"), true);
+                0
+            }
+        }
+    }
+
+    pub fn clear_voice_in_measures(
+        &mut self,
+        part: usize,
+        staff: usize,
+        voice: usize,
+        measures: &[usize],
+    ) -> bool {
+        match self.app.clear_voice_in_measures(part, staff, voice, measures) {
+            Ok(n) if n > 0 => {
+                self.dirty = true;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                self.set_status(format!("Cleared V{} in {n} bar(s)", voice + 1), false);
+                true
+            }
+            Ok(_) => false,
+            Err(e) => {
+                self.set_status(format!("Clear voice failed: {e}"), true);
+                false
+            }
+        }
+    }
+
+    pub fn clear_voice_all(&mut self, part: usize, staff: usize, voice: usize) -> bool {
+        match self.app.clear_voice_all(part, staff, voice) {
+            Ok(n) if n > 0 => {
+                self.dirty = true;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                self.set_status(format!("Cleared V{} across entire staff ({n} bars)", voice + 1), false);
+                true
+            }
+            Ok(_) => false,
+            Err(e) => {
+                self.set_status(format!("Clear voice failed: {e}"), true);
+                false
+            }
+        }
+    }
+
+    pub fn beam_notes_together(&mut self, addrs: &[NoteAddr]) -> bool {
+        match self.app.beam_notes_together(addrs) {
+            Ok(_) => {
+                self.dirty = true;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                self.set_status("Grouped selected notes under one beam", false);
+                true
+            }
+            Err(e) => {
+                self.set_status(format!("{e}"), true);
+                false
+            }
+        }
+    }
+
+    pub fn set_notes_beam(&mut self, addrs: &[NoteAddr], state: ruscore_core::BeamState) -> bool {
+        match self.app.set_notes_beam(addrs, state) {
+            Ok(_) => {
+                self.dirty = true;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                true
+            }
+            Err(e) => {
+                self.set_status(format!("{e}"), true);
+                false
+            }
+        }
+    }
+
+    pub fn add_pitch_to_note(&mut self, addr: &NoteAddr, pitch: ruscore_core::Pitch) -> bool {
+        match self.app.add_pitch_to_note(addr, pitch) {
+            Ok(_) => {
+                self.dirty = true;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                true
+            }
+            Err(e) => {
+                self.set_status(format!("{e}"), true);
+                false
+            }
+        }
+    }
+
+    pub fn remove_pitches_from_note(
+        &mut self,
+        addr: &NoteAddr,
+        pitch_indices: &[usize],
+    ) -> bool {
+        match self.app.remove_pitches_from_note(addr, pitch_indices) {
+            Ok(_) => {
+                self.dirty = true;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                self.set_status("Removed chord notehead(s)", false);
+                true
+            }
+            Err(e) => {
+                self.set_status(format!("{e}"), true);
+                false
+            }
+        }
+    }
+
+    pub fn remove_pitch_from_note(&mut self, addr: &NoteAddr, pitch_index: usize) -> bool {
+        self.remove_pitches_from_note(addr, &[pitch_index])
+    }
+
+    pub fn add_diatonic_interval_above(&mut self, addr: &NoteAddr, diatonic_steps: i32) -> bool {
+        match self.app.add_diatonic_interval_above(addr, diatonic_steps) {
+            Ok(_) => {
+                self.dirty = true;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                true
+            }
+            Err(e) => {
+                self.set_status(format!("{e}"), true);
+                false
+            }
+        }
+    }
+
+    pub fn cycle_enharmonic_notes(&mut self, addrs: &[NoteAddr]) -> bool {
+        match self.app.cycle_enharmonic_notes(addrs) {
+            Ok(_) => {
+                self.dirty = true;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                true
+            }
+            Err(e) => {
+                self.set_status(format!("{e}"), true);
+                false
+            }
+        }
+    }
+
+    pub fn toggle_slur(&mut self, start: &NoteAddr, end: &NoteAddr) -> bool {
+        match self.app.toggle_slur(start, end) {
+            Ok(_) => {
+                self.dirty = true;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                self.set_status("Toggled slur", false);
+                true
+            }
+            Err(e) => {
+                self.set_status(format!("Slur failed: {e}"), true);
+                false
+            }
+        }
+    }
+
+    pub fn toggle_triplet(&mut self, addrs: &[NoteAddr]) -> bool {
+        match self.app.toggle_triplet(addrs) {
+            Ok(_) => {
+                self.dirty = true;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                self.set_status("Toggled triplet", false);
+                true
+            }
+            Err(e) => {
+                self.set_status(format!("Triplet failed: {e}"), true);
+                false
+            }
+        }
+    }
+
+    pub fn set_metadata(
+        &mut self,
+        title: Option<String>,
+        subtitle: Option<String>,
+        composer: Option<String>,
+        lyricist: Option<String>,
+        copyright: Option<String>,
+    ) -> bool {
+        match self
+            .app
+            .set_metadata(title, subtitle, composer, lyricist, copyright)
+        {
+            Ok(_) => {
+                self.dirty = true;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                self.set_status("Updated score metadata", false);
+                true
+            }
+            Err(e) => {
+                self.set_status(format!("Metadata update failed: {e}"), true);
+                false
+            }
+        }
+    }
+
+    pub fn set_rehearsal_mark(&mut self, measure_index: usize, text: Option<String>) -> bool {
+        match self.app.set_rehearsal_mark(measure_index, text) {
+            Ok(_) => {
+                self.dirty = true;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                self.set_status(format!("Updated rehearsal mark on bar {}", measure_index + 1), false);
+                true
+            }
+            Err(e) => {
+                self.set_status(format!("Rehearsal mark failed: {e}"), true);
+                false
+            }
+        }
+    }
+
+    pub fn set_chord_symbol(
+        &mut self,
+        addr: &NoteAddr,
+        chord: Option<ruscore_core::ChordSymbol>,
+    ) -> bool {
+        match self.app.set_chord_symbol(addr, chord) {
+            Ok(_) => {
+                self.dirty = true;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                self.set_status("Updated chord symbol", false);
+                true
+            }
+            Err(e) => {
+                self.set_status(format!("Chord symbol failed: {e}"), true);
+                false
+            }
+        }
+    }
+
+    pub fn set_barline(
+        &mut self,
+        measure_index: usize,
+        side: &str,
+        barline: ruscore_core::Barline,
+    ) -> bool {
+        match self.app.set_barline(measure_index, side, barline) {
+            Ok(_) => {
+                self.dirty = true;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                self.set_status(format!("Updated barline on bar {}", measure_index + 1), false);
+                true
+            }
+            Err(e) => {
+                self.set_status(format!("Barline failed: {e}"), true);
+                false
+            }
+        }
+    }
+
+    pub fn set_system_break(&mut self, measure_index: usize, value: bool) -> bool {
+        match self.app.set_system_break(measure_index, value) {
+            Ok(_) => {
+                self.dirty = true;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                self.set_status(
+                    format!(
+                        "{} system break on bar {}",
+                        if value { "Added" } else { "Removed" },
+                        measure_index + 1
+                    ),
+                    false,
+                );
+                true
+            }
+            Err(e) => {
+                self.set_status(format!("System break failed: {e}"), true);
+                false
+            }
+        }
+    }
+
+    pub fn set_page_break(&mut self, measure_index: usize, value: bool) -> bool {
+        match self.app.set_page_break(measure_index, value) {
+            Ok(_) => {
+                self.dirty = true;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                self.set_status(
+                    format!(
+                        "{} page break on bar {}",
+                        if value { "Added" } else { "Removed" },
+                        measure_index + 1
+                    ),
+                    false,
+                );
+                true
+            }
+            Err(e) => {
+                self.set_status(format!("Page break failed: {e}"), true);
+                false
+            }
+        }
+    }
+
+    pub fn copy_measure_json(&self, part: usize, staff: usize, measure: usize) -> Option<String> {
+        self.app.copy_measure_json(part, staff, measure)
+    }
+
+    pub fn paste_measure_json(
+        &mut self,
+        part: usize,
+        staff: usize,
+        measure: usize,
+        data: &str,
+    ) -> bool {
+        match self.app.paste_measure_json(part, staff, measure, data) {
+            Ok(_) => {
+                self.dirty = true;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                self.set_status(format!("Pasted measure into bar {}", measure + 1), false);
+                true
+            }
+            Err(e) => {
+                self.set_status(format!("Measure paste failed: {e}"), true);
+                false
+            }
+        }
+    }
+
+    pub fn paste_notes_reflow(&mut self, addr: &NoteAddr, notes: Vec<ruscore_core::Note>) -> bool {
+        let count = notes.len();
+        match self.app.paste_notes_reflow(addr, notes) {
+            Ok(_) => {
+                self.dirty = true;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                self.set_status(format!("Pasted {count} note(s) (insert)"), false);
+                true
+            }
+            Err(e) => {
+                self.set_status(format!("Paste failed: {e}"), true);
+                false
+            }
+        }
+    }
+
+    pub fn paste_notes_overwrite(
+        &mut self,
+        addr: &NoteAddr,
+        notes: Vec<ruscore_core::Note>,
+    ) -> bool {
+        let count = notes.len();
+        match self.app.paste_notes_overwrite(addr, notes) {
+            Ok(_) => {
+                self.dirty = true;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                self.set_status(format!("Pasted {count} note(s)"), false);
+                true
+            }
+            Err(e) => {
+                self.set_status(format!("Paste failed: {e}"), true);
+                false
+            }
+        }
+    }
+
     pub fn play_score(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.play_score_from(None)
+    }
+
+    pub fn play_score_from(
+        &mut self,
+        start_addr: Option<&NoteAddr>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let Some(audio) = &self.audio else {
             let err = "No audio output device available";
             self.set_status(err, true);
             return Err(err.into());
         };
-        if let Err(e) = audio.play_score_with_tempo(self.app.score(), self.tempo_multiplier as f64) {
+        let events = AudioEngine::compute_events(
+            self.app.score(),
+            self.tempo_multiplier as f64,
+            self.metronome_enabled,
+        );
+        let start_secs = start_addr
+            .and_then(|addr| AudioEngine::event_start_secs(&events, addr))
+            .unwrap_or(0.0);
+        let cfg = ScorePlaybackConfig {
+            tempo_multiplier: self.tempo_multiplier as f64,
+            metronome: self.metronome_enabled,
+            start_secs,
+        };
+        if let Err(e) = audio.play_score_with_config(self.app.score(), cfg) {
             self.set_status(format!("Playback failed: {e}"), true);
             return Err(e);
         }
+        self.playback_events = events;
         self.clear_status();
         Ok(())
     }
@@ -266,10 +926,11 @@ impl Backend {
         }
     }
 
-    pub fn stop_audio(&self) {
+    pub fn stop_audio(&mut self) {
         if let Some(audio) = &self.audio {
             audio.stop();
         }
+        self.playback_events.clear();
     }
 
     pub fn is_playing(&self) -> bool {
@@ -280,6 +941,19 @@ impl Backend {
         self.audio
             .as_ref()
             .map_or(0.0, AudioEngine::get_position_secs)
+    }
+
+    pub fn seek_to(&mut self, secs: f64) {
+        if let Some(audio) = &self.audio {
+            let cfg = ScorePlaybackConfig {
+                tempo_multiplier: self.tempo_multiplier as f64,
+                metronome: self.metronome_enabled,
+                start_secs: secs.max(0.0),
+            };
+            if let Err(e) = audio.seek_score(self.app.score(), secs, cfg) {
+                self.set_status(format!("Seek failed: {e}"), true);
+            }
+        }
     }
 
     pub fn total_duration_secs(&self) -> f64 {

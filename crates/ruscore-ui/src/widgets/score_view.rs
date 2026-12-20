@@ -1,6 +1,9 @@
 use crate::fonts;
 use crate::{Backend, Theme};
-use egui::{vec2, Color32, Pos2, Rect, ScrollArea, Sense, Stroke, TextureHandle, TextureOptions, Vec2};
+use egui::{
+    vec2, Color32, Modifiers, Pos2, Rect, ScrollArea, Sense, Stroke, TextureHandle, TextureOptions,
+    Vec2,
+};
 use ruscore_core::NoteAddr;
 use ruscore_layout::LayoutConfig;
 use ruscore_render::{
@@ -14,18 +17,35 @@ pub struct ScoreClick {
     pub svg_pos: Pos2,
     pub hit: Option<NoteAddr>,
     pub nearest: Option<NoteAddr>,
+    pub pitch_index: Option<usize>,
+    pub modifiers: Modifiers,
 }
 
-/// Score canvas: renders a score SVG via resvg into a reusable egui texture.
+/// Range of notes selected via Shift+Drag rectangular marquee.
+#[derive(Debug, Clone)]
+pub struct MarqueeSelection {
+    pub addrs: Vec<NoteAddr>,
+    pub additive: bool,
+}
+
+/// Score canvas: renders a score SVG via resvg (Leland SMuFL font) into a reusable egui texture.
 ///
-/// Automatically re-renders whenever `backend.score_revision()` advances.
+/// Supports single click, Ctrl+Click (list selection), Shift+Click (range selection),
+/// and Shift+Drag (rectangular marquee selection), matching MuseScore.
 pub struct ScoreView {
     /// Zoom factor (1.0 = 100%).
     pub zoom: f32,
     /// Pan offset in screen pixels (kept for compatibility).
     pub pan_offset: Vec2,
-    /// Currently selected note address.
+    /// Primary / active note address (kept in sync with `selected_items`).
     pub selected: Option<NoteAddr>,
+    /// Specific notehead indices per chord when individual noteheads are clicked.
+    /// Absent (or empty) for a `NoteAddr` means the entire note/chord is selected.
+    pub selected_pitches: Vec<(NoteAddr, Vec<usize>)>,
+    /// All currently selected note addresses (single, discontinuous list, or range).
+    pub selected_items: Vec<NoteAddr>,
+    /// Anchor note used by Shift+Click and Shift+Arrow range selection.
+    pub selection_anchor: Option<NoteAddr>,
     /// Last rendered SVG text.
     svg_text: String,
     /// Last rendered SVG logical size.
@@ -40,10 +60,23 @@ pub struct ScoreView {
     rasterized_texture: Option<TextureHandle>,
     /// Rasterized image pixel size.
     rasterized_size: Vec2,
-    /// Last click event pending consumption by `EditorPage`.
+    /// Pending click event for `EditorPage`.
     pending_click: Option<ScoreClick>,
+    /// Pending Shift+Drag marquee selection event.
+    pending_marquee: Option<MarqueeSelection>,
+    /// Active Shift+Drag start/current points in SVG coordinates.
+    drag_start_svg: Option<Pos2>,
+    drag_current_svg: Option<Pos2>,
+    /// Whether the current drag started with Ctrl held (additive marquee).
+    drag_additive: bool,
     /// Nearest note address from most recent click.
     click_addr: Option<NoteAddr>,
+    /// Visual context synced from `EditorPage` each frame.
+    note_input_active: bool,
+    insert_mode: bool,
+    active_voice: usize,
+    entry_cursor: Option<NoteAddr>,
+    active_playback: Vec<NoteAddr>,
 }
 
 impl Default for ScoreView {
@@ -52,6 +85,9 @@ impl Default for ScoreView {
             zoom: 1.0,
             pan_offset: Vec2::ZERO,
             selected: None,
+            selected_pitches: Vec::new(),
+            selected_items: Vec::new(),
+            selection_anchor: None,
             svg_text: String::new(),
             svg_size: Vec2::ZERO,
             address_bounds: Vec::new(),
@@ -60,7 +96,16 @@ impl Default for ScoreView {
             rasterized_texture: None,
             rasterized_size: Vec2::ZERO,
             pending_click: None,
+            pending_marquee: None,
+            drag_start_svg: None,
+            drag_current_svg: None,
+            drag_additive: false,
             click_addr: None,
+            note_input_active: false,
+            insert_mode: false,
+            active_voice: 0,
+            entry_cursor: None,
+            active_playback: Vec::new(),
         }
     }
 }
@@ -68,6 +113,23 @@ impl Default for ScoreView {
 impl ScoreView {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn set_editor_overlay(
+        &mut self,
+        note_input_active: bool,
+        insert_mode: bool,
+        active_voice: usize,
+        entry_cursor: Option<NoteAddr>,
+    ) {
+        self.note_input_active = note_input_active;
+        self.insert_mode = insert_mode;
+        self.active_voice = active_voice;
+        self.entry_cursor = entry_cursor;
+    }
+
+    pub fn set_active_playback(&mut self, addrs: Vec<NoteAddr>) {
+        self.active_playback = addrs;
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, backend: &Backend) {
@@ -85,9 +147,12 @@ impl ScoreView {
             }
         }
 
-        let mut clicked_svg_pos: Option<Pos2> = None;
+        let mut clicked_event: Option<(Pos2, Modifiers)> = None;
+        let mut drag_started: Option<(Pos2, bool)> = None;
+        let mut drag_moved: Option<Pos2> = None;
+        let mut drag_stopped = false;
+        let modifiers = ui.input(|i| i.modifiers);
 
-        // Studio desk background around the white score page.
         egui::Frame::new()
             .fill(Theme::CANVAS_BG)
             .inner_margin(egui::Margin::same(16))
@@ -98,18 +163,66 @@ impl ScoreView {
                         ui.vertical_centered(|ui| {
                             if let Some(tex) = &self.rasterized_texture {
                                 let display_size = self.rasterized_size * self.zoom;
-                                let frame_resp = egui::Frame::new()
+                                egui::Frame::new()
                                     .fill(Color32::WHITE)
                                     .stroke(Stroke::new(1.0, Color32::from_gray(180)))
                                     .show(ui, |ui| {
                                         let response = ui.add(
                                             egui::Image::new(tex)
                                                 .fit_to_exact_size(display_size)
-                                                .sense(Sense::click()),
+                                                .sense(Sense::click_and_drag()),
                                         );
 
-                                        // Draw selection highlight over the selected note's bounds.
-                                        if let Some(sel) = &self.selected {
+                                        let scale_to_screen_x =
+                                            display_size.x / self.svg_size.x.max(1.0);
+                                        let scale_to_screen_y =
+                                            display_size.y / self.svg_size.y.max(1.0);
+                                        let to_screen = |x: f32, y: f32| {
+                                            Pos2::new(
+                                                response.rect.min.x + x * scale_to_screen_x,
+                                                response.rect.min.y + y * scale_to_screen_y,
+                                            )
+                                        };
+                                        let to_svg = |p: Pos2| {
+                                            let sx =
+                                                self.svg_size.x.max(1.0) / display_size.x.max(1.0);
+                                            let sy =
+                                                self.svg_size.y.max(1.0) / display_size.y.max(1.0);
+                                            Pos2::new(
+                                                (p.x - response.rect.min.x) * sx,
+                                                (p.y - response.rect.min.y) * sy,
+                                            )
+                                        };
+
+                                        // Dim inactive voices when a staff has multiple voices populated.
+                                        let painter = ui.painter();
+                                        let has_multiple_voices = self
+                                            .address_bounds
+                                            .iter()
+                                            .any(|b| b.voice != self.active_voice);
+                                        if has_multiple_voices {
+                                            for b in &self.address_bounds {
+                                                if b.voice != self.active_voice {
+                                                    let rect = Rect::from_min_size(
+                                                        to_screen(b.x, b.y) - vec2(2.0, 2.0),
+                                                        vec2(
+                                                            b.width * scale_to_screen_x + 4.0,
+                                                            b.height * scale_to_screen_y + 4.0,
+                                                        ),
+                                                    );
+                                                    painter.rect_filled(
+                                                        rect,
+                                                        2.0,
+                                                        Color32::from_rgba_unmultiplied(
+                                                            255, 255, 255, 145,
+                                                        ),
+                                                    );
+                                                }
+                                            }
+                                        }
+
+                                        // Highlight every selected note/rest in `selected_items`.
+                                        for sel in &self.selected_items {
                                             if let Some(b) = self.address_bounds.iter().find(|b| {
                                                 b.part == sel.part
                                                     && b.staff == sel.staff
@@ -117,48 +230,275 @@ impl ScoreView {
                                                     && b.voice == sel.voice
                                                     && b.note == sel.note
                                             }) {
-                                                let scale_x =
-                                                    display_size.x / self.svg_size.x.max(1.0);
-                                                let scale_y =
-                                                    display_size.y / self.svg_size.y.max(1.0);
-                                                let rect = Rect::from_min_size(
-                                                    Pos2::new(
-                                                        response.rect.min.x + b.x * scale_x - 3.0,
-                                                        response.rect.min.y + b.y * scale_y - 3.0,
-                                                    ),
-                                                    vec2(
-                                                        b.width * scale_x + 6.0,
-                                                        b.height * scale_y + 6.0,
-                                                    ),
-                                                );
-                                                ui.painter().rect(
-                                                    rect,
-                                                    3.0,
-                                                    Color32::from_rgba_unmultiplied(
-                                                        38, 128, 235, 50,
-                                                    ),
-                                                    Stroke::new(1.5, Theme::ACCENT),
-                                                    egui::StrokeKind::Outside,
+                                                let is_primary =
+                                                    self.selected.as_ref().is_some_and(|p| {
+                                                        p == sel
+                                                    });
+                                                let head_ys =
+                                                    chord_notehead_ys(b, backend.score());
+                                                let space = (b.height / 1.2).max(1.0);
+                                                let head_glyph = notehead_glyph_at(sel, backend.score());
+                                                let sel_pis = self.selected_pitches_for(sel);
+
+                                                if head_ys.is_empty() {
+                                                    // Rest: draw selection box around rest glyph.
+                                                    let rect = Rect::from_min_size(
+                                                        to_screen(b.x, b.y) - vec2(3.0, 3.0),
+                                                        vec2(
+                                                            b.width * scale_to_screen_x + 6.0,
+                                                            b.height * scale_to_screen_y + 6.0,
+                                                        ),
+                                                    );
+                                                    let fill = if is_primary {
+                                                        Color32::from_rgba_unmultiplied(
+                                                            38, 128, 235, 65,
+                                                        )
+                                                    } else {
+                                                        Color32::from_rgba_unmultiplied(
+                                                            38, 128, 235, 42,
+                                                        )
+                                                    };
+                                                    painter.rect(
+                                                        rect,
+                                                        3.0,
+                                                        fill,
+                                                        Stroke::new(
+                                                            if is_primary { 1.8 } else { 1.2 },
+                                                            Theme::ACCENT,
+                                                        ),
+                                                        egui::StrokeKind::Outside,
+                                                    );
+                                                } else if let Some(pis) = sel_pis {
+                                                    // Individual notehead(s) selected: color each head, no square.
+                                                    let font_id = egui::FontId::new(
+                                                        4.0 * space * scale_to_screen_y,
+                                                        egui::FontFamily::Name(
+                                                            fonts::MUSIC_FONT_FAMILY.into(),
+                                                        ),
+                                                    );
+                                                    for &pi in pis {
+                                                        if let Some(&hy) = head_ys.get(pi) {
+                                                            let pos = to_screen(
+                                                                b.x + b.width * 0.5,
+                                                                hy,
+                                                            );
+                                                            painter.text(
+                                                                pos,
+                                                                egui::Align2::CENTER_CENTER,
+                                                                head_glyph,
+                                                                font_id.clone(),
+                                                                Theme::ACCENT,
+                                                            );
+                                                        }
+                                                    }
+                                                } else {
+                                                    // Whole chord or single note selected: color head(s)
+                                                    // and show rectangle around whole chord when len > 1.
+                                                    let font_id = egui::FontId::new(
+                                                        4.0 * space * scale_to_screen_y,
+                                                        egui::FontFamily::Name(
+                                                            fonts::MUSIC_FONT_FAMILY.into(),
+                                                        ),
+                                                    );
+                                                    for &hy in &head_ys {
+                                                        let pos =
+                                                            to_screen(b.x + b.width * 0.5, hy);
+                                                        painter.text(
+                                                            pos,
+                                                            egui::Align2::CENTER_CENTER,
+                                                            head_glyph,
+                                                            font_id.clone(),
+                                                            Theme::ACCENT,
+                                                        );
+                                                    }
+                                                    if head_ys.len() > 1 {
+                                                        let min_y = head_ys
+                                                            .iter()
+                                                            .copied()
+                                                            .fold(f32::INFINITY, f32::min)
+                                                            - 0.6 * space;
+                                                        let max_y = head_ys
+                                                            .iter()
+                                                            .copied()
+                                                            .fold(f32::NEG_INFINITY, f32::max)
+                                                            + 0.6 * space;
+                                                        let rect = Rect::from_min_max(
+                                                            to_screen(b.x, min_y) - vec2(3.0, 3.0),
+                                                            to_screen(b.x + b.width, max_y)
+                                                                + vec2(3.0, 3.0),
+                                                        );
+                                                        painter.rect(
+                                                            rect,
+                                                            3.0,
+                                                            Color32::from_rgba_unmultiplied(
+                                                                38, 128, 235, 32,
+                                                            ),
+                                                            Stroke::new(
+                                                                if is_primary { 1.8 } else { 1.2 },
+                                                                Theme::ACCENT,
+                                                            ),
+                                                            egui::StrokeKind::Outside,
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        // Highlight active playback notes + green vertical playhead line.
+                                        if !self.active_playback.is_empty() {
+                                            let play_color = Color32::from_rgb(56, 193, 114);
+                                            let mut playhead_x: Option<(f32, f32, f32)> = None;
+                                            for active in &self.active_playback {
+                                                if let Some(b) = self.address_bounds.iter().find(|b| {
+                                                    b.part == active.part
+                                                        && b.staff == active.staff
+                                                        && b.measure == active.measure
+                                                        && b.voice == active.voice
+                                                        && b.note == active.note
+                                                }) {
+                                                    let p0 = to_screen(b.x, b.y);
+                                                    let rect = Rect::from_min_size(
+                                                        p0 - vec2(3.0, 3.0),
+                                                        vec2(
+                                                            b.width * scale_to_screen_x + 6.0,
+                                                            b.height * scale_to_screen_y + 6.0,
+                                                        ),
+                                                    );
+                                                    painter.rect(
+                                                        rect,
+                                                        3.0,
+                                                        Color32::from_rgba_unmultiplied(
+                                                            56, 193, 114, 70,
+                                                        ),
+                                                        Stroke::new(1.8, play_color),
+                                                        egui::StrokeKind::Outside,
+                                                    );
+                                                    playhead_x.get_or_insert((
+                                                        p0.x,
+                                                        p0.y - 12.0,
+                                                        p0.y + b.height * scale_to_screen_y + 12.0,
+                                                    ));
+                                                }
+                                            }
+                                            if let Some((px, y0, y1)) = playhead_x {
+                                                painter.line_segment(
+                                                    [Pos2::new(px, y0), Pos2::new(px, y1)],
+                                                    Stroke::new(2.2, play_color),
                                                 );
                                             }
                                         }
 
-                                        if response.clicked() {
-                                            if let Some(pointer) =
-                                                response.interact_pointer_pos()
-                                            {
-                                                let scale_x =
-                                                    self.svg_size.x.max(1.0) / display_size.x.max(1.0);
-                                                let scale_y =
-                                                    self.svg_size.y.max(1.0) / display_size.y.max(1.0);
-                                                clicked_svg_pos = Some(Pos2::new(
-                                                    (pointer.x - response.rect.min.x) * scale_x,
-                                                    (pointer.y - response.rect.min.y) * scale_y,
+                                        // Draw live Shift+Drag marquee rectangle.
+                                        if let (Some(a), Some(b)) =
+                                            (self.drag_start_svg, self.drag_current_svg)
+                                        {
+                                            let r = Rect::from_two_pos(
+                                                to_screen(a.x, a.y),
+                                                to_screen(b.x, b.y),
+                                            );
+                                            painter.rect(
+                                                r,
+                                                2.0,
+                                                Color32::from_rgba_unmultiplied(38, 128, 235, 36),
+                                                Stroke::new(1.5, Theme::ACCENT),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                        }
+
+                                        // Draw vertical insertion caret & hover ghost note in Note Input mode.
+                                        if self.note_input_active {
+                                            let caret_color = if self.insert_mode {
+                                                Color32::from_rgb(204, 118, 28)
+                                            } else {
+                                                Theme::ACCENT
+                                            };
+
+                                            if let Some(cur) = &self.entry_cursor {
+                                                let caret_bound = self
+                                                    .address_bounds
+                                                    .iter()
+                                                    .find(|b| {
+                                                        b.part == cur.part
+                                                            && b.staff == cur.staff
+                                                            && b.measure == cur.measure
+                                                            && b.voice == cur.voice
+                                                            && b.note == cur.note
+                                                    })
+                                                    .or_else(|| {
+                                                        self.address_bounds
+                                                            .iter()
+                                                            .filter(|b| {
+                                                                b.part == cur.part
+                                                                    && b.staff == cur.staff
+                                                                    && b.measure == cur.measure
+                                                            })
+                                                            .max_by_key(|b| b.note)
+                                                    });
+                                                if let Some(b) = caret_bound {
+                                                    let x = if b.note == cur.note {
+                                                        to_screen(b.x, b.y).x - 4.0
+                                                    } else {
+                                                        to_screen(b.x + b.width, b.y).x + 6.0
+                                                    };
+                                                    let y0 = to_screen(b.x, b.y).y - 10.0;
+                                                    let y1 = to_screen(b.x, b.y + b.height).y + 10.0;
+                                                    painter.line_segment(
+                                                        [Pos2::new(x, y0), Pos2::new(x, y1)],
+                                                        Stroke::new(2.0, caret_color),
+                                                    );
+                                                }
+                                            }
+
+                                            if response.hovered() {
+                                                if let Some(hover_pos) = response.hover_pos() {
+                                                    let svg_hover = to_svg(hover_pos);
+                                                    let center_y = self.svg_size.y / 2.0;
+                                                    let snapped_steps =
+                                                        ((center_y - svg_hover.y) / 14.0).round();
+                                                    let snapped_y = center_y - snapped_steps * 14.0;
+                                                    let screen_ghost =
+                                                        to_screen(svg_hover.x, snapped_y);
+                                                    painter.circle(
+                                                        screen_ghost,
+                                                        5.0 * self.zoom.clamp(0.7, 1.8),
+                                                        Color32::from_rgba_unmultiplied(
+                                                            caret_color.r(),
+                                                            caret_color.g(),
+                                                            caret_color.b(),
+                                                            110,
+                                                        ),
+                                                        Stroke::new(1.0, caret_color),
+                                                    );
+                                                    ui.ctx()
+                                                        .set_cursor_icon(egui::CursorIcon::Crosshair);
+                                                }
+                                            }
+                                        }
+
+                                        if response.drag_started() && modifiers.shift {
+                                            if let Some(pointer) = response.interact_pointer_pos() {
+                                                drag_started = Some((
+                                                    to_svg(pointer),
+                                                    modifiers.command || modifiers.ctrl,
                                                 ));
+                                            }
+                                        } else if response.dragged() && self.drag_start_svg.is_some()
+                                        {
+                                            if let Some(pointer) = response.interact_pointer_pos() {
+                                                drag_moved = Some(to_svg(pointer));
+                                            }
+                                        }
+                                        if response.drag_stopped() && self.drag_start_svg.is_some()
+                                        {
+                                            drag_stopped = true;
+                                        }
+
+                                        if response.clicked() {
+                                            if let Some(pointer) = response.interact_pointer_pos() {
+                                                clicked_event = Some((to_svg(pointer), modifiers));
                                             }
                                         }
                                     });
-                                let _ = frame_resp;
                             } else {
                                 ui.label(
                                     egui::RichText::new("No score rendered")
@@ -169,8 +509,30 @@ impl ScoreView {
                     });
             });
 
-        if let Some(svg_pos) = clicked_svg_pos {
-            self.handle_hit_test(svg_pos);
+        if let Some((start, additive)) = drag_started {
+            self.drag_start_svg = Some(start);
+            self.drag_current_svg = Some(start);
+            self.drag_additive = additive;
+        }
+        if let Some(cur) = drag_moved {
+            self.drag_current_svg = Some(cur);
+        }
+        if drag_stopped {
+            if let (Some(a), Some(b)) = (self.drag_start_svg.take(), self.drag_current_svg.take()) {
+                let rect = Rect::from_two_pos(a, b);
+                if rect.width() > 3.0 || rect.height() > 3.0 {
+                    let addrs = self.bounds_in_rect(rect);
+                    self.pending_marquee = Some(MarqueeSelection {
+                        addrs,
+                        additive: self.drag_additive,
+                    });
+                }
+            }
+            self.drag_additive = false;
+        }
+
+        if let Some((svg_pos, mods)) = clicked_event {
+            self.emit_click(svg_pos, mods, backend.score());
         }
     }
 
@@ -204,7 +566,6 @@ impl ScoreView {
         let px_h = (logical_h * supersample).ceil().max(1.0) as u32;
         let mut pixmap =
             resvg::tiny_skia::Pixmap::new(px_w, px_h).ok_or("Pixmap creation failed")?;
-        // Fill opaque white backing so transparent SVG renders crisply over dark UI.
         pixmap.fill(resvg::tiny_skia::Color::from_rgba8(255, 255, 255, 255));
         resvg::render(
             &tree,
@@ -212,7 +573,6 @@ impl ScoreView {
             &mut pixmap.as_mut(),
         );
 
-        // tiny_skia stores RGBA premultiplied; since the backing is opaque white, alpha is 255.
         let img = egui::ColorImage::from_rgba_unmultiplied(
             [px_w as usize, px_h as usize],
             pixmap.data(),
@@ -224,28 +584,42 @@ impl ScoreView {
             self.rasterized_texture =
                 Some(ctx.load_texture("svg_rasterized", img, TextureOptions::LINEAR));
         }
-        // Display at logical SVG size so staff proportions match MuseScore (~44px staves).
         self.rasterized_size = vec2(logical_w, logical_h);
 
         Ok(())
     }
 
-    fn handle_hit_test(&mut self, svg_pos: Pos2) {
+    fn emit_click(&mut self, svg_pos: Pos2, modifiers: Modifiers, score: &ruscore_core::Score) {
+        let mut hit_pitch: Option<usize> = None;
         let hit = self
             .address_bounds
             .iter()
-            .find(|b| {
-                svg_pos.x >= b.x
-                    && svg_pos.x <= b.x + b.width
-                    && svg_pos.y >= b.y
-                    && svg_pos.y <= b.y + b.height
-            })
-            .map(|b| NoteAddr {
-                part: b.part,
-                staff: b.staff,
-                measure: b.measure,
-                voice: b.voice,
-                note: b.note,
+            .find_map(|b| {
+                let space = (b.height / 1.2).max(1.0);
+                if svg_pos.x < b.x - 0.25 * space || svg_pos.x > b.x + b.width + 0.25 * space {
+                    return None;
+                }
+                let head_ys = chord_notehead_ys(b, score);
+                if head_ys.len() > 1 {
+                    let min_y = head_ys.iter().copied().fold(f32::INFINITY, f32::min) - 0.6 * space;
+                    let max_y =
+                        head_ys.iter().copied().fold(f32::NEG_INFINITY, f32::max) + 0.6 * space;
+                    if svg_pos.y >= min_y && svg_pos.y <= max_y {
+                        hit_pitch = head_ys
+                            .iter()
+                            .enumerate()
+                            .min_by(|(_, a), (_, b)| {
+                                ((*a - svg_pos.y).abs()).total_cmp(&((*b - svg_pos.y).abs()))
+                            })
+                            .map(|(idx, _)| idx);
+                        return Some(bound_to_addr(b));
+                    }
+                    None
+                } else if svg_pos.y >= b.y && svg_pos.y <= b.y + b.height {
+                    Some(bound_to_addr(b))
+                } else {
+                    None
+                }
             });
 
         let nearest = hit.clone().or_else(|| {
@@ -255,38 +629,151 @@ impl ScoreView {
                     let cx = b.x + b.width / 2.0;
                     let cy = b.y + b.height / 2.0;
                     let dist = ((svg_pos.x - cx).powi(2) + (svg_pos.y - cy).powi(2)).sqrt();
-                    (
-                        dist,
-                        NoteAddr {
-                            part: b.part,
-                            staff: b.staff,
-                            measure: b.measure,
-                            voice: b.voice,
-                            note: b.note,
-                        },
-                    )
+                    (dist, bound_to_addr(b))
                 })
                 .min_by(|a, b| a.0.total_cmp(&b.0))
                 .map(|(_, addr)| addr)
         });
 
         self.click_addr = nearest.clone();
-        self.selected = hit.clone();
         self.pending_click = Some(ScoreClick {
             svg_pos,
             hit,
             nearest,
+            pitch_index: hit_pitch,
+            modifiers,
         });
+    }
+
+    fn bounds_in_rect(&self, marquee: Rect) -> Vec<NoteAddr> {
+        let mut out = Vec::new();
+        for b in &self.address_bounds {
+            let note_rect = Rect::from_min_size(Pos2::new(b.x, b.y), vec2(b.width, b.height));
+            if marquee.intersects(note_rect) {
+                let addr = bound_to_addr(b);
+                if !out.contains(&addr) {
+                    out.push(addr);
+                }
+            }
+        }
+        out
     }
 
     pub fn take_click(&mut self) -> Option<ScoreClick> {
         self.pending_click.take()
     }
 
+    pub fn take_marquee(&mut self) -> Option<MarqueeSelection> {
+        self.pending_marquee.take()
+    }
+
+    pub fn selected_pitches_for(&self, addr: &NoteAddr) -> Option<&[usize]> {
+        self.selected_pitches
+            .iter()
+            .find(|(a, _)| a == addr)
+            .map(|(_, pis)| pis.as_slice())
+            .filter(|pis| !pis.is_empty())
+    }
+
+    pub fn set_single_selection(&mut self, addr: Option<NoteAddr>) {
+        self.selected = addr.clone();
+        self.selected_pitches.clear();
+        self.selection_anchor = addr.clone();
+        self.selected_items = addr.into_iter().collect();
+    }
+
+    pub fn set_single_notehead_selection(&mut self, addr: NoteAddr, pitch_index: Option<usize>) {
+        self.selected = Some(addr.clone());
+        self.selection_anchor = Some(addr.clone());
+        self.selected_items = vec![addr.clone()];
+        self.selected_pitches.clear();
+        if let Some(pi) = pitch_index {
+            self.selected_pitches.push((addr, vec![pi]));
+        }
+    }
+
+    pub fn toggle_in_selection(&mut self, addr: NoteAddr) {
+        self.toggle_pitch_in_selection(addr, None);
+    }
+
+    /// Ctrl+Click: if `pitch_index` is `Some(pi)` on a chord, toggles that specific notehead
+    /// within the chord (allowing multiple noteheads of the same chord to be selected).
+    pub fn toggle_pitch_in_selection(&mut self, addr: NoteAddr, pitch_index: Option<usize>) {
+        if let Some(pi) = pitch_index {
+            if self.selected_items.contains(&addr) {
+                if let Some(pos) = self.selected_pitches.iter().position(|(a, _)| a == &addr) {
+                    let pis = &mut self.selected_pitches[pos].1;
+                    if let Some(idx) = pis.iter().position(|&x| x == pi) {
+                        pis.remove(idx);
+                        if pis.is_empty() {
+                            self.selected_pitches.remove(pos);
+                            if let Some(s_idx) = self.selected_items.iter().position(|a| a == &addr)
+                            {
+                                self.selected_items.remove(s_idx);
+                            }
+                            self.selected = self.selected_items.last().cloned();
+                        }
+                    } else {
+                        pis.push(pi);
+                        self.selected = Some(addr);
+                    }
+                    return;
+                }
+                // Whole chord was selected; toggle it off.
+                if let Some(s_idx) = self.selected_items.iter().position(|a| a == &addr) {
+                    self.selected_items.remove(s_idx);
+                }
+                self.selected = self.selected_items.last().cloned();
+                return;
+            }
+            self.selected_items.push(addr.clone());
+            self.selected_pitches.push((addr.clone(), vec![pi]));
+            self.selected = Some(addr.clone());
+            self.selection_anchor = Some(addr);
+            return;
+        }
+
+        self.selected_pitches.retain(|(a, _)| a != &addr);
+        if let Some(idx) = self.selected_items.iter().position(|a| a == &addr) {
+            self.selected_items.remove(idx);
+            self.selected = self.selected_items.last().cloned();
+        } else {
+            self.selected_items.push(addr.clone());
+            self.selected = Some(addr.clone());
+            self.selection_anchor = Some(addr);
+        }
+    }
+
+    pub fn expand_notehead_to_chord(&mut self) {
+        self.selected_pitches.clear();
+    }
+
+    pub fn has_notehead_selection(&self) -> bool {
+        self.selected_pitches.iter().any(|(_, pis)| !pis.is_empty())
+    }
+
+    pub fn set_multi_selection(&mut self, items: Vec<NoteAddr>, primary: Option<NoteAddr>) {
+        self.selected_pitches.clear();
+        let mut deduped = Vec::with_capacity(items.len());
+        for a in items {
+            if !deduped.contains(&a) {
+                deduped.push(a);
+            }
+        }
+        self.selected = primary.or_else(|| deduped.last().cloned());
+        self.selected_items = deduped;
+    }
+
     pub fn clear_selection(&mut self) {
         self.selected = None;
+        self.selected_pitches.clear();
+        self.selected_items.clear();
+        self.selection_anchor = None;
         self.click_addr = None;
         self.pending_click = None;
+        self.pending_marquee = None;
+        self.drag_start_svg = None;
+        self.drag_current_svg = None;
     }
 
     pub fn click_addr(&self) -> Option<NoteAddr> {
@@ -307,5 +794,92 @@ impl ScoreView {
 
     pub fn reset_zoom(&mut self) {
         self.zoom = 1.0;
+    }
+}
+
+fn bound_to_addr(b: &AddressBounds) -> NoteAddr {
+    NoteAddr {
+        part: b.part,
+        staff: b.staff,
+        measure: b.measure,
+        voice: b.voice,
+        note: b.note,
+    }
+}
+
+fn notehead_glyph_at(addr: &NoteAddr, score: &ruscore_core::Score) -> &'static str {
+    let dur = score
+        .parts
+        .get(addr.part)
+        .and_then(|p| p.staves.get(addr.staff))
+        .and_then(|s| s.measures.get(addr.measure))
+        .and_then(|m| m.voices.get(addr.voice))
+        .and_then(|v| v.get(addr.note))
+        .map(|n| &n.duration);
+    match dur {
+        Some(ruscore_core::Duration::Whole) => fonts::smufl::NOTEHEAD_WHOLE,
+        Some(ruscore_core::Duration::Half) => fonts::smufl::NOTEHEAD_HALF,
+        _ => fonts::smufl::NOTEHEAD_BLACK,
+    }
+}
+
+/// Compute the SVG Y center of each pitch in `b`'s note/chord.
+fn chord_notehead_ys(b: &AddressBounds, score: &ruscore_core::Score) -> Vec<f32> {
+    let Some(staff) = score.parts.get(b.part).and_then(|p| p.staves.get(b.staff)) else {
+        return Vec::new();
+    };
+    let Some(note) = staff
+        .measures
+        .get(b.measure)
+        .and_then(|m| m.voices.get(b.voice))
+        .and_then(|v| v.get(b.note))
+    else {
+        return Vec::new();
+    };
+    if note.is_rest || note.pitches.is_empty() {
+        return Vec::new();
+    }
+    let anchor_y = b.y + b.height * 0.5;
+    if note.pitches.len() == 1 {
+        return vec![anchor_y];
+    }
+
+    let clef_bottom: i32 = match staff.clef {
+        ruscore_core::Clef::Bass => 2 * 7 + 4,  // G2
+        ruscore_core::Clef::Alto => 3 * 7 + 3,  // F3
+        ruscore_core::Clef::Tenor => 3 * 7 + 1, // D3
+        _ => 4 * 7 + 2,                         // Treble E4
+    };
+    let positions: Vec<i32> = note
+        .pitches
+        .iter()
+        .map(|p| {
+            let step = match p.step {
+                ruscore_core::Step::C => 0,
+                ruscore_core::Step::D => 1,
+                ruscore_core::Step::E => 2,
+                ruscore_core::Step::F => 3,
+                ruscore_core::Step::G => 4,
+                ruscore_core::Step::A => 5,
+                ruscore_core::Step::B => 6,
+            };
+            p.octave as i32 * 7 + step - clef_bottom
+        })
+        .collect();
+    let sum: i32 = positions.iter().sum();
+    let stem_up = sum < 4 * positions.len() as i32;
+    let space = (b.height / 1.2).max(1.0);
+    if stem_up {
+        let min_pos = *positions.iter().min().unwrap_or(&0);
+        positions
+            .into_iter()
+            .map(|pos| anchor_y - (pos - min_pos) as f32 * 0.5 * space)
+            .collect()
+    } else {
+        let max_pos = *positions.iter().max().unwrap_or(&0);
+        positions
+            .into_iter()
+            .map(|pos| anchor_y + (max_pos - pos) as f32 * 0.5 * space)
+            .collect()
     }
 }

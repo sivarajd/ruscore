@@ -1,4 +1,11 @@
+use crate::pages::start::StartAction;
 use crate::{Backend, EditorPage, ScoreView, StartPage, Theme, Toolbar, Transport};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingReplaceAction {
+    NewScore,
+    OpenScore,
+}
 
 pub struct RuScoreApp {
     backend: Backend,
@@ -6,6 +13,8 @@ pub struct RuScoreApp {
     editor_page: EditorPage,
     transport: Transport,
     show_start: bool,
+    show_shortcuts: bool,
+    pending_action: Option<PendingReplaceAction>,
 }
 
 impl RuScoreApp {
@@ -18,21 +27,104 @@ impl RuScoreApp {
             editor_page: EditorPage::new(),
             transport: Transport::new(),
             show_start: true,
+            show_shortcuts: false,
+            pending_action: None,
         }
     }
 
     pub fn score_view(&self) -> &ScoreView {
         self.editor_page.score_view()
     }
+
+    fn request_replace_action(&mut self, action: PendingReplaceAction) {
+        if self.backend.is_dirty() {
+            self.pending_action = Some(action);
+        } else {
+            self.execute_replace_action(action);
+        }
+    }
+
+    fn execute_replace_action(&mut self, action: PendingReplaceAction) {
+        match action {
+            PendingReplaceAction::NewScore => {
+                self.backend.new_score();
+                self.editor_page.reset_selection();
+                self.show_start = false;
+            }
+            PendingReplaceAction::OpenScore => {
+                if Toolbar::open_file_dialog(&mut self.backend) {
+                    self.editor_page.reset_selection();
+                    self.show_start = false;
+                }
+            }
+        }
+    }
+
+    fn show_unsaved_dialog(&mut self, ctx: &egui::Context) {
+        let Some(action) = self.pending_action else {
+            return;
+        };
+
+        let prompt = match action {
+            PendingReplaceAction::NewScore => {
+                "You have unsaved changes. Save before creating a new score?"
+            }
+            PendingReplaceAction::OpenScore => {
+                "You have unsaved changes. Save before opening another score?"
+            }
+        };
+
+        let mut close_dialog = false;
+        let mut run_action = false;
+
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            close_dialog = true;
+        }
+
+        egui::Window::new("Unsaved Changes")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_min_width(340.0);
+                ui.label(prompt);
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(egui::Button::new("Save").fill(Theme::ACCENT))
+                        .clicked()
+                        && Toolbar::save_file_dialog(&mut self.backend)
+                    {
+                        close_dialog = true;
+                        run_action = true;
+                    }
+                    if ui.button("Don't Save").clicked() {
+                        close_dialog = true;
+                        run_action = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close_dialog = true;
+                    }
+                });
+            });
+
+        if close_dialog {
+            self.pending_action = None;
+        }
+        if run_action {
+            self.execute_replace_action(action);
+        }
+    }
 }
 
 impl eframe::App for RuScoreApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        // Global file shortcuts (Ctrl+N, Ctrl+O) work on both Start and Editor pages.
-        if !ui.ctx().egui_wants_keyboard_input() {
-            let (new_pressed, open_pressed) = ui.ctx().input(|i| {
+        // Global file shortcuts (Ctrl+N, Ctrl+O) and F1 shortcuts help.
+        if self.pending_action.is_none() && !ui.ctx().egui_wants_keyboard_input() {
+            let (new_pressed, open_pressed, f1_pressed) = ui.ctx().input(|i| {
                 let mut n = false;
                 let mut o = false;
+                let mut f1 = false;
                 for ev in &i.events {
                     if let egui::Event::Key {
                         key,
@@ -41,7 +133,9 @@ impl eframe::App for RuScoreApp {
                         ..
                     } = ev
                     {
-                        if modifiers.command || modifiers.ctrl {
+                        if *key == egui::Key::F1 {
+                            f1 = true;
+                        } else if modifiers.command || modifiers.ctrl {
                             if *key == egui::Key::N {
                                 n = true;
                             } else if *key == egui::Key::O {
@@ -50,17 +144,17 @@ impl eframe::App for RuScoreApp {
                         }
                     }
                 }
-                (n, o)
+                (n, o, f1)
             });
 
             if new_pressed {
-                self.backend.new_score();
-                self.editor_page.reset_selection();
-                self.show_start = false;
+                self.request_replace_action(PendingReplaceAction::NewScore);
             }
-            if open_pressed && Toolbar::open_file_dialog(&mut self.backend) {
-                self.editor_page.reset_selection();
-                self.show_start = false;
+            if open_pressed {
+                self.request_replace_action(PendingReplaceAction::OpenScore);
+            }
+            if f1_pressed {
+                self.show_shortcuts = !self.show_shortcuts;
             }
         }
 
@@ -74,8 +168,14 @@ impl eframe::App for RuScoreApp {
                 self.editor_page.score_view().zoom,
             );
             let actions = toolbar.ui(ui);
-            if actions.go_home {
-                self.show_start = true;
+            if actions.request_new {
+                self.request_replace_action(PendingReplaceAction::NewScore);
+            }
+            if actions.request_open {
+                self.request_replace_action(PendingReplaceAction::OpenScore);
+            }
+            if actions.toggle_shortcuts {
+                self.show_shortcuts = !self.show_shortcuts;
             }
             if actions.open_editor {
                 self.show_start = false;
@@ -105,20 +205,49 @@ impl eframe::App for RuScoreApp {
                 ui,
                 &mut self.backend,
                 !self.show_start && self.editor_page.note_input_active(),
+                self.editor_page.insert_mode(),
+                self.editor_page.active_voice(),
+                if self.show_start {
+                    None
+                } else {
+                    self.editor_page.score_view().selected.as_ref()
+                },
             );
         });
 
         if self.show_start {
             egui::CentralPanel::default().show(ui, |ui| {
-                if self.start_page.ui(ui, &mut self.backend) {
-                    self.editor_page.reset_selection();
-                    self.show_start = false;
+                match self.start_page.ui_action(ui, &self.backend) {
+                    StartAction::NewScore => {
+                        self.request_replace_action(PendingReplaceAction::NewScore);
+                    }
+                    StartAction::OpenScore => {
+                        self.request_replace_action(PendingReplaceAction::OpenScore);
+                    }
+                    StartAction::None => {}
                 }
             });
         } else {
             self.editor_page.ui(ui, &mut self.backend);
-            self.editor_page
-                .handle_keyboard_input(ui.ctx(), &mut self.backend);
+            if self.pending_action.is_none() {
+                self.editor_page
+                    .handle_keyboard_input(ui.ctx(), &mut self.backend);
+            }
         }
+
+        if self.show_shortcuts {
+            let mut open = self.show_shortcuts;
+            egui::Window::new("Keyboard Shortcuts (F1)")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ui.ctx(), |ui| {
+                    StartPage::shortcuts_grid(ui, "shortcuts_modal_grid");
+                });
+            self.show_shortcuts = open;
+        }
+
+        self.show_unsaved_dialog(ui.ctx());
     }
 }

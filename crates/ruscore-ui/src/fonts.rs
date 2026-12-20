@@ -75,6 +75,10 @@ pub mod smufl {
     pub const NOTE_64TH: &str = "\u{E1DD}";
     pub const AUGMENTATION_DOT: &str = "\u{E1E7}";
 
+    pub const NOTEHEAD_WHOLE: &str = "\u{E0A2}";
+    pub const NOTEHEAD_HALF: &str = "\u{E0A3}";
+    pub const NOTEHEAD_BLACK: &str = "\u{E0A4}";
+
     pub const REST_QUARTER: &str = "\u{E4E5}";
 
     pub const FLAT: &str = "\u{E260}";
@@ -202,5 +206,70 @@ mod tests {
             m1[0].x,
             m1[1].x
         );
+    }
+
+    #[test]
+    fn manual_beam_grouping_overrides_auto_beaming_in_4_4() {
+        use ruscore_core::{AppScore, BeamState, Duration, Note, NoteAddr, Pitch, Step};
+
+        let mut score = Score::new("BeamGroup", 120, 4, 4, 0, 1);
+        let mk = |step: Step| {
+            Note::new(
+                Pitch {
+                    step,
+                    octave: 4,
+                    alter: 0,
+                    microtone_cents: 0,
+                },
+                Duration::Eighth,
+            )
+        };
+        score.parts[0].staves[0].measures[0].voices[0] = vec![
+            mk(Step::C),
+            mk(Step::D),
+            mk(Step::E),
+            mk(Step::C),
+            mk(Step::D),
+            mk(Step::E),
+            Note::new(
+                Pitch {
+                    step: Step::C,
+                    octave: 4,
+                    alter: 0,
+                    microtone_cents: 0,
+                },
+                Duration::Quarter,
+            ),
+        ];
+
+        let mut app = AppScore::new_with_score(score);
+        let addr = |note: usize| NoteAddr {
+            part: 0,
+            staff: 0,
+            measure: 0,
+            voice: 0,
+            note,
+        };
+        app.beam_notes_together(&[addr(0), addr(1), addr(2)]).unwrap();
+        app.beam_notes_together(&[addr(3), addr(4), addr(5)]).unwrap();
+
+        let voice = &app.score().parts[0].staves[0].measures[0].voices[0];
+        assert_eq!(voice[0].beam, BeamState::Begin);
+        assert_eq!(voice[1].beam, BeamState::Continue);
+        assert_eq!(voice[2].beam, BeamState::End);
+        assert_eq!(voice[3].beam, BeamState::Begin);
+        assert_eq!(voice[4].beam, BeamState::Continue);
+        assert_eq!(voice[5].beam, BeamState::End);
+
+        let config = default_sheet_config();
+        let layout = compute_layout_for_score(
+            app.score(),
+            &LayoutConfig {
+                measures_per_row: config.measures_per_system,
+                ..Default::default()
+            },
+        );
+        let svg = render_svg_with_layout_config(app.score(), &layout, &config).unwrap();
+        assert_eq!(svg.matches("class=\"acorde-beam\"").count(), 2);
     }
 }

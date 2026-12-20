@@ -5,9 +5,11 @@ use crate::{Backend, LilyPondFormat, Theme};
 #[derive(Default)]
 pub struct ToolbarActions {
     pub open_editor: bool,
-    pub go_home: bool,
+    pub request_new: bool,
+    pub request_open: bool,
     pub toggle_palettes: bool,
     pub toggle_inspector: bool,
+    pub toggle_shortcuts: bool,
     pub zoom_delta: f32,
     pub zoom_reset: bool,
     pub score_replaced: bool,
@@ -45,14 +47,6 @@ impl<'a> Toolbar<'a> {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 5.0;
 
-            if icon_text_button(ui, Icon::Home, "Home", self.show_start, true, "Start center")
-                .clicked()
-            {
-                actions.go_home = true;
-            }
-
-            ui.separator();
-
             if icon_text_button(
                 ui,
                 Icon::NewFile,
@@ -63,9 +57,7 @@ impl<'a> Toolbar<'a> {
             )
             .clicked()
             {
-                self.backend.new_score();
-                actions.open_editor = true;
-                actions.score_replaced = true;
+                actions.request_new = true;
             }
 
             if icon_text_button(
@@ -77,10 +69,8 @@ impl<'a> Toolbar<'a> {
                 "Open score (Ctrl+O)",
             )
             .clicked()
-                && Self::open_file_dialog(self.backend)
             {
-                actions.open_editor = true;
-                actions.score_replaced = true;
+                actions.request_open = true;
             }
 
             if icon_text_button(ui, Icon::Save, "Save", false, true, "Save score (Ctrl+S)")
@@ -234,7 +224,15 @@ impl<'a> Toolbar<'a> {
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(4.0);
+                if ui
+                    .button("Shortcuts")
+                    .on_hover_text("Keyboard shortcuts (F1)")
+                    .clicked()
+                {
+                    actions.toggle_shortcuts = true;
+                }
                 if !self.show_start {
+                    ui.separator();
                     let dirty_mark = if self.backend.is_dirty() { " *" } else { "" };
                     let title = if self.backend.score().metadata.title.is_empty() {
                         "Untitled Score"

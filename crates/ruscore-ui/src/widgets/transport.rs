@@ -15,7 +15,15 @@ impl Transport {
         Self {}
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui, backend: &mut Backend, note_input_active: bool) -> bool {
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        backend: &mut Backend,
+        note_input_active: bool,
+        insert_mode: bool,
+        active_voice: usize,
+        play_from: Option<&ruscore_core::NoteAddr>,
+    ) -> bool {
         let mut changed = false;
         let playing = backend.is_playing();
 
@@ -38,9 +46,20 @@ impl Transport {
                 if playing {
                     backend.stop_audio();
                 } else {
-                    let _ = backend.play_score();
+                    let _ = backend.play_score_from(play_from);
                 }
                 changed = true;
+            }
+
+            ui.separator();
+
+            let metro = backend.metronome_enabled();
+            if ui
+                .selectable_label(metro, "Metronome")
+                .on_hover_text("Toggle metronome click track during playback")
+                .clicked()
+            {
+                backend.set_metronome_enabled(!metro);
             }
 
             ui.separator();
@@ -48,6 +67,18 @@ impl Transport {
             let pos_secs = backend.get_position_secs();
             let total_secs = backend.total_duration_secs();
             if total_secs > 0.0 {
+                let mut seek_pos = pos_secs.clamp(0.0, total_secs);
+                let slider = egui::Slider::new(&mut seek_pos, 0.0..=total_secs)
+                    .show_value(false)
+                    .trailing_fill(true);
+                if ui
+                    .add_sized(egui::vec2(120.0, 18.0), slider)
+                    .on_hover_text("Seek playback position")
+                    .changed()
+                {
+                    backend.seek_to(seek_pos);
+                    changed = true;
+                }
                 ui.label(format!("{} / {}", format_pos(pos_secs), format_pos(total_secs)));
             } else {
                 ui.label(format_pos(pos_secs));
@@ -84,6 +115,20 @@ impl Transport {
                         .small()
                         .strong()
                         .color(mode_badge.1),
+                );
+                ui.separator();
+                let (ins_text, ins_color) = if insert_mode {
+                    ("INSERT (I)", egui::Color32::from_rgb(235, 148, 52))
+                } else {
+                    ("OVERWRITE", Theme::MUTED_TEXT)
+                };
+                ui.label(egui::RichText::new(ins_text).small().strong().color(ins_color));
+                ui.separator();
+                ui.label(
+                    egui::RichText::new(format!("V{}", active_voice + 1))
+                        .small()
+                        .strong()
+                        .color(Theme::MUTED_TEXT),
                 );
                 ui.separator();
                 if let Some((msg, is_error)) = backend.status_message() {

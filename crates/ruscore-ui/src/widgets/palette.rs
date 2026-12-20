@@ -8,13 +8,26 @@ use ruscore_core::{Articulation, Clef, Duration, Dynamic, NoteAddr, Step};
 pub struct NoteInputToolbarActions {
     pub add_note: bool,
     pub toggle_tie: bool,
+    pub beam_join: bool,
+    pub beam_break: bool,
+    pub beam_auto: bool,
     pub delete_selected: bool,
     pub duration_changed: Option<(Duration, u8)>,
+    pub toggle_insert_mode: bool,
+    pub set_voice: Option<usize>,
+    pub clear_voice_selection: bool,
+    pub clear_voice_all: bool,
+    pub hide_empty_rests: bool,
+    pub toggle_filter: bool,
+    pub toggle_slur: bool,
+    pub toggle_triplet: bool,
 }
 
 /// MuseScore-style Note Input state + Note Input toolbar + left Palettes panel.
 pub struct Palette {
     pub note_input_active: bool,
+    pub insert_mode: bool,
+    pub active_voice: usize,
     step: Step,
     octave: i8,
     accidental: i8, // -1 flat, 0 natural, 1 sharp
@@ -29,6 +42,8 @@ impl Default for Palette {
     fn default() -> Self {
         Self {
             note_input_active: false,
+            insert_mode: false,
+            active_voice: 0,
             step: Step::C,
             octave: 4,
             accidental: 0,
@@ -46,11 +61,13 @@ impl Palette {
         Self::default()
     }
 
-    /// Top Note Input toolbar with vector-painted notation glyphs.
+    /// Top Note Input toolbar with vector-painted / Leland SMuFL glyphs,
+    /// Insert/Overwrite toggle (`I`), Voice selector (`V1–V4`), and Filter toggle (`F6`).
     pub fn note_input_bar(
         &mut self,
         ui: &mut egui::Ui,
         has_selection: bool,
+        filter_active: bool,
     ) -> NoteInputToolbarActions {
         let mut actions = NoteInputToolbarActions::default();
 
@@ -68,6 +85,32 @@ impl Palette {
             .clicked()
             {
                 self.note_input_active = !self.note_input_active;
+            }
+
+            let ins_label = if self.insert_mode { "INS" } else { "OVR" };
+            let ins_tip = if self.insert_mode {
+                "Insert Mode (I): pushes downstream notes across bars with auto-ties"
+            } else {
+                "Overwrite Mode (I): replaces beats in place without losing later notes"
+            };
+            let ins_btn = egui::Button::new(
+                egui::RichText::new(ins_label)
+                    .small()
+                    .strong()
+                    .color(if self.insert_mode {
+                        egui::Color32::WHITE
+                    } else {
+                        Theme::MUTED_TEXT
+                    }),
+            )
+            .fill(if self.insert_mode {
+                egui::Color32::from_rgb(204, 118, 28)
+            } else {
+                egui::Color32::TRANSPARENT
+            })
+            .min_size(egui::vec2(38.0, 28.0));
+            if ui.add(ins_btn).on_hover_text(ins_tip).clicked() {
+                actions.toggle_insert_mode = true;
             }
 
             ui.separator();
@@ -148,13 +191,59 @@ impl Palette {
                 actions.toggle_tie = true;
             }
 
+            ui.add_enabled_ui(has_selection, |ui| {
+                if ui
+                    .button("Slur")
+                    .on_hover_text("Toggle slur on selected range or next note (S)")
+                    .clicked()
+                {
+                    actions.toggle_slur = true;
+                }
+                if ui
+                    .button("3:2")
+                    .on_hover_text("Toggle triplet on selected note(s) (Ctrl+3)")
+                    .clicked()
+                {
+                    actions.toggle_triplet = true;
+                }
+            });
+
+            ui.add_enabled_ui(has_selection, |ui| {
+                ui.menu_button("Beam", |ui| {
+                    if ui
+                        .button("Join Selected")
+                        .on_hover_text("Connect selected 8th/16th notes under one beam (e.g. CDE)")
+                        .clicked()
+                    {
+                        actions.beam_join = true;
+                        ui.close();
+                    }
+                    if ui
+                        .button("Start New Beam Here")
+                        .on_hover_text("Break previous beam and begin a new group at selected note")
+                        .clicked()
+                    {
+                        actions.beam_break = true;
+                        ui.close();
+                    }
+                    if ui
+                        .button("Reset to Auto")
+                        .on_hover_text("Restore automatic beat-based beaming")
+                        .clicked()
+                    {
+                        actions.beam_auto = true;
+                        ui.close();
+                    }
+                });
+            });
+
             if icon_text_button(
                 ui,
                 Icon::Delete,
                 "Del",
                 false,
                 has_selection,
-                "Delete selected note (Delete / Backspace)",
+                "Delete current note (Del) • Previous note (Backspace). In OVR: rest; in INS: remove & shift left",
             )
             .clicked()
                 && has_selection
@@ -195,6 +284,57 @@ impl Palette {
             {
                 actions.add_note = true;
             }
+
+            ui.separator();
+
+            // Voice selector (V1–V4)
+            for v in 0..4 {
+                let selected = self.active_voice == v;
+                let tip = format!("Voice {} (Ctrl+Alt+{})", v + 1, v + 1);
+                let btn = egui::Button::new(format!("V{}", v + 1))
+                    .selected(selected)
+                    .min_size(egui::vec2(26.0, 24.0));
+                if ui.add(btn).on_hover_text(tip).clicked() {
+                    actions.set_voice = Some(v);
+                }
+            }
+            let v_num = self.active_voice + 1;
+            ui.menu_button(format!("V{v_num} Actions"), |ui| {
+                if ui
+                    .button(format!("Clear V{v_num} in selected bar(s)"))
+                    .clicked()
+                {
+                    actions.clear_voice_selection = true;
+                    ui.close();
+                }
+                if ui
+                    .button(format!("Clear V{v_num} in entire staff"))
+                    .clicked()
+                {
+                    actions.clear_voice_all = true;
+                    ui.close();
+                }
+                ui.separator();
+                if ui
+                    .button(format!("Hide unused rests in V{v_num}"))
+                    .clicked()
+                {
+                    actions.hide_empty_rests = true;
+                    ui.close();
+                }
+            });
+
+            ui.separator();
+
+            let filter_label = if filter_active { "Filter*" } else { "Filter" };
+            let filter_btn = egui::Button::new(filter_label).selected(filter_active);
+            if ui
+                .add(filter_btn)
+                .on_hover_text("Toggle Selection Filter panel (F6)")
+                .clicked()
+            {
+                actions.toggle_filter = true;
+            }
         });
 
         actions
@@ -205,7 +345,7 @@ impl Palette {
         &mut self,
         ui: &mut egui::Ui,
         backend: &mut Backend,
-        selected: Option<&NoteAddr>,
+        selected: &[NoteAddr],
     ) {
         ui.heading("Palettes");
         ui.add(
@@ -352,7 +492,7 @@ impl Palette {
                 .default_open(true)
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        let enabled = selected.is_some();
+                        let enabled = !selected.is_empty();
                         for (dyn_val, glyph, tip) in [
                             (Dynamic::Pp, smufl::DYN_PP, "Pianissimo (pp)"),
                             (Dynamic::P, smufl::DYN_P, "Piano (p)"),
@@ -372,19 +512,15 @@ impl Palette {
                             )
                             .clicked()
                             {
-                                if let Some(addr) = selected {
-                                    backend.set_dynamic(addr, Some(dyn_val));
-                                }
+                                backend.set_notes_dynamic(selected, Some(dyn_val));
                             }
                         }
                         if ui
                             .add_enabled(enabled, egui::Button::new("Clear"))
-                            .on_hover_text("Remove dynamic from selected note")
+                            .on_hover_text("Remove dynamic from selected note(s)")
                             .clicked()
                         {
-                            if let Some(addr) = selected {
-                                backend.set_dynamic(addr, None);
-                            }
+                            backend.set_notes_dynamic(selected, None);
                         }
                     });
                 });
@@ -393,7 +529,7 @@ impl Palette {
             egui::CollapsingHeader::new("Articulations")
                 .default_open(true)
                 .show(ui, |ui| {
-                    let enabled = selected.is_some();
+                    let enabled = !selected.is_empty();
                     ui.horizontal_wrapped(|ui| {
                         for (art, glyph, tip) in [
                             (Articulation::Staccato, smufl::STACCATO, "Staccato"),
@@ -413,10 +549,70 @@ impl Palette {
                             )
                             .clicked()
                             {
-                                if let Some(addr) = selected {
-                                    backend.toggle_articulation(addr, art);
-                                }
+                                backend.toggle_notes_articulation(selected, art);
                             }
+                        }
+                    });
+                });
+
+            let target_measure = selected.first().map_or(0, |a| a.measure);
+
+            // Barlines
+            egui::CollapsingHeader::new("Barlines")
+                .default_open(false)
+                .show(ui, |ui| {
+                    use ruscore_core::Barline;
+                    ui.horizontal_wrapped(|ui| {
+                        for (label, side, barline, tip) in [
+                            ("Normal", "right", Barline::Normal, "Normal single barline"),
+                            ("Double", "right", Barline::Double, "Double barline"),
+                            ("Final", "right", Barline::Final, "Final barline"),
+                            ("|: Start", "left", Barline::RepeatStart, "Start repeat barline"),
+                            (":| End", "right", Barline::RepeatEnd, "End repeat barline"),
+                            (":|: Both", "right", Barline::RepeatBoth, "Double repeat barline"),
+                        ] {
+                            if ui
+                                .button(label)
+                                .on_hover_text(format!("{tip} (bar {})", target_measure + 1))
+                                .clicked()
+                            {
+                                backend.set_barline(target_measure, side, barline);
+                            }
+                        }
+                    });
+                });
+
+            // Layout & Breaks
+            egui::CollapsingHeader::new("Layout & Breaks")
+                .default_open(false)
+                .show(ui, |ui| {
+                    let (sys_break, page_break) = backend
+                        .score()
+                        .parts
+                        .first()
+                        .and_then(|p| p.staves.first())
+                        .and_then(|s| s.measures.get(target_measure))
+                        .map_or((false, false), |m| (m.system_break, m.page_break));
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .selectable_label(sys_break, "System Break")
+                            .on_hover_text(format!(
+                                "Toggle system break after bar {} (Enter)",
+                                target_measure + 1
+                            ))
+                            .clicked()
+                        {
+                            backend.set_system_break(target_measure, !sys_break);
+                        }
+                        if ui
+                            .selectable_label(page_break, "Page Break")
+                            .on_hover_text(format!(
+                                "Toggle page break after bar {} (Ctrl+Enter)",
+                                target_measure + 1
+                            ))
+                            .clicked()
+                        {
+                            backend.set_page_break(target_measure, !page_break);
                         }
                     });
                 });
@@ -425,7 +621,7 @@ impl Palette {
 
     /// Legacy compact UI wrapper.
     pub fn ui(&mut self, ui: &mut egui::Ui) -> bool {
-        self.note_input_bar(ui, false).add_note
+        self.note_input_bar(ui, false, false).add_note
     }
 
     pub fn params(&self) -> (Step, i8, i8, Duration, u8, bool) {

@@ -1,5 +1,10 @@
 use crate::{Backend, Theme};
+use super::tab_options::{tab_options, tuning_and_capo};
 use ruscore_core::instruments::INSTRUMENTS;
+use ruscore_core::tab::{
+    can_add_tab_staff, is_fretted_part, is_tab_staff, linked_partner, tunings_for,
+    tunings_for_part, TabOptions,
+};
 use ruscore_core::{
     format_chord_symbol, parse_chord_symbol, Articulation, Barline, Clef, Duration, Dynamic,
     NoteAddr, OttavaKind,
@@ -14,6 +19,8 @@ pub struct Inspector {
     selected_count: usize,
     new_part_name: String,
     new_instrument_idx: usize,
+    /// Tablature choice for the instrument with this id.
+    new_tab: Option<(&'static str, TabOptions)>,
     del_part_idx: usize,
     staff_part_idx: usize,
     ds_part_idx: usize,
@@ -55,6 +62,48 @@ impl Inspector {
     pub fn set_selection_count(&mut self, count: usize, primary: Option<NoteAddr>) {
         self.selected_count = count;
         self.selected = primary;
+    }
+
+    /// Tuning and capo of the selected part, or a way to add tablature to it.
+    fn tablature_section(&self, ui: &mut egui::Ui, backend: &mut Backend) {
+        let (p, s) = self.selected.as_ref().map_or((0, 0), |a| (a.part, a.staff));
+        let Some(part) = backend.score().parts.get(p) else {
+            return;
+        };
+        let tunings = tunings_for_part(part);
+        let is_tab = |s: &usize| part.staves.get(*s).is_some_and(is_tab_staff);
+        let tab_staff = Some(s)
+            .filter(is_tab)
+            .or_else(|| linked_partner(part, s).filter(is_tab))
+            .or_else(|| (0..part.staves.len()).find(is_tab));
+        let config = tab_staff.and_then(|s| part.staves[s].tablature.clone());
+        let can_add = is_fretted_part(part) && can_add_tab_staff(part);
+        if config.is_none() && !can_add {
+            return;
+        }
+        let name = crate::fonts::ui_text(&part.name);
+        egui::CollapsingHeader::new("Tablature")
+            .default_open(true)
+            .show(ui, |ui| {
+                ui.label(egui::RichText::new(name).small().color(Theme::muted_text(ui.visuals())));
+                if let (Some(staff), Some(config)) = (tab_staff, config) {
+                    let mut strings = config.tuning_midi;
+                    let mut capo = config.capo;
+                    ui.horizontal_wrapped(|ui| {
+                        let id = egui::Id::unique("inspector_tuning");
+                        if tuning_and_capo(ui, id, &mut strings, &mut capo, tunings) {
+                            backend.set_tuning(p, staff, &strings, capo);
+                        }
+                    });
+                } else if ui
+                    .button("Add tablature staff")
+                    .on_hover_text("Shows the same notes as frets, and stays in step with them")
+                    .clicked()
+                {
+                    backend.add_tab_staff(p, tunings[0].strings);
+                }
+            });
+        ui.add_space(6.0);
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, backend: &mut Backend) -> bool {
@@ -476,6 +525,8 @@ impl Inspector {
 
             ui.add_space(6.0);
 
+            self.tablature_section(ui, backend);
+
             // Structure controls (all state persisted in Inspector struct!)
             egui::CollapsingHeader::new("Instruments & Measures")
                 .default_open(false)
@@ -513,6 +564,13 @@ impl Inspector {
                                 );
                             }
                         });
+                    if self.new_tab.is_none_or(|(id, _)| id != chosen.id) {
+                        self.new_tab = TabOptions::for_preset(chosen.id).map(|t| (chosen.id, t));
+                    }
+                    if let Some((_, tab)) = &mut self.new_tab {
+                        let id = egui::Id::unique("add_instrument_tuning");
+                        tab_options(ui, id, tab, tunings_for(chosen.id));
+                    }
                     ui.horizontal(|ui| {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.new_part_name)
@@ -520,7 +578,11 @@ impl Inspector {
                                 .desired_width(130.0),
                         );
                         if ui.button("Add").clicked()
-                            && backend.add_instrument(chosen, &self.new_part_name)
+                            && backend.add_instrument_with_tab(
+                                chosen,
+                                &self.new_part_name,
+                                self.new_tab.map(|(_, tab)| tab),
+                            )
                         {
                             self.new_part_name.clear();
                         }

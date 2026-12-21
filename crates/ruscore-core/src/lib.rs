@@ -5,6 +5,7 @@ pub mod editing;
 pub mod instruments;
 pub mod percussion;
 pub mod setup;
+pub mod tab;
 pub mod written;
 use commands::*;
 pub use editing::SelectionFilter;
@@ -51,8 +52,25 @@ impl AppScore {
         &self.engine.score
     }
 
+    /// Run a command as one undo step.
+    ///
+    /// In a score with tablature, the step also updates the other staff of a linked pair and
+    /// the frets of changed notes.
     pub fn apply(&mut self, command: Command) -> Result<ChangeHint, acorde_core::Error> {
-        self.engine.apply(command)
+        let before = &self.engine.score;
+        if !tab::has_tab(before) {
+            return self.engine.apply(command);
+        }
+        let mut after = before.clone();
+        acorde_core::model::commands::apply_command(&command, &mut after)?;
+        let extra = tab::follow_up_commands(before, &after)?;
+        if extra.is_empty() {
+            return self.engine.apply(command);
+        }
+        let label = Some(command_label(&command));
+        let mut commands = vec![command];
+        commands.extend(extra);
+        self.engine.apply(Command::Batch(BatchCmd { commands, label }))
     }
 
     pub fn undo(&mut self) -> Result<ChangeHint, acorde_core::Error> {
@@ -82,6 +100,96 @@ impl AppScore {
             .and_then(|v| v.get(addr.note))
     }
 
+    fn tab_note(&self, addr: &NoteAddr) -> Result<(&Note, tab::Fretboard<'_>), acorde_core::Error> {
+        let note = self
+            .note_at(addr)
+            .ok_or(acorde_core::Error::NoteNotFound(addr.note))?;
+        let board = tab::Fretboard::at(&self.score().parts[addr.part].staves[addr.staff], addr.measure)
+            .ok_or_else(|| acorde_core::Error::InvalidCommand("not a tablature staff".into()))?;
+        Ok((note, board))
+    }
+
+    /// Swap one note for another of the same length, as one undo step.
+    fn replace_note(
+        &mut self,
+        addr: &NoteAddr,
+        note: Note,
+        label: &str,
+    ) -> Result<ChangeHint, acorde_core::Error> {
+        let measure = &self.score().parts[addr.part].staves[addr.staff].measures[addr.measure];
+        let mut voice = measure.voices[addr.voice].clone();
+        voice[addr.note] = note;
+        let paste =
+            editing::build_paste_voice_cmd(addr.part, addr.staff, addr.measure, addr.voice, voice)?;
+        self.apply(Command::Batch(BatchCmd {
+            commands: vec![paste],
+            label: Some(label.to_string()),
+        }))
+    }
+
+    /// Put `fret` on `string` of a tab note, building a chord with its other strings. A rest
+    /// becomes a note of the same length.
+    pub fn set_fret(
+        &mut self,
+        addr: &NoteAddr,
+        string: u8,
+        fret: u8,
+    ) -> Result<ChangeHint, acorde_core::Error> {
+        let flat = written_key_fifths(self.score(), addr.part, addr.staff, addr.measure) < 0;
+        let (note, board) = self.tab_note(addr)?;
+        let note = tab::with_fret(note, board, string, fret, flat)
+            .ok_or_else(|| acorde_core::Error::InvalidCommand("no such fret".into()))?;
+        self.replace_note(addr, note, "Set Fret")
+    }
+
+    /// Write a new tab note played on a chosen string, replacing the beats it covers. `rest`
+    /// sets its length.
+    pub fn enter_fret(
+        &mut self,
+        addr: &NoteAddr,
+        rest: Note,
+        string: u8,
+        fret: u8,
+    ) -> Result<ChangeHint, acorde_core::Error> {
+        let flat = written_key_fifths(self.score(), addr.part, addr.staff, addr.measure) < 0;
+        let (_, board) = self.tab_note(addr)?;
+        let note = tab::with_fret(&rest, board, string, fret, flat)
+            .ok_or_else(|| acorde_core::Error::InvalidCommand("no such fret".into()))?;
+        self.overwrite_note_at(addr, note)
+    }
+
+    /// Remove what `string` plays from a tab note, leaving a rest when nothing else sounds.
+    pub fn remove_string(
+        &mut self,
+        addr: &NoteAddr,
+        string: u8,
+    ) -> Result<ChangeHint, acorde_core::Error> {
+        let (note, _) = self.tab_note(addr)?;
+        if tab::fret_on(note, string).is_none() {
+            return Err(acorde_core::Error::InvalidCommand(
+                "that string is not played here".into(),
+            ));
+        }
+        match tab::without_string(note, string) {
+            Some(rest_of_chord) => self.replace_note(addr, rest_of_chord, "Delete Fret"),
+            None => self.delete_note(addr.part, addr.staff, addr.measure, addr.voice, addr.note),
+        }
+    }
+
+    /// Play the pitch on `string` on the next string up or down instead.
+    pub fn move_to_string(
+        &mut self,
+        addr: &NoteAddr,
+        string: u8,
+        up: bool,
+    ) -> Result<ChangeHint, acorde_core::Error> {
+        let (note, board) = self.tab_note(addr)?;
+        let note = tab::moved_to_string(note, board, string, up).ok_or_else(|| {
+            acorde_core::Error::InvalidCommand("that note cannot be played on the next string".into())
+        })?;
+        self.replace_note(addr, note, "Change String")
+    }
+
     /// Delete a note through the command stack (MuseScore behavior):
     /// replaces a pitched note with a rest of the same duration in-place so
     /// subsequent notes keep their beat positions. Supports full undo/redo.
@@ -107,14 +215,14 @@ impl AppScore {
 
         if existing.is_rest {
             // Leave existing rests in place (use `remove_note_ripple` to collapse time).
-            return self.engine.apply(Command::Batch(BatchCmd {
+            return self.apply(Command::Batch(BatchCmd {
                 commands: Vec::new(),
                 label: Some("Delete".to_string()),
             }));
         }
 
         let commands = replace_with_rest_commands(&addr, existing)?;
-        self.engine.apply(Command::Batch(BatchCmd {
+        self.apply(Command::Batch(BatchCmd {
             commands,
             label: Some("Delete Note".to_string()),
         }))
@@ -143,7 +251,7 @@ impl AppScore {
             .clone();
 
         let cmd = build_delete_note_cmd(note_id, part, staff, measure, voice)?;
-        self.engine.apply(cmd)
+        self.apply(cmd)
     }
 
     /// Remove multiple selected note/rest slots and shift subsequent notes left
@@ -211,7 +319,7 @@ impl AppScore {
             }
         }
 
-        self.engine.apply(Command::Batch(BatchCmd {
+        self.apply(Command::Batch(BatchCmd {
             commands,
             label: Some("Remove Time".to_string()),
         }))
@@ -224,7 +332,7 @@ impl AppScore {
         _staff: usize,
         measure: usize,
     ) -> Result<ChangeHint, acorde_core::Error> {
-        self.engine
+        self
             .apply(Command::DeleteMeasure(DeleteMeasureCmd {
                 measure_index: measure,
             }))
@@ -238,13 +346,13 @@ impl AppScore {
         dot_count: u8,
     ) -> Result<ChangeHint, acorde_core::Error> {
         let cmd = build_set_duration_cmd(addr, duration, dot_count)?;
-        self.engine.apply(cmd)
+        self.apply(cmd)
     }
 
     /// Toggle tie on the note at `addr` with undo/redo.
     pub fn toggle_tie(&mut self, addr: &NoteAddr) -> Result<ChangeHint, acorde_core::Error> {
         let cmd = build_toggle_tie_cmd(addr)?;
-        self.engine.apply(cmd)
+        self.apply(cmd)
     }
 
     /// Toggle an articulation on the note at `addr` with undo/redo.
@@ -254,7 +362,7 @@ impl AppScore {
         articulation: Articulation,
     ) -> Result<ChangeHint, acorde_core::Error> {
         let cmd = build_toggle_articulation_cmd(addr, articulation)?;
-        self.engine.apply(cmd)
+        self.apply(cmd)
     }
 
     /// Set or clear dynamic on the note at `addr` with undo/redo.
@@ -264,7 +372,7 @@ impl AppScore {
         dynamic: Option<Dynamic>,
     ) -> Result<ChangeHint, acorde_core::Error> {
         let cmd = build_set_dynamic_cmd(addr, dynamic)?;
-        self.engine.apply(cmd)
+        self.apply(cmd)
     }
 
     /// Hide or show a note/rest with undo/redo.
@@ -274,7 +382,7 @@ impl AppScore {
         hidden: bool,
     ) -> Result<ChangeHint, acorde_core::Error> {
         let cmd = editing::build_set_hidden_cmd(addr, hidden)?;
-        self.engine.apply(cmd)
+        self.apply(cmd)
     }
 
     /// Dorico-style Insert Mode: insert `note` at `addr` and reflow downstream notes
@@ -310,7 +418,7 @@ impl AppScore {
             packed,
             "Insert Note (Reflow)",
         );
-        self.engine.apply(cmd)
+        self.apply(cmd)
     }
 
     /// Dorico-style Insert Mode duration change: change the duration of the note at `addr`
@@ -346,7 +454,7 @@ impl AppScore {
             packed,
             "Set Duration (Reflow)",
         );
-        self.engine.apply(cmd)
+        self.apply(cmd)
     }
 
     /// Smart Overwrite Mode: write `note` starting at `addr`'s beat offset within the bar,
@@ -435,7 +543,7 @@ impl AppScore {
                 packed,
                 "Overwrite Note",
             );
-            self.engine.apply(cmd)
+            self.apply(cmd)
         } else {
             // Preserve explicit rests inside the bar (e.g. typing C, 0, D keeps the exact
             // QuarterRest at index 1 so D lands on beat 3 instead of merging into a HalfRest).
@@ -454,7 +562,7 @@ impl AppScore {
                 addr.voice,
                 stream,
             )?;
-            self.engine.apply(cmd)
+            self.apply(cmd)
         }
     }
 
@@ -499,7 +607,7 @@ impl AppScore {
             packed,
             "Delete Time (Reflow)",
         );
-        self.engine.apply(cmd)
+        self.apply(cmd)
     }
 
     /// Auto-hide rests in `voice` across measures where that voice has no pitched notes.
@@ -544,7 +652,7 @@ impl AppScore {
         }
         let count = commands.len();
         if count > 0 {
-            self.engine.apply(Command::Batch(BatchCmd {
+            self.apply(Command::Batch(BatchCmd {
                 commands,
                 label: Some("Hide Empty Voice Rests".to_string()),
             }))?;
@@ -603,7 +711,7 @@ impl AppScore {
 
         let count = commands.len();
         if count > 0 {
-            self.engine.apply(Command::Batch(BatchCmd {
+            self.apply(Command::Batch(BatchCmd {
                 commands,
                 label: Some(format!("Clear Voice {}", voice + 1)),
             }))?;
@@ -690,7 +798,7 @@ impl AppScore {
             ));
         }
 
-        self.engine.apply(Command::Batch(BatchCmd {
+        self.apply(Command::Batch(BatchCmd {
             commands,
             label: Some("Beam Notes".to_string()),
         }))
@@ -749,7 +857,7 @@ impl AppScore {
             ));
         }
 
-        self.engine.apply(Command::Batch(BatchCmd {
+        self.apply(Command::Batch(BatchCmd {
             commands,
             label: Some("Change Beam".to_string()),
         }))
@@ -762,7 +870,7 @@ impl AppScore {
         pitch: Pitch,
     ) -> Result<ChangeHint, acorde_core::Error> {
         let cmd = build_add_pitch_cmd(addr, pitch)?;
-        self.engine.apply(cmd)
+        self.apply(cmd)
     }
 
     /// Remove one or more pitches (`pitch_indices`) from a chord at `addr`, preserving all other
@@ -834,7 +942,7 @@ impl AppScore {
             commands.push(build_set_dynamic_cmd(addr, note.dynamic)?);
         }
         commands.extend(build_identity_cmds(addr, note.is_unpitched, note.instrument_id, note.note_head)?);
-        self.engine.apply(Command::Batch(BatchCmd {
+        self.apply(Command::Batch(BatchCmd {
             commands,
             label: Some("Remove Chord Pitch".to_string()),
         }))
@@ -877,7 +985,7 @@ impl AppScore {
         let fifths = written_key_fifths(self.score(), addr.part, addr.staff, addr.measure);
         let next = step_diatonic_with_key(&top, diatonic_steps, fifths);
         let cmd = build_add_pitch_cmd(addr, next)?;
-        self.engine.apply(cmd)
+        self.apply(cmd)
     }
 
     /// Cycle enharmonic spelling (`F#` <-> `Gb`, etc.) on selected notes in one undoable batch.
@@ -897,7 +1005,7 @@ impl AppScore {
                 "no pitched notes selected".into(),
             ));
         }
-        self.engine.apply(Command::Batch(BatchCmd {
+        self.apply(Command::Batch(BatchCmd {
             commands,
             label: Some("Cycle Enharmonic Spelling".to_string()),
         }))
@@ -938,7 +1046,7 @@ impl AppScore {
             packed,
             "Paste Notes (Insert)",
         );
-        self.engine.apply(cmd)
+        self.apply(cmd)
     }
 
     /// Paste a slice of notes starting at `addr` in Overwrite Mode (replacing the exact
@@ -996,7 +1104,7 @@ impl AppScore {
             packed,
             "Paste Notes (Overwrite)",
         );
-        self.engine.apply(cmd)
+        self.apply(cmd)
     }
 
     /// Clear `voice` across every measure of `(part, staff)` in a single undoable batch.
@@ -1089,7 +1197,7 @@ impl AppScore {
         }
         commands.extend(build_identity_cmds(addr, note.is_unpitched, note.instrument_id, note.note_head)?);
 
-        self.engine.apply(Command::Batch(BatchCmd {
+        self.apply(Command::Batch(BatchCmd {
             commands,
             label: Some("Transpose Note".to_string()),
         }))
@@ -1175,7 +1283,7 @@ impl AppScore {
         }
         commands.extend(build_identity_cmds(addr, note.is_unpitched, note.instrument_id, note.note_head)?);
 
-        self.engine.apply(Command::Batch(BatchCmd {
+        self.apply(Command::Batch(BatchCmd {
             commands,
             label: Some("Transpose Chord Notehead".to_string()),
         }))
@@ -1264,7 +1372,7 @@ impl AppScore {
             return Err(acorde_core::Error::InvalidCommand("no transposable notes selected".into()));
         }
 
-        self.engine.apply(Command::Batch(BatchCmd {
+        self.apply(Command::Batch(BatchCmd {
             commands,
             label: Some("Transpose Notes".to_string()),
         }))
@@ -1413,7 +1521,7 @@ impl AppScore {
         if commands.is_empty() {
             return Err(acorde_core::Error::InvalidCommand("no notes to delete".into()));
         }
-        self.engine.apply(Command::Batch(BatchCmd {
+        self.apply(Command::Batch(BatchCmd {
             commands,
             label: Some("Delete Notes".to_string()),
         }))
@@ -1436,7 +1544,7 @@ impl AppScore {
         if commands.is_empty() {
             return Err(acorde_core::Error::InvalidCommand("no notes selected".into()));
         }
-        self.engine.apply(Command::Batch(BatchCmd {
+        self.apply(Command::Batch(BatchCmd {
             commands,
             label: Some("Set Duration".to_string()),
         }))
@@ -1454,7 +1562,7 @@ impl AppScore {
         if commands.is_empty() {
             return Err(acorde_core::Error::InvalidCommand("no notes selected".into()));
         }
-        self.engine.apply(Command::Batch(BatchCmd {
+        self.apply(Command::Batch(BatchCmd {
             commands,
             label: Some("Toggle Tie".to_string()),
         }))
@@ -1476,7 +1584,7 @@ impl AppScore {
         if commands.is_empty() {
             return Err(acorde_core::Error::InvalidCommand("no notes selected".into()));
         }
-        self.engine.apply(Command::Batch(BatchCmd {
+        self.apply(Command::Batch(BatchCmd {
             commands,
             label: Some("Toggle Articulation".to_string()),
         }))
@@ -1498,7 +1606,7 @@ impl AppScore {
         if commands.is_empty() {
             return Err(acorde_core::Error::InvalidCommand("no notes selected".into()));
         }
-        self.engine.apply(Command::Batch(BatchCmd {
+        self.apply(Command::Batch(BatchCmd {
             commands,
             label: Some("Set Dynamic".to_string()),
         }))
@@ -1510,7 +1618,7 @@ impl AppScore {
         start: &NoteAddr,
         end: &NoteAddr,
     ) -> Result<ChangeHint, acorde_core::Error> {
-        self.engine.apply(Command::ToggleSlur(ToggleSlurCmd {
+        self.apply(Command::ToggleSlur(ToggleSlurCmd {
             start: start.clone(),
             end: end.clone(),
         }))
@@ -1532,7 +1640,7 @@ impl AppScore {
         if commands.is_empty() {
             return Err(acorde_core::Error::InvalidCommand("no notes selected".into()));
         }
-        self.engine.apply(Command::Batch(BatchCmd {
+        self.apply(Command::Batch(BatchCmd {
             commands,
             label: Some(if tuplet.is_some() {
                 "Set Tuplet".to_string()
@@ -1703,7 +1811,7 @@ impl AppScore {
             }
         }
 
-        Some(self.engine.apply(Command::Batch(BatchCmd {
+        Some(self.apply(Command::Batch(BatchCmd {
             commands,
             label: Some("Unwrap Triplet".to_string()),
         })))
@@ -1786,7 +1894,7 @@ impl AppScore {
             commands.push(Command::AddNote(rest_cmd));
         }
 
-        self.engine.apply(Command::Batch(BatchCmd {
+        self.apply(Command::Batch(BatchCmd {
             commands,
             label: Some("Split into Triplet".to_string()),
         }))
@@ -1807,7 +1915,7 @@ impl AppScore {
         cmd.composer = composer;
         cmd.lyricist = lyricist;
         cmd.copyright = copyright;
-        self.engine.apply(Command::SetMetadata(cmd))
+        self.apply(Command::SetMetadata(cmd))
     }
 
     /// Set or clear a rehearsal mark on a measure.
@@ -1824,7 +1932,7 @@ impl AppScore {
                 Some(trimmed)
             }
         });
-        self.engine
+        self
             .apply(Command::SetRehearsalMark(SetRehearsalMarkCmd {
                 measure_index,
                 text: cleaned,
@@ -1844,7 +1952,7 @@ impl AppScore {
         cmd.voice = addr.voice;
         cmd.note_index = addr.note;
         cmd.chord = chord;
-        self.engine.apply(Command::SetChordSymbol(cmd))
+        self.apply(Command::SetChordSymbol(cmd))
     }
 
     /// Set the left or right barline of a measure.
@@ -1854,7 +1962,7 @@ impl AppScore {
         side: &str,
         barline: Barline,
     ) -> Result<ChangeHint, acorde_core::Error> {
-        self.engine.apply(Command::SetBarline(SetBarlineCmd {
+        self.apply(Command::SetBarline(SetBarlineCmd {
             measure_index,
             side: side.to_string(),
             barline,
@@ -1867,7 +1975,7 @@ impl AppScore {
         measure_index: usize,
         value: bool,
     ) -> Result<ChangeHint, acorde_core::Error> {
-        self.engine.apply(Command::SetSystemBreak(SetSystemBreakCmd {
+        self.apply(Command::SetSystemBreak(SetSystemBreakCmd {
             measure_index,
             value,
         }))
@@ -1879,7 +1987,7 @@ impl AppScore {
         measure_index: usize,
         value: bool,
     ) -> Result<ChangeHint, acorde_core::Error> {
-        self.engine.apply(Command::SetPageBreak(SetPageBreakCmd {
+        self.apply(Command::SetPageBreak(SetPageBreakCmd {
             measure_index,
             value,
         }))
@@ -1918,7 +2026,7 @@ impl AppScore {
             }
         });
         let cmd = commands::build_set_lyric_cmd(addr, lyric, verse)?;
-        self.engine.apply(cmd)
+        self.apply(cmd)
     }
 
     /// Add a crescendo or decrescendo hairpin wedge within a measure.
@@ -1939,7 +2047,7 @@ impl AppScore {
             (end_note, start_note)
         };
         let cmd = commands::build_add_hairpin_cmd(part, staff, measure, voice, s, e, kind)?;
-        self.engine.apply(cmd)
+        self.apply(cmd)
     }
 
     /// Toggle grace note status on a note (`slash = true` for acciaccatura, `false` for appoggiatura).
@@ -1950,7 +2058,7 @@ impl AppScore {
         slash: bool,
     ) -> Result<ChangeHint, acorde_core::Error> {
         let cmd = commands::build_set_grace_cmd(addr, is_grace, slash)?;
-        self.engine.apply(cmd)
+        self.apply(cmd)
     }
 
     /// Set or clear an ottava marking (`8va`, `8vb`, `15ma`, `15mb`) on a note/range.
@@ -1970,7 +2078,7 @@ impl AppScore {
                 )?);
             }
         }
-        self.engine.apply(Command::Batch(BatchCmd {
+        self.apply(Command::Batch(BatchCmd {
             commands,
             label: Some("Set Ottava".to_string()),
         }))
@@ -1987,7 +2095,7 @@ impl AppScore {
             kind: "begin_end".to_string(),
             numbers: Vec::new(),
         });
-        self.engine
+        self
             .apply(Command::SetVolta(SetVoltaCmd { measure_index, volta }))
     }
 
@@ -1997,7 +2105,7 @@ impl AppScore {
         measure_index: usize,
         mark: Option<String>,
     ) -> Result<ChangeHint, acorde_core::Error> {
-        self.engine
+        self
             .apply(Command::SetNavigationMark(SetNavigationMarkCmd {
                 measure_index,
                 mark,
@@ -2105,7 +2213,7 @@ impl AppScore {
         if commands.is_empty() {
             return Err(acorde_core::Error::InvalidCommand("empty measure paste".into()));
         }
-        self.engine.apply(Command::Batch(BatchCmd {
+        self.apply(Command::Batch(BatchCmd {
             commands,
             label: Some("Paste Measure".to_string()),
         }))

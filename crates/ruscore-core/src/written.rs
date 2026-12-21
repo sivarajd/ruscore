@@ -6,6 +6,7 @@
 //! the concert key or undoing it always updates every staff.
 
 use crate::percussion::{is_kit_part, is_percussion_staff, mark_kit_note};
+use crate::tab;
 use acorde_core::*;
 use std::borrow::Cow;
 
@@ -73,6 +74,8 @@ pub fn written_score(score: &Score) -> Cow<'_, Score> {
 }
 
 /// [`written_score`] plus the opening tempo mark, for the page view and PDF.
+///
+/// Tablature strings are renumbered for the renderer and notation is bracketed to its tab staff.
 pub fn engraved_score(score: &Score) -> Cow<'_, Score> {
     let mut out = written_score(score);
     let has_tempo = score.parts.iter().flat_map(|p| &p.staves).any(|s| {
@@ -96,6 +99,29 @@ pub fn engraved_score(score: &Score) -> Cow<'_, Score> {
             ));
         }
     }
+    if tab::has_tab(score) {
+        let page = out.to_mut();
+        for part in &mut page.parts {
+            for notation in tab::linked_pairs(part) {
+                // A bracket, also where a file joined the two staves with a piano brace.
+                part.staff_groups
+                    .retain(|g| g.last_staff < notation || g.first_staff > notation + 1);
+                part.staff_groups.push(StaffGroup {
+                    first_staff: notation,
+                    last_staff: notation + 1,
+                    symbol: PartGroupSymbol::Bracket,
+                    barlines_connect: true,
+                });
+            }
+            for s in 0..part.staves.len() {
+                if tab::is_tab_staff(&part.staves[s]) {
+                    let display = tab::rhythm_display(part, s);
+                    part.staves[s].presentation.tablature_rhythm_display = display;
+                }
+            }
+        }
+        tab::flip_strings_for_display(page);
+    }
     out
 }
 
@@ -116,6 +142,7 @@ pub fn page_title(meta: &ScoreMetadata) -> &str {
 pub fn normalize_loaded_score(score: &mut Score) {
     normalize_keys(score);
     normalize_tempo(score);
+    tab::normalize_tablature(score);
 }
 
 fn normalize_keys(score: &mut Score) {
@@ -130,6 +157,10 @@ fn normalize_keys(score: &mut Score) {
             let Some(first) = staff.measures.first() else {
                 continue;
             };
+            // Tab staves show no key, so files often leave it out there.
+            if tab::is_tab_staff(staff) && first.key_sig.is_none() {
+                continue;
+            }
             let mut key = first.key_sig.clone().unwrap_or_else(|| opening.clone());
             key.fifths = transpose_fifths(key.fifths, &key.mode, staff.transpose_semitones);
             let concert_pitch = staff.transpose_semitones % 12 == 0;
@@ -162,7 +193,8 @@ fn normalize_keys(score: &mut Score) {
             };
             let written = first.key_sig.clone().unwrap_or_else(|| opening.clone());
             let derived = derived_key(&reference, ref_part, ref_staff);
-            first.key_sig = if percussion || written == derived {
+            let unmarked_tab = tab::is_tab_staff(ref_staff) && first.key_sig.is_none();
+            first.key_sig = if percussion || unmarked_tab || written == derived {
                 None
             } else {
                 Some(written)

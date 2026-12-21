@@ -4,7 +4,7 @@ use timbre::Voice;
 
 use rodio::{Decoder, OutputStream, Sink, Source};
 use ruscore_core::{
-    percussion::DRUM_CHANNEL, to_playback_events, written_score, MetronomeConfig, NoteAddr,
+    percussion::DRUM_CHANNEL, tab::without_doubled_tabs, to_playback_events, written_score, MetronomeConfig, NoteAddr,
     PlaybackEvent, PlaybackOptions, Score,
 };
 use std::fs::File;
@@ -334,7 +334,7 @@ impl AudioEngine {
 
     /// Compute playback events from a score with default options.
     pub fn compute_playback_events(score: &Score) -> Vec<PlaybackEvent> {
-        to_playback_events(&written_score(score), &Default::default())
+        to_playback_events(&without_doubled_tabs(&written_score(score)), &Default::default())
     }
 
     /// Compute playback events with tempo multiplier and optional metronome clicks.
@@ -348,7 +348,7 @@ impl AudioEngine {
         if metronome {
             options.metronome = Some(MetronomeConfig::default());
         }
-        to_playback_events(&written_score(score), &options)
+        to_playback_events(&without_doubled_tabs(&written_score(score)), &options)
     }
 
     /// Return the start time (in seconds) of `addr` in `events`, if present.

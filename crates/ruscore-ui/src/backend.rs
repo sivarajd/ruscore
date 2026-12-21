@@ -1,7 +1,11 @@
 use ruscore_audio::{AudioEngine, ScorePlaybackConfig};
-use ruscore_core::instruments::{add_instrument_command, InstrumentPreset};
+use ruscore_core::instruments::{add_instrument_with_tab_command, InstrumentPreset};
 use ruscore_core::percussion::{mark_kit_note, DRUM_CHANNEL};
 use ruscore_core::setup::{delete_part_command, ScoreSetup};
+use ruscore_core::tab::{
+    add_tab_staff_command, is_doubled_tab, linked_partner, set_tuning_command, tab_config,
+    TabOptions,
+};
 use ruscore_core::{
     AddMeasureCmd, AddStaffCmd, AppScore, Articulation, Clef, Command, DeleteMeasureCmd,
     DeleteStaffCmd, Duration, Dynamic, NoteAddr, PlaybackEvent, Score, SetClefCmd,
@@ -281,7 +285,21 @@ impl Backend {
         if !self.is_playing() {
             return Vec::new();
         }
-        AudioEngine::active_note_addrs_at(&self.playback_events, self.get_position_secs())
+        let mut addrs =
+            AudioEngine::active_note_addrs_at(&self.playback_events, self.get_position_secs());
+        // Light up the same notes on linked tab staves.
+        for i in 0..addrs.len() {
+            let addr = &addrs[i];
+            let part = self.app.score().parts.get(addr.part);
+            if part.is_some_and(|p| is_doubled_tab(p, addr.staff + 1)) {
+                let tab = NoteAddr {
+                    staff: addr.staff + 1,
+                    ..addr.clone()
+                };
+                addrs.push(tab);
+            }
+        }
+        addrs
     }
 
     pub fn apply_command(&mut self, cmd: Command) -> bool {
@@ -706,6 +724,66 @@ impl Backend {
                 false
             }
         }
+    }
+
+    fn finish_edit(
+        &mut self,
+        result: Result<ruscore_core::ChangeHint, ruscore_core::Error>,
+    ) -> bool {
+        match result {
+            Ok(_) => {
+                self.dirty = true;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                true
+            }
+            Err(ruscore_core::Error::InvalidCommand(reason)) => {
+                self.set_status(reason, true);
+                false
+            }
+            Err(e) => {
+                self.set_status(format!("{e}"), true);
+                false
+            }
+        }
+    }
+
+    /// Change or add the fret on one string of an existing tab slot.
+    pub fn set_fret(&mut self, addr: &NoteAddr, string: u8, fret: u8) -> bool {
+        let result = self.app.set_fret(addr, string, fret);
+        self.finish_edit(result)
+    }
+
+    /// Write a new tab note with the length of `rest`.
+    pub fn enter_fret(
+        &mut self,
+        addr: &NoteAddr,
+        rest: ruscore_core::Note,
+        string: u8,
+        fret: u8,
+    ) -> bool {
+        let result = self.app.enter_fret(addr, rest, string, fret);
+        self.finish_edit(result)
+    }
+
+    pub fn remove_string(&mut self, addr: &NoteAddr, string: u8) -> bool {
+        let result = self.app.remove_string(addr, string);
+        self.finish_edit(result)
+    }
+
+    /// Play a tab note on the neighbouring string at the same pitch.
+    pub fn move_to_string(&mut self, addr: &NoteAddr, string: u8, up: bool) -> bool {
+        let result = self.app.move_to_string(addr, string, up);
+        self.finish_edit(result)
+    }
+
+    /// Address that plays the note at `addr`: a linked tab staff is silent, its notation sounds.
+    fn sounding_addr(&self, addr: &NoteAddr) -> NoteAddr {
+        let part = self.app.score().parts.get(addr.part);
+        let mut sounding = addr.clone();
+        if part.is_some_and(|p| is_doubled_tab(p, addr.staff)) {
+            sounding.staff -= 1;
+        }
+        sounding
     }
 
     pub fn remove_notes_ripple_cross_bar(&mut self, addrs: &[NoteAddr]) -> bool {
@@ -1229,7 +1307,7 @@ impl Backend {
             self.metronome_enabled,
         );
         let start_secs = start_addr
-            .and_then(|addr| AudioEngine::event_start_secs(&events, addr))
+            .and_then(|addr| AudioEngine::event_start_secs(&events, &self.sounding_addr(addr)))
             .unwrap_or(0.0);
         let cfg = ScorePlaybackConfig {
             tempo_multiplier: self.tempo_multiplier as f64,
@@ -1477,8 +1555,17 @@ impl Backend {
     /// Append a built-in instrument with its clefs, transposition, sound, and drum map.
     /// A blank `name` keeps the instrument's own name.
     pub fn add_instrument(&mut self, preset: &InstrumentPreset, name: &str) -> bool {
+        self.add_instrument_with_tab(preset, name, None)
+    }
+
+    pub fn add_instrument_with_tab(
+        &mut self,
+        preset: &InstrumentPreset,
+        name: &str,
+        tab: Option<TabOptions>,
+    ) -> bool {
         let part_index = self.app.score().parts.len();
-        let mut command = add_instrument_command(self.app.score(), preset);
+        let mut command = add_instrument_with_tab_command(self.app.score(), preset, tab);
         let name = name.trim();
         if let (Command::Batch(batch), false) = (&mut command, name.is_empty()) {
             batch.commands.push(Command::SetPartName(SetPartNameCmd {
@@ -1503,6 +1590,30 @@ impl Backend {
 
     pub fn add_staff(&mut self, part_index: usize, clef: Clef) -> bool {
         self.apply_command(Command::AddStaff(AddStaffCmd { part_index, clef }))
+    }
+
+    /// Add a tab staff that shows the same notes as the part's last staff.
+    pub fn add_tab_staff(&mut self, part_index: usize, strings: &[i16]) -> bool {
+        match add_tab_staff_command(self.app.score(), part_index, tab_config(strings, 0)) {
+            Ok(command) => self.apply_command(command),
+            Err(e) => {
+                self.set_status(format!("{e}"), true);
+                false
+            }
+        }
+    }
+
+    /// Retune a tab staff; notes keep their pitch and get new frets.
+    pub fn set_tuning(
+        &mut self,
+        part_index: usize,
+        staff_index: usize,
+        strings: &[i16],
+        capo: u8,
+    ) -> bool {
+        let config = tab_config(strings, capo);
+        set_tuning_command(self.app.score(), part_index, staff_index, config)
+            .is_some_and(|command| self.apply_command(command))
     }
 
     pub fn delete_staff(&mut self, part_index: usize, staff_index: usize) -> bool {
@@ -1534,11 +1645,22 @@ impl Backend {
     }
 
     pub fn set_transpose(&mut self, part_index: usize, staff_index: usize, semitones: i8) -> bool {
-        self.apply_command(Command::SetTranspose(SetTransposeCmd {
-            part_index,
-            staff_index,
-            semitones,
-        }))
+        let set = |staff_index| {
+            Command::SetTranspose(SetTransposeCmd {
+                part_index,
+                staff_index,
+                semitones,
+            })
+        };
+        // Linked staves show the same instrument, so they transpose together.
+        let part = self.app.score().parts.get(part_index);
+        match part.and_then(|p| linked_partner(p, staff_index)) {
+            Some(partner) => self.apply_command(Command::Batch(ruscore_core::BatchCmd {
+                commands: vec![set(staff_index), set(partner)],
+                label: Some("Set Transpose".to_string()),
+            })),
+            None => self.apply_command(set(staff_index)),
+        }
     }
 }
 

@@ -4,7 +4,7 @@ use egui::{
     vec2, Color32, Modifiers, Pos2, Rect, ScrollArea, Sense, Stroke, TextureHandle, TextureOptions,
     Vec2,
 };
-use ruscore_core::NoteAddr;
+use ruscore_core::{tab, NoteAddr};
 use ruscore_layout::LayoutConfig;
 use ruscore_render::{
     compute_layout_for_score, render_svg_metadata_with_config, render_svg_with_layout_config,
@@ -88,6 +88,8 @@ pub struct ScoreView {
     insert_mode: bool,
     active_voice: usize,
     entry_cursor: Option<NoteAddr>,
+    /// Slot and string (counted from the lowest) being edited on a tab staff.
+    string_cursor: Option<(NoteAddr, u8)>,
     /// Active playback note addresses (empty when stopped).
     active_playback: Vec<NoteAddr>,
     /// Last drawn screen rect of the rendered score image (for anchored popovers).
@@ -144,6 +146,7 @@ impl Default for ScoreView {
             insert_mode: false,
             active_voice: 0,
             entry_cursor: None,
+            string_cursor: None,
             active_playback: Vec::new(),
             last_image_rect: None,
         }
@@ -166,6 +169,10 @@ impl ScoreView {
         self.insert_mode = insert_mode;
         self.active_voice = active_voice;
         self.entry_cursor = entry_cursor;
+    }
+
+    pub fn set_string_cursor(&mut self, cursor: Option<(NoteAddr, u8)>) {
+        self.string_cursor = cursor;
     }
 
     pub fn set_active_playback(&mut self, addrs: Vec<NoteAddr>) {
@@ -262,7 +269,9 @@ impl ScoreView {
                                             .any(|b| b.voice != self.active_voice);
                                         if has_multiple_voices {
                                             for b in &self.address_bounds {
-                                                if b.voice != self.active_voice {
+                                                if b.voice != self.active_voice
+                                                    && !is_undrawn_rest(b, backend.score())
+                                                {
                                                     let rect = Rect::from_min_size(
                                                         to_screen(b.x, b.y) - vec2(2.0, 2.0),
                                                         vec2(
@@ -299,8 +308,41 @@ impl ScoreView {
                                                 let space = (b.height / 1.2).max(1.0);
                                                 let head_glyph = notehead_glyph_at(sel, backend.score());
                                                 let sel_pis = self.selected_pitches_for(sel);
+                                                let frets = fret_labels(sel, backend.score());
 
-                                                if head_ys.is_empty() {
+                                                if let Some(frets) = frets {
+                                                    // Tab note: repaint its fret numbers on accent tiles.
+                                                    for (i, (label, y)) in
+                                                        frets.iter().zip(&head_ys).enumerate()
+                                                    {
+                                                        if sel_pis.is_some_and(|p| !p.contains(&i)) {
+                                                            continue;
+                                                        }
+                                                        let size = vec2(
+                                                            (0.7 * label.len() as f32 + 0.4) * space,
+                                                            space,
+                                                        );
+                                                        let center =
+                                                            to_screen(b.x + b.width * 0.5, *y);
+                                                        painter.rect_filled(
+                                                            Rect::from_center_size(
+                                                                center,
+                                                                size * scale_to_screen_y,
+                                                            ),
+                                                            2.0,
+                                                            Theme::ACCENT,
+                                                        );
+                                                        painter.text(
+                                                            center,
+                                                            egui::Align2::CENTER_CENTER,
+                                                            label,
+                                                            egui::FontId::proportional(
+                                                                1.2 * space * scale_to_screen_y,
+                                                            ),
+                                                            Color32::WHITE,
+                                                        );
+                                                    }
+                                                } else if head_ys.is_empty() {
                                                     // Rest: color the rest glyph itself in Theme::ACCENT (no box).
                                                     let (rest_glyph, y_off) =
                                                         rest_glyph_and_offset(sel, backend.score(), space);
@@ -486,13 +528,15 @@ impl ScoreView {
                                                             .max_by_key(|b| b.note)
                                                     });
                                                 if let Some(b) = caret_bound {
+                                                    let (top, bottom) = tab_staff_span(b, backend.score())
+                                                        .unwrap_or((b.y, b.y + b.height));
                                                     let x = if b.note == cur.note {
                                                         to_screen(b.x, b.y).x - 4.0
                                                     } else {
                                                         to_screen(b.x + b.width, b.y).x + 6.0
                                                     };
-                                                    let y0 = to_screen(b.x, b.y).y - 10.0;
-                                                    let y1 = to_screen(b.x, b.y + b.height).y + 10.0;
+                                                    let y0 = to_screen(b.x, top).y - 10.0;
+                                                    let y1 = to_screen(b.x, bottom).y + 10.0;
                                                     painter.line_segment(
                                                         [Pos2::new(x, y0), Pos2::new(x, y1)],
                                                         Stroke::new(2.0, caret_color),
@@ -500,7 +544,11 @@ impl ScoreView {
                                                 }
                                             }
 
-                                            if response.hovered() {
+                                            // On tablature a click picks a string; there is no note to preview.
+                                            let hovers_tab = response.hover_pos().is_some_and(|p| {
+                                                self.snap_string_at(to_svg(p), backend.score()).is_some()
+                                            });
+                                            if response.hovered() && !hovers_tab {
                                                 if let Some(hover_pos) = response.hover_pos() {
                                                     let svg_hover = to_svg(hover_pos);
                                                     let snapped_y = self
@@ -522,6 +570,30 @@ impl ScoreView {
                                                     ui.ctx()
                                                         .set_cursor_icon(egui::CursorIcon::Crosshair);
                                                 }
+                                            }
+                                        }
+
+                                        // Outline the string that typed frets go to.
+                                        if let Some((addr, string)) = &self.string_cursor {
+                                            let bound = self
+                                                .address_bounds
+                                                .iter()
+                                                .find(|b| bound_to_addr(b) == *addr);
+                                            let line = bound.and_then(|b| {
+                                                let (_, bottom) = tab_staff_span(b, backend.score())?;
+                                                let space = b.height / 1.2;
+                                                Some((b, bottom - f32::from(string - 1) * space, space))
+                                            });
+                                            if let Some((b, y, space)) = line {
+                                                painter.rect_stroke(
+                                                    Rect::from_center_size(
+                                                        to_screen(b.x + b.width * 0.5, y),
+                                                        vec2(2.0, 1.3) * space * scale_to_screen_y,
+                                                    ),
+                                                    3.0,
+                                                    Stroke::new(1.6, Theme::ACCENT),
+                                                    egui::StrokeKind::Outside,
+                                                );
                                             }
                                         }
 
@@ -730,18 +802,9 @@ impl ScoreView {
             }
         });
 
-        let nearest = hit.clone().or_else(|| {
-            self.address_bounds
-                .iter()
-                .map(|b| {
-                    let cx = b.x + b.width / 2.0;
-                    let cy = b.y + b.height / 2.0;
-                    let dist = ((svg_pos.x - cx).powi(2) + (svg_pos.y - cy).powi(2)).sqrt();
-                    (dist, bound_to_addr(b))
-                })
-                .min_by(|a, b| a.0.total_cmp(&b.0))
-                .map(|(_, addr)| addr)
-        });
+        let nearest = hit
+            .clone()
+            .or_else(|| self.nearest_bound(svg_pos, score).map(bound_to_addr));
         (hit, nearest, hit_pitch)
     }
 
@@ -929,6 +992,32 @@ impl ScoreView {
         self.zoom = 1.0;
     }
 
+    /// Note or rest drawn closest to `svg_pos`. On tablature only the distance along the staff
+    /// counts, because any string may be meant.
+    fn nearest_bound(&self, svg_pos: Pos2, score: &ruscore_core::Score) -> Option<&AddressBounds> {
+        let distance = |b: &AddressBounds| {
+            let dx = svg_pos.x - (b.x + b.width * 0.5);
+            let dy = match tab_staff_span(b, score) {
+                Some((top, bottom)) => svg_pos.y - svg_pos.y.clamp(top, bottom),
+                None => svg_pos.y - (b.y + b.height * 0.5),
+            };
+            dx * dx + dy * dy
+        };
+        self.address_bounds
+            .iter()
+            .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+    }
+
+    /// Line position and string (counted from the lowest) nearest to `svg_pos`, when it is
+    /// closest to a tab staff.
+    pub fn snap_string_at(&self, svg_pos: Pos2, score: &ruscore_core::Score) -> Option<(f32, u8)> {
+        let b = self.nearest_bound(svg_pos, score)?;
+        let (top, bottom) = tab_staff_span(b, score)?;
+        let space = b.height / 1.2;
+        let above = ((bottom - svg_pos.y.clamp(top, bottom)) / space).round();
+        Some((bottom - above * space, above as u8 + 1))
+    }
+
     /// Snap `svg_pos.y` to the nearest diatonic line/space of the staff nearest `svg_pos`
     /// and return `(snapped_svg_y, Pitch)` using that staff's actual clef.
     pub fn snap_pitch_at(
@@ -936,13 +1025,7 @@ impl ScoreView {
         svg_pos: Pos2,
         score: &ruscore_core::Score,
     ) -> Option<(f32, ruscore_core::Pitch)> {
-        let b = self.address_bounds.iter().min_by(|a, b| {
-            let da = (a.x + a.width * 0.5 - svg_pos.x).powi(2)
-                + (a.y + a.height * 0.5 - svg_pos.y).powi(2);
-            let db = (b.x + b.width * 0.5 - svg_pos.x).powi(2)
-                + (b.y + b.height * 0.5 - svg_pos.y).powi(2);
-            da.total_cmp(&db)
-        })?;
+        let b = self.nearest_bound(svg_pos, score)?;
 
         let staff = score.parts.get(b.part)?.staves.get(b.staff)?;
         let note = staff
@@ -1082,6 +1165,48 @@ fn notehead_glyph_at(addr: &NoteAddr, score: &ruscore_core::Score) -> &'static s
     }
 }
 
+/// Top and bottom line of the tab staff that `b` is on, or `None` for other staves.
+///
+/// The renderer reports a rest two spaces above the bottom line and a note on the string of its
+/// first pitch; a note that cannot be played is marked on the top line.
+fn tab_staff_span(b: &AddressBounds, score: &ruscore_core::Score) -> Option<(f32, f32)> {
+    let staff = score.parts.get(b.part)?.staves.get(b.staff)?;
+    let lines = staff.tablature.as_ref()?.lines;
+    let note = staff.measures.get(b.measure)?.voices.get(b.voice)?.get(b.note)?;
+    let space = b.height / 1.2;
+    let lines_below = match tab::positions(note).first() {
+        _ if note.is_rest => 2.0,
+        Some(position) => f32::from(position.string) - 1.0,
+        None => f32::from(lines) - 1.0,
+    };
+    let bottom = b.y + b.height * 0.5 + lines_below * space;
+    Some((bottom - (f32::from(lines) - 1.0) * space, bottom))
+}
+
+/// Whether `b` is a rest on a linked tab staff, which only its notation staff shows.
+fn is_undrawn_rest(b: &AddressBounds, score: &ruscore_core::Score) -> bool {
+    score.parts.get(b.part).is_some_and(|part| {
+        let measure = part.staves.get(b.staff).and_then(|s| s.measures.get(b.measure));
+        let note = measure.and_then(|m| m.voices.get(b.voice)?.get(b.note));
+        note.is_some_and(|n| n.is_rest) && tab::is_doubled_tab(part, b.staff)
+    })
+}
+
+/// Fret numbers of a tab note, one per pitch; `None` for rests and other staves.
+fn fret_labels(addr: &NoteAddr, score: &ruscore_core::Score) -> Option<Vec<String>> {
+    let staff = score.parts.get(addr.part)?.staves.get(addr.staff)?;
+    let measure = staff.measures.get(addr.measure)?;
+    let note = measure.voices.get(addr.voice)?.get(addr.note)?;
+    if !tab::is_tab_staff(staff) || note.is_rest {
+        return None;
+    }
+    let frets = tab::positions(note);
+    if frets.is_empty() {
+        return Some(vec!["?".to_string()]);
+    }
+    Some(frets.iter().map(|p| p.fret.to_string()).collect())
+}
+
 /// Compute the SVG Y center of each pitch in `b`'s note/chord.
 fn chord_notehead_ys(b: &AddressBounds, score: &ruscore_core::Score) -> Vec<f32> {
     let Some(staff) = score.parts.get(b.part).and_then(|p| p.staves.get(b.staff)) else {
@@ -1099,6 +1224,17 @@ fn chord_notehead_ys(b: &AddressBounds, score: &ruscore_core::Score) -> Vec<f32>
         return Vec::new();
     }
     let anchor_y = b.y + b.height * 0.5;
+    if let Some((_, bottom)) = tab_staff_span(b, score) {
+        let frets = tab::positions(note);
+        if frets.len() != note.pitches.len() {
+            return vec![anchor_y];
+        }
+        let space = b.height / 1.2;
+        return frets
+            .iter()
+            .map(|p| bottom - (f32::from(p.string) - 1.0) * space)
+            .collect();
+    }
     if note.pitches.len() == 1 {
         return vec![anchor_y];
     }
@@ -1141,6 +1277,75 @@ fn chord_notehead_ys(b: &AddressBounds, score: &ruscore_core::Score) -> Vec<f32>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tab_clicks_and_highlights_follow_the_drawn_frets() {
+        use ruscore_core::instruments::preset;
+        use ruscore_core::setup::{InstrumentChoice, ScoreSetup};
+        use ruscore_core::tab::TabLayout;
+
+        let mut guitar = InstrumentChoice::new(preset("acoustic-guitar").unwrap());
+        guitar.tab.as_mut().unwrap().layout = TabLayout::Both;
+        let setup = ScoreSetup {
+            instruments: vec![guitar],
+            bars: 2,
+            ..Default::default()
+        };
+        let mut app = ruscore_core::AppScore::new_with_score(setup.build().unwrap());
+        let slot = |staff, measure| NoteAddr {
+            part: 0,
+            staff,
+            measure,
+            voice: 0,
+            note: 0,
+        };
+        for (string, fret) in [(1, 3), (3, 5), (6, 12)] {
+            app.set_fret(&slot(1, 0), string, fret).unwrap();
+        }
+        let score = app.score();
+        let mut view = ScoreView::new();
+        view.render_score(score, 2, &egui::Context::default()).unwrap();
+        let bound = |addr| {
+            let found = view.address_bounds.iter().find(|b| bound_to_addr(b) == addr);
+            found.cloned().unwrap()
+        };
+
+        // Highlights sit where the page draws the numbers, up to the page's own margins.
+        let note = bound(slot(1, 0));
+        let drawn: Vec<f32> = view
+            .svg_text
+            .split("class=\"acorde-tab-fret\"")
+            .skip(1)
+            .filter_map(|t| t.split(" y=\"").nth(1)?.split('"').next()?.parse().ok())
+            .collect();
+        let mut heads = chord_notehead_ys(&note, score);
+        assert_eq!(fret_labels(&slot(1, 0), score).unwrap(), ["3", "5", "12"]);
+        assert_eq!((heads.len(), drawn.len()), (3, 3));
+        assert!(heads[0] > heads[1] && heads[1] > heads[2]);
+        heads.sort_by(f32::total_cmp);
+        let mut drawn = drawn;
+        drawn.sort_by(f32::total_cmp);
+        for i in 1..3 {
+            let error = (heads[i] - heads[0]) - (drawn[i] - drawn[0]);
+            assert!(error.abs() < 0.1, "{heads:?} {drawn:?}");
+        }
+
+        // The empty bar next to it has the same lines, and every line answers to its string.
+        let rest = bound(slot(1, 1));
+        let (top, bottom) = tab_staff_span(&note, score).unwrap();
+        let other = tab_staff_span(&rest, score).unwrap();
+        assert!((top - other.0).abs() < 0.1 && (bottom - other.1).abs() < 0.1);
+        for string in 1..=6_u8 {
+            let y = bottom - f32::from(string - 1) * (bottom - top) / 5.0;
+            let at = Pos2::new(rest.x, y + 1.0);
+            assert_eq!(view.snap_string_at(at, score).map(|s| s.1), Some(string));
+        }
+        assert_eq!(view.nearest_bound(Pos2::new(rest.x, top), score).map(|b| b.measure), Some(1));
+        let notation = bound(slot(0, 1));
+        assert!(is_undrawn_rest(&rest, score));
+        assert!(!is_undrawn_rest(&note, score) && !is_undrawn_rest(&notation, score));
+        assert!(view.snap_string_at(Pos2::new(notation.x, notation.y), score).is_none());
+    }
 
     #[test]
     fn tall_pages_are_split_into_strips_within_the_texture_limit() {

@@ -35,3 +35,4 @@ rust-analyzer/
 .local/
 .agents/
 settings.local.json
+.claude/

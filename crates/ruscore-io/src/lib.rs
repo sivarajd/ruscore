@@ -1,5 +1,8 @@
+mod mscx_tab;
+
 pub use acorde_io::*;
 
+use ruscore_core::tab::without_doubled_tabs;
 use ruscore_core::{normalize_loaded_score, written_score, AppScore, Score};
 use std::path::Path;
 
@@ -23,9 +26,15 @@ pub fn import_score(path: &Path) -> Result<Score, Box<dyn std::error::Error + Se
         }
         "mscx" => {
             let text = acorde_io::decode_xml_text(&bytes)?;
-            acorde_io::parse_mscx(&text)?
+            let mut score = acorde_io::parse_mscx(&text)?;
+            mscx_tab::restore(&mut score, &text);
+            score
         }
-        "mscz" => acorde_io::parse_mscz(&bytes)?,
+        "mscz" => {
+            let mut score = acorde_io::parse_mscz(&bytes)?;
+            mscx_tab::restore(&mut score, &mscx_tab::mscx_text(&bytes)?);
+            score
+        }
         "mid" | "midi" => acorde_io::parse_midi(&bytes)?,
         ext => return Err(format!("unsupported file extension: {ext}").into()),
     };
@@ -55,15 +64,20 @@ pub fn export_score(
             std::fs::write(path, xml)?;
         }
         "mscx" => {
-            let xml = acorde_io::serialize_mscx(&with_opening_keys(score))?;
+            let xml = mscx_tab::serialize(&with_opening_keys(score))?;
             std::fs::write(path, xml)?;
         }
         "mscz" => {
-            let bytes = acorde_io::serialize_mscz(&with_opening_keys(score))?;
+            let score = with_opening_keys(score);
+            let bytes = if mscx_tab::has_tab(&score) {
+                mscx_tab::pack_mscz(&mscx_tab::serialize(&score)?)?
+            } else {
+                acorde_io::serialize_mscz(&score)?
+            };
             std::fs::write(path, bytes)?;
         }
         "mid" | "midi" => {
-            let bytes = acorde_io::serialize_midi(score)?;
+            let bytes = acorde_io::serialize_midi(&without_doubled_tabs(score))?;
             std::fs::write(path, bytes)?;
         }
         ext => return Err(format!("unsupported file extension: {ext}").into()),

@@ -1,6 +1,7 @@
 //! Built-in instrument list: clefs, transposition, and sound for each instrument.
 
 use crate::percussion::{standard_drum_kit, DRUM_CHANNEL};
+use crate::tab::{tab_staff_commands, TabLayout, TabOptions};
 use acorde_core::*;
 
 /// One entry of the instrument picker.
@@ -117,11 +118,25 @@ fn free_channel(score: &Score) -> u8 {
 
 /// Undoable command appending `preset` as a new part of `score`.
 pub fn add_instrument_command(score: &Score, preset: &InstrumentPreset) -> Command {
+    add_instrument_with_tab_command(score, preset, None)
+}
+
+/// [`add_instrument_command`] for an instrument that may be written in tablature.
+pub fn add_instrument_with_tab_command(
+    score: &Score,
+    preset: &InstrumentPreset,
+    tab: Option<TabOptions>,
+) -> Command {
+    let layout = tab.map_or(TabLayout::Notation, |t| t.layout);
     let part_index = score.parts.len();
     let mut add = AddPartCmd::default();
     add.name = preset.name.to_string();
     add.short_name = preset.short_name.to_string();
     add.clefs = preset.clefs.iter().map(|c| (*c).to_string()).collect();
+    if layout == TabLayout::Both {
+        add.clefs.extend(add.clefs.last().cloned());
+    }
+    let staves = add.clefs.len();
     add.midi_program = preset.program;
     add.midi_channel = if preset.drum_kit {
         DRUM_CHANNEL
@@ -130,13 +145,17 @@ pub fn add_instrument_command(score: &Score, preset: &InstrumentPreset) -> Comma
     };
     let mut commands = vec![Command::AddPart(add)];
     if preset.transpose != 0 {
-        for staff_index in 0..preset.clefs.len() {
+        for staff_index in 0..staves {
             commands.push(Command::SetTranspose(SetTransposeCmd {
                 part_index,
                 staff_index,
                 semitones: preset.transpose,
             }));
         }
+    }
+    if let Some(tab) = tab.filter(|t| t.layout != TabLayout::Notation) {
+        let show_rhythm = tab.layout == TabLayout::Tab;
+        commands.extend(tab_staff_commands(part_index, staves - 1, tab.config(), show_rhythm));
     }
     if preset.drum_kit {
         commands.push(Command::SetPercussionKit(SetPercussionKitCmd {

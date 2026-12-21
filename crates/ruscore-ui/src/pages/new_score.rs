@@ -2,12 +2,14 @@
 
 use crate::fonts::ui_text;
 use crate::icons::{icon_button, Icon};
+use crate::widgets::tab_options::tab_options;
 use crate::Theme;
 use ruscore_core::instruments::INSTRUMENTS;
 use ruscore_core::setup::{
     InstrumentChoice, ScoreSetup, MAX_BARS, MAX_INSTRUMENTS, METER_DENOMINATORS, TEMPLATES,
     TEMPO_RANGE,
 };
+use ruscore_core::tab::tunings_for;
 use ruscore_core::MeasureLength;
 
 const STEPS: [&str; 3] = ["1. Instruments", "2. Music", "3. Details"];
@@ -151,12 +153,13 @@ impl NewScoreWizard {
         muted(ui, "Start from a template:");
         ui.horizontal_wrapped(|ui| {
             for template in TEMPLATES {
+                let layout = |c: &InstrumentChoice| (c.preset.id, c.tab.map(|t| t.layout));
                 let active = self
                     .setup
                     .instruments
                     .iter()
-                    .map(|c| c.preset.id)
-                    .eq(template.instruments.iter().copied());
+                    .map(layout)
+                    .eq(template.choices().iter().map(layout));
                 if ui.selectable_label(active, template.name).clicked() {
                     self.setup.instruments = template.choices();
                 }
@@ -264,6 +267,12 @@ impl NewScoreWizard {
                             remove = Some(i);
                         }
                     });
+                    if let Some(tab) = &mut choice.tab {
+                        let id = egui::Id::unique(("wizard_tuning", i));
+                        ui.indent(id, |ui| {
+                            tab_options(ui, id, tab, tunings_for(choice.preset.id));
+                        });
+                    }
                 }
             });
         if let Some((a, b)) = swap {
@@ -489,6 +498,28 @@ mod tests {
         assert_eq!(key_label(-3, false), ui_text("E♭ major (3 flats)"));
         assert_eq!(key_label(-3, true), "C minor (3 flats)");
         assert_eq!(key_label(1, true), "E minor (1 sharp)");
+    }
+
+    #[test]
+    fn tab_template_creates_linked_staves() {
+        let ctx = egui::Context::default();
+        let mut wizard = NewScoreWizard::new();
+        let template = TEMPLATES.iter().find(|t| t.name == "Guitar & Tab").unwrap();
+        wizard.setup.instruments = template.choices();
+        assert_eq!(frame(&ctx, &mut wizard, vec![]), WizardAction::None);
+        let mut backend = Backend::new();
+        assert!(backend.new_score_from(&wizard.setup));
+        let part = &backend.score().parts[0];
+        assert_eq!(ruscore_core::tab::linked_pairs(part), [0]);
+
+        // Retuning keeps the staves linked; one undo restores the old tuning.
+        let old = part.staves[1].tablature.clone();
+        let drop_d = tunings_for("acoustic-guitar")[1].strings;
+        assert!(backend.set_tuning(0, 1, drop_d, 2));
+        let tab = backend.score().parts[0].staves[1].tablature.clone().unwrap();
+        assert_eq!((tab.tuning_midi.as_slice(), tab.capo), (drop_d, 2));
+        assert!(backend.undo());
+        assert_eq!(backend.score().parts[0].staves[1].tablature, old);
     }
 
     #[test]

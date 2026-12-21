@@ -1,3 +1,5 @@
+mod tab;
+
 pub use acorde_render_svg::*;
 
 use ruscore_core::Score;
@@ -68,6 +70,7 @@ pub fn render_svg_with_layout_config(
 ) -> Result<String, acorde_render_svg::RenderError> {
     let svg = acorde_render_svg::render_svg_with_layout_config(score, layout, config)?;
     let svg = enlarge_metronome_marks(&svg);
+    let svg = tab::engrave_tablature(&svg, score, config.options().staff_size);
     if matches!(config.glyph_source(), SvgGlyphSource::Smufl { .. }) {
         let shifted = shift_smufl_clefs_left(&svg, config.options().staff_size);
         Ok(apply_unicode_text_fonts(&shifted))
@@ -166,6 +169,10 @@ fn shift_smufl_clefs_left(svg: &str, staff_size: f32) -> String {
     let mut out = svg.to_string();
     out = shift_attr_for_marker(&out, "class=\"acorde-staff-line\"", "x1=\"", -shift, Some(base_x1));
     out = shift_attr_for_marker(&out, "class=\"acorde-clef ", "x=\"", -shift, Some(base_x1));
+    out = out.replace(
+        "<g class=\"acorde-clef acorde-clef-tab\">",
+        &format!("<g transform=\"translate(-{shift:.2}, 0)\" class=\"acorde-clef acorde-clef-tab\">"),
+    );
     out = shift_attr_for_marker(&out, "class=\"acorde-measure-number\"", "x=\"", -shift, Some(base_x1));
     out = shift_vertical_opening_barlines(&out, base_x1, -shift);
     out = replace_and_shift_group_connectors(&out, base_x1 - shift, shift, staff_size);

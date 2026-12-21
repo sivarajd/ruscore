@@ -5,7 +5,9 @@ edition = "2021"
 
 [dependencies]
 acorde-io = { version = "3.3", features = ["mscz"] }
+roxmltree = "0.21"
 ruscore-core = { path = "../ruscore-core" }
+zip = { version = "9.1", default-features = false, features = ["deflate-flate2"] }
 
 [features]
 default = ["musicxml", "midi", "mscz"]

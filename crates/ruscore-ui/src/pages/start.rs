@@ -309,6 +309,17 @@ impl StartPage {
                 ],
             ),
             (
+                "TABLATURE STAFF",
+                &[
+                    ("0–24", "Fret on the current string"),
+                    ("Up / Down", "Choose string"),
+                    ("Shift+Up / Down", "Fret +1 / -1"),
+                    ("Ctrl+Up / Down", "Same pitch on the next string"),
+                    ("Shift+1–7", "Duration, 64th to Whole"),
+                    ("Shift+0", "Insert rest"),
+                ],
+            ),
+            (
                 "PLAYBACK & FILES",
                 &[
                     ("Space", "Play / Stop from selection"),

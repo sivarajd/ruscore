@@ -1,4 +1,5 @@
 use ruscore_core::percussion::{is_kit_part, is_percussion_staff};
+use ruscore_core::tab::{config_at, is_doubled_tab, is_tab_staff, positions};
 use ruscore_core::{page_title, written_score, KeySignature, Part, Pitch, Score, Staff};
 
 /// Convert a score to LilyPond `.ly` text.
@@ -56,20 +57,41 @@ pub fn to_ly(score: &Score) -> String {
         for (s_idx, staff) in part.staves.iter().enumerate() {
             let indent = if multi_staff { "      " } else { "    " };
             let drums = is_kit_part(part);
-            let context = if drums { "DrumStaff" } else { "Staff" };
-            if multi_staff {
+            let tab = is_tab_staff(staff);
+            let context = match (drums, tab) {
+                (true, _) => "DrumStaff",
+                (_, true) => "TabStaff",
+                _ => "Staff",
+            };
+            let mut settings = Vec::new();
+            if !multi_staff {
+                settings.push(format!("instrumentName = \"{}\"", escape_ly(&part.name)));
+            }
+            if let Some(tuning) = string_tunings_to_ly(staff) {
+                settings.push(format!("stringTunings = {tuning}"));
+            }
+            if is_doubled_tab(part, s_idx) {
+                // The notation staff above already plays these notes in the MIDI output.
+                settings.push("midiMinimumVolume = #0".to_string());
+                settings.push("midiMaximumVolume = #0".to_string());
+            }
+            if settings.is_empty() {
                 out.push_str(&format!("{indent}\\new {context} {{\n"));
             } else {
                 out.push_str(&format!("{indent}\\new {context} \\with {{\n"));
-                out.push_str(&format!(
-                    "{indent}  instrumentName = \"{}\"\n",
-                    escape_ly(&part.name)
-                ));
+                for setting in settings {
+                    out.push_str(&format!("{indent}  {setting}\n"));
+                }
                 out.push_str(&format!("{indent}}} {{\n"));
             }
 
             if drums {
                 out.push_str(&format!("{indent}  \\drummode {{\n"));
+            } else if tab {
+                // Show stems and rests unless a notation staff already does.
+                if !is_doubled_tab(part, s_idx) {
+                    out.push_str(&format!("{indent}  \\tabFullNotation\n"));
+                }
             } else {
                 out.push_str(&format!("{indent}  \\clef {}\n", clef_to_ly(&staff.clef)));
             }
@@ -100,14 +122,15 @@ pub fn to_ly(score: &Score) -> String {
                 out.push_str(&format!("{indent}  \\partial {length}\n"));
             }
 
-            let note_to_ly = |note: &ruscore_core::Note| {
-                if drums {
-                    drum_note_to_ly(part, note)
-                } else {
-                    note_to_ly(note)
-                }
-            };
-            for measure in &staff.measures {
+            for (m_idx, measure) in staff.measures.iter().enumerate() {
+                let lines = config_at(staff, m_idx).map(|c| c.lines);
+                let note_to_ly = |note: &ruscore_core::Note| {
+                    if drums {
+                        drum_note_to_ly(part, note)
+                    } else {
+                        note_to_ly(note, lines)
+                    }
+                };
                 let non_empty_voices: Vec<&Vec<ruscore_core::Note>> =
                     measure.voices.iter().filter(|v| !v.is_empty()).collect();
                 if non_empty_voices.len() <= 1 {
@@ -427,19 +450,45 @@ fn drum_name(key: u8) -> &'static str {
     }
 }
 
-fn note_to_ly(note: &ruscore_core::Note) -> String {
+/// Open strings of a tab staff, lowest first, in written pitch and with the capo on: LilyPond
+/// works out the frets from the pitches in the file.
+fn string_tunings_to_ly(staff: &Staff) -> Option<String> {
+    let config = staff.tablature.as_ref()?;
+    let shift = i16::from(config.capo) - i16::from(staff.transpose_semitones);
+    let strings: Vec<String> = config
+        .tuning_midi
+        .iter()
+        .map(|open| pitch_to_ly(&Pitch::from_midi((open + shift).clamp(0, 127) as u8, true)))
+        .collect();
+    Some(format!("\\stringTuning <{}>", strings.join(" ")))
+}
+
+/// `tab_lines` is the string count on a tab staff, where every pitch names its string.
+fn note_to_ly(note: &ruscore_core::Note, tab_lines: Option<u8>) -> String {
     let dur = duration_to_ly(&note.duration);
     let dots = ".".repeat(note.dot_count as usize);
     let tie = if note.tie_start { "~" } else { "" };
 
+    // LilyPond numbers strings from the highest.
+    let string = |i: usize| match (tab_lines, positions(note).get(i)) {
+        (Some(lines), Some(position)) => {
+            format!("\\{}", (lines + 1).saturating_sub(position.string))
+        }
+        _ => String::new(),
+    };
     if note.is_rest {
         format!("r{dur}{dots}")
     } else if note.pitches.len() > 1 {
-        let pitches: Vec<String> = note.pitches.iter().map(pitch_to_ly).collect();
+        let pitches: Vec<String> = note
+            .pitches
+            .iter()
+            .enumerate()
+            .map(|(i, pitch)| pitch_to_ly(pitch) + &string(i))
+            .collect();
         format!("<{}>{dur}{dots}{tie}", pitches.join(" "))
     } else {
         let pitch = note.pitches.first().map(pitch_to_ly).unwrap_or_default();
-        format!("{pitch}{dur}{dots}{tie}")
+        format!("{pitch}{dur}{dots}{}{tie}", string(0))
     }
 }
 
@@ -544,6 +593,49 @@ mod tests {
         assert!(ly.contains("subtitle = \"for \\\"two\\\"\""), "{ly}");
         assert!(ly.contains("poet = \"A. Poet\""));
         assert!(ly.contains("copyright = \"Public domain\""));
+    }
+
+    #[test]
+    fn tab_staves_name_their_tuning_and_strings() {
+        use ruscore_core::instruments::preset;
+        use ruscore_core::setup::{InstrumentChoice, ScoreSetup};
+        use ruscore_core::tab::TabLayout;
+        use ruscore_core::{AppScore, NoteAddr};
+
+        let choice = |id, layout, capo| {
+            let mut choice = InstrumentChoice::new(preset(id).unwrap());
+            let tab = choice.tab.as_mut().unwrap();
+            (tab.layout, tab.capo) = (layout, capo);
+            choice
+        };
+        let setup = ScoreSetup {
+            instruments: vec![
+                choice("acoustic-guitar", TabLayout::Both, 2),
+                choice("bass-guitar", TabLayout::Tab, 0),
+            ],
+            bars: 1,
+            ..Default::default()
+        };
+        let mut app = AppScore::new_with_score(setup.build().unwrap());
+        for (part, staff, string, fret) in [(0, 1, 6, 1), (0, 1, 1, 0), (1, 0, 1, 3)] {
+            let addr = NoteAddr {
+                part,
+                staff,
+                measure: 0,
+                voice: 0,
+                note: 0,
+            };
+            app.set_fret(&addr, string, fret).unwrap();
+        }
+        let ly = to_ly(app.score());
+        // The capo raises the strings; the bass is written an octave above its sound.
+        assert!(ly.contains("stringTunings = \\stringTuning <ges, b, e a des' ges'>"), "{ly}");
+        assert!(ly.contains("stringTunings = \\stringTuning <e, a, d g>"), "{ly}");
+        assert!(ly.contains("<fis,\\6 g'\\1>1"), "{ly}");
+        assert!(ly.contains("g,1\\4"), "{ly}");
+        // Only the linked staff is muted, and only the lone one shows rhythm.
+        assert_eq!(ly.matches("midiMaximumVolume = #0").count(), 1, "{ly}");
+        assert_eq!(ly.matches("\\tabFullNotation").count(), 1, "{ly}");
     }
 
     fn band_score() -> Score {
@@ -666,6 +758,6 @@ mod tests {
             microtone_cents: 0,
         });
         note.tie_start = true;
-        assert_eq!(note_to_ly(&note), "<c' e'>4~");
+        assert_eq!(note_to_ly(&note, None), "<c' e'>4~");
     }
 }

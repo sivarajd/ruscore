@@ -108,6 +108,8 @@ fn clone_with_duration(template: &Note, duration: Duration, dot_count: u8) -> No
     n.is_grace = template.is_grace;
     n.dynamic = template.dynamic;
     n.articulations = template.articulations.clone();
+    n.tab_position = template.tab_position.clone();
+    n.tab_positions = template.tab_positions.clone();
     n.lyric = template.lyric.clone();
     n.additional_lyrics = template.additional_lyrics.clone();
     n.tie_start = template.tie_start;

@@ -5,7 +5,8 @@
 //! create a pickup bar or bracket several instruments at once.
 
 use crate::editing::decompose_beats;
-use crate::instruments::{add_instrument_command, preset, InstrumentPreset};
+use crate::instruments::{add_instrument_with_tab_command, preset, InstrumentPreset};
+use crate::tab::{TabLayout, TabOptions};
 use crate::AppScore;
 use acorde_core::*;
 
@@ -20,6 +21,8 @@ pub struct InstrumentChoice {
     pub preset: &'static InstrumentPreset,
     /// Custom name; blank uses the instrument's own name, numbered when it appears twice.
     pub name: String,
+    /// Tablature settings, for instruments that can use it.
+    pub tab: Option<TabOptions>,
 }
 
 impl InstrumentChoice {
@@ -27,7 +30,19 @@ impl InstrumentChoice {
         Self {
             preset,
             name: String::new(),
+            tab: TabOptions::for_preset(preset.id),
         }
+    }
+
+    fn with_layout(mut self, layout: TabLayout) -> Self {
+        if let Some(tab) = &mut self.tab {
+            tab.layout = layout;
+        }
+        self
+    }
+
+    fn has_tab(&self) -> bool {
+        self.tab.is_some_and(|t| t.layout != TabLayout::Notation)
     }
 }
 
@@ -37,48 +52,65 @@ pub struct ScoreTemplate {
     pub name: &'static str,
     /// Identifiers from [`crate::instruments::INSTRUMENTS`], in score order.
     pub instruments: &'static [&'static str],
+    /// How instruments that can use tablature are written.
+    pub tab: TabLayout,
 }
 
 pub const TEMPLATES: &[ScoreTemplate] = &[
     ScoreTemplate {
         name: "Solo",
         instruments: &["flute"],
+        tab: TabLayout::Notation,
     },
     ScoreTemplate {
         name: "Piano",
         instruments: &["piano"],
+        tab: TabLayout::Notation,
     },
     ScoreTemplate {
         name: "Voice & Piano",
         instruments: &["voice", "piano"],
+        tab: TabLayout::Notation,
     },
     ScoreTemplate {
         name: "SATB Choir",
         instruments: &["soprano", "alto", "tenor", "bass"],
+        tab: TabLayout::Notation,
     },
     ScoreTemplate {
         name: "String Quartet",
         instruments: &["violin", "violin", "viola", "cello"],
+        tab: TabLayout::Notation,
     },
     ScoreTemplate {
         name: "String Orchestra",
         instruments: &["violin", "violin", "viola", "cello", "contrabass"],
+        tab: TabLayout::Notation,
     },
     ScoreTemplate {
         name: "Wind Quintet",
         instruments: &["flute", "oboe", "clarinet-bb", "horn-f", "bassoon"],
+        tab: TabLayout::Notation,
     },
     ScoreTemplate {
         name: "Brass Quintet",
         instruments: &["trumpet-bb", "trumpet-bb", "horn-f", "trombone", "tuba"],
+        tab: TabLayout::Notation,
     },
     ScoreTemplate {
         name: "Jazz Combo",
         instruments: &["trumpet-bb", "tenor-sax", "piano", "contrabass", "drum-kit"],
+        tab: TabLayout::Notation,
+    },
+    ScoreTemplate {
+        name: "Guitar & Tab",
+        instruments: &["acoustic-guitar"],
+        tab: TabLayout::Both,
     },
     ScoreTemplate {
         name: "Rock Band",
         instruments: &["voice", "electric-guitar", "bass-guitar", "drum-kit"],
+        tab: TabLayout::Notation,
     },
 ];
 
@@ -87,7 +119,7 @@ impl ScoreTemplate {
         self.instruments
             .iter()
             .filter_map(|id| preset(id))
-            .map(InstrumentChoice::new)
+            .map(|p| InstrumentChoice::new(p).with_layout(self.tab))
             .collect()
     }
 }
@@ -251,7 +283,7 @@ impl ScoreSetup {
 
         let mut app = AppScore::new_with_score(base);
         for choice in &self.instruments {
-            let command = add_instrument_command(app.score(), choice.preset);
+            let command = add_instrument_with_tab_command(app.score(), choice.preset, choice.tab);
             app.apply(command).map_err(|e| e.to_string())?;
         }
         let mut score = app.score().clone();
@@ -265,7 +297,7 @@ impl ScoreSetup {
         {
             part.name = name;
             part.short_name = short_name;
-            if part.staves.len() > 1 && !choice.preset.drum_kit {
+            if part.staves.len() > 1 && !choice.has_tab() {
                 // Braces both hands; an organ's pedal staff stays outside.
                 part.staff_groups = vec![StaffGroup {
                     first_staff: 0,

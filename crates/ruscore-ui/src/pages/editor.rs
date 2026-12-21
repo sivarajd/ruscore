@@ -1,3 +1,4 @@
+use super::tab_input::{KeyPress, TabCursor};
 use crate::widgets::inspector::Inspector;
 use crate::widgets::palette::Palette;
 use crate::widgets::score_view::ScoreView;
@@ -6,6 +7,7 @@ use crate::{Backend, Theme};
 use ruscore_core::percussion::{
     drum_shortcut, is_kit_part, kit_note, kit_piece_for_letter, nearest_kit_piece,
 };
+use ruscore_core::tab::is_doubled_tab;
 use ruscore_core::{written_key_fifths, Duration, Note, NoteAddr, Pitch, SelectionFilter, Step};
 
 /// Inline lyric editor state anchored directly beneath the active note on the score canvas.
@@ -41,6 +43,7 @@ pub struct EditorPage {
     context_menu: Option<(egui::Pos2, Option<NoteAddr>)>,
     /// Active inline lyric editor (`Ctrl+L`).
     lyric_editor: Option<LyricEditorState>,
+    pub(super) tab_cursor: TabCursor,
 }
 
 impl EditorPage {
@@ -58,7 +61,12 @@ impl EditorPage {
             internal_clipboard: None,
             context_menu: None,
             lyric_editor: None,
+            tab_cursor: TabCursor::default(),
         }
+    }
+
+    pub(super) fn set_entry_cursor(&mut self, addr: NoteAddr) {
+        self.entry_cursor = addr;
     }
 
     pub fn score_view(&self) -> &ScoreView {
@@ -248,6 +256,8 @@ impl EditorPage {
             self.palette.active_voice,
             Some(self.entry_cursor.clone()),
         );
+        let string_cursor = self.tab_cursor_on_page(backend);
+        self.score_view.set_string_cursor(string_cursor);
         self.score_view
             .set_active_playback(backend.active_playback_addrs());
 
@@ -343,7 +353,14 @@ impl EditorPage {
 
             if self.palette.note_input_active && !click.modifiers.ctrl && !click.modifiers.command && !click.modifiers.shift {
                 self.entry_cursor = target.clone();
-                self.place_note_at_click(click.svg_pos, target, backend);
+                // A tab note needs a fret, so a click there only picks the slot and string.
+                let string = self.score_view.snap_string_at(click.svg_pos, backend.score());
+                if let Some((_, string)) = string {
+                    self.set_string(string);
+                    self.score_view.set_single_selection(Some(target));
+                } else {
+                    self.place_note_at_click(click.svg_pos, target, backend);
+                }
             } else if click.modifiers.shift {
                 if let Some(anchor) = self.score_view.selection_anchor.clone() {
                     self.select_range(backend, &anchor, &target);
@@ -360,6 +377,7 @@ impl EditorPage {
             } else if let Some(hit) = click.hit {
                 self.score_view
                     .set_single_notehead_selection(hit.clone(), click.pitch_index);
+                self.follow_selected_string(backend, &hit, click.pitch_index);
                 backend.preview_addr(&hit);
                 self.entry_cursor = hit;
             } else {
@@ -791,7 +809,7 @@ impl EditorPage {
 
     /// Build a note from a written pitch and enter it with [`Self::enter_note`]. On a drum
     /// staff the pitch snaps to the kit piece drawn closest to it.
-    fn insert_note_and_advance(
+    pub(super) fn insert_note_and_advance(
         &mut self,
         backend: &mut Backend,
         addr: NoteAddr,
@@ -1267,7 +1285,7 @@ impl EditorPage {
             return;
         }
 
-        let (events, ctx_mods) = ctx.input(|i| (i.events.clone(), i.modifiers));
+        let (events, ctx_mods, time) = ctx.input(|i| (i.events.clone(), i.modifiers, i.time));
         let mut did_copy = false;
         let mut did_cut = false;
         let mut did_paste = false;
@@ -1311,6 +1329,18 @@ impl EditorPage {
             let shift = modifiers.shift || ctx_mods.shift;
             let is_delete_or_backspace = matches!(key, egui::Key::Delete | egui::Key::Backspace)
                 || matches!(physical_key, Some(egui::Key::Delete | egui::Key::Backspace));
+
+            let press = KeyPress {
+                key,
+                physical: physical_key,
+                ctrl,
+                alt: modifiers.alt || ctx_mods.alt,
+                shift,
+                time,
+            };
+            if self.handle_tab_key(backend, press) {
+                continue;
+            }
 
             if ctrl && is_delete_or_backspace {
                 self.remove_selected_ripple(backend);
@@ -1586,7 +1616,7 @@ impl EditorPage {
         }
     }
 
-    fn apply_duration_key(&mut self, backend: &mut Backend, dur: Duration) {
+    pub(super) fn apply_duration_key(&mut self, backend: &mut Backend, dur: Duration) {
         self.palette.set_duration(dur.clone());
         if !self.palette.note_input_active && !self.score_view.selected_items.is_empty() {
             let (_, _, _, _, dots, _) = self.palette.params();
@@ -2038,6 +2068,10 @@ fn collect_all_note_addrs(score: &ruscore_core::Score) -> Vec<NoteAddr> {
     let mut out = Vec::new();
     for (p, part) in score.parts.iter().enumerate() {
         for (s, staff) in part.staves.iter().enumerate() {
+            // Its notes are the ones on the notation staff above, which every edit also reaches.
+            if is_doubled_tab(part, s) {
+                continue;
+            }
             for (m, measure) in staff.measures.iter().enumerate() {
                 for (v, voice) in measure.voices.iter().enumerate() {
                     for n in 0..voice.len() {

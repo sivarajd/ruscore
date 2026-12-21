@@ -1,14 +1,31 @@
 use ruscore_audio::{AudioEngine, ScorePlaybackConfig};
+use ruscore_core::instruments::{add_instrument_command, InstrumentPreset};
+use ruscore_core::percussion::{mark_kit_note, DRUM_CHANNEL};
+use ruscore_core::setup::{delete_part_command, ScoreSetup};
 use ruscore_core::{
-    AddMeasureCmd, AddPartCmd, AddStaffCmd, AppScore, Articulation, Clef, Command, DeleteMeasureCmd,
-    DeletePartCmd, DeleteStaffCmd, Duration, Dynamic, NoteAddr, PlaybackEvent, Score, SetClefCmd,
-    SetKeySignatureCmd, SetTempoCmd, SetTimeSignatureCmd, SetTransposeCmd,
+    AddMeasureCmd, AddStaffCmd, AppScore, Articulation, Clef, Command, DeleteMeasureCmd,
+    DeleteStaffCmd, Duration, Dynamic, NoteAddr, PlaybackEvent, Score, SetClefCmd,
+    SetKeySignatureCmd, SetPartNameCmd, SetTempoCmd, SetTimeSignatureCmd, SetTransposeCmd,
 };
 use ruscore_io::{load_app_score, save_app_score};
 use ruscore_lilypond::{render_with_lilypond_at, to_ly};
 use std::path::{Path, PathBuf};
 
 pub use ruscore_lilypond::LilypondFormat as LilyPondFormat;
+
+/// Folder holding settings, the recovery snapshot, and the recent-scores list.
+///
+/// Unit tests use a per-process temp folder so they never touch the user's real files.
+pub(crate) fn app_data_dir() -> PathBuf {
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("ruscore_test_{}", std::process::id()));
+    }
+    std::env::var_os("APPDATA")
+        .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
+        .or_else(|| std::env::var_os("HOME"))
+        .map_or_else(std::env::temp_dir, PathBuf::from)
+        .join("RuScore")
+}
 
 /// Persisted application settings (`%APPDATA%/RuScore/settings.ini`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -20,14 +37,7 @@ pub struct AppSettings {
 
 impl AppSettings {
     pub fn config_path() -> PathBuf {
-        if let Some(dir) = std::env::var_os("APPDATA")
-            .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
-            .or_else(|| std::env::var_os("HOME"))
-        {
-            PathBuf::from(dir).join("RuScore").join("settings.ini")
-        } else {
-            std::env::temp_dir().join("ruscore_settings.ini")
-        }
+        app_data_dir().join("settings.ini")
     }
 
     pub fn load() -> Self {
@@ -147,14 +157,7 @@ impl Backend {
 
     /// Location of the periodic auto-save snapshot used for crash recovery.
     pub fn recovery_path() -> PathBuf {
-        if let Some(dir) = std::env::var_os("APPDATA")
-            .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
-            .or_else(|| std::env::var_os("HOME"))
-        {
-            PathBuf::from(dir).join("RuScore").join("recovery.musicxml")
-        } else {
-            std::env::temp_dir().join("ruscore_recovery.musicxml")
-        }
+        app_data_dir().join("recovery.musicxml")
     }
 
     pub fn has_recovery_file() -> bool {
@@ -331,14 +334,45 @@ impl Backend {
         }
     }
 
+    /// Replace the current score with one built from `setup`. The current score is left alone
+    /// when the setup is incomplete.
+    pub fn new_score_from(&mut self, setup: &ScoreSetup) -> bool {
+        match setup.build() {
+            Ok(score) => {
+                self.start_score(AppScore::new_with_score(score));
+                self.set_status(
+                    format!(
+                        "Created new score ({} instrument{}, {}/{}, {} bars)",
+                        setup.instruments.len(),
+                        if setup.instruments.len() == 1 { "" } else { "s" },
+                        setup.numerator,
+                        setup.denominator,
+                        setup.bars
+                    ),
+                    false,
+                );
+                true
+            }
+            Err(problem) => {
+                self.set_status(problem, true);
+                false
+            }
+        }
+    }
+
+    /// Start a plain one-staff score without asking for any settings.
     pub fn new_score(&mut self) {
+        self.start_score(AppScore::default_score());
+        self.set_status("Created new score (4/4, 8 measures)", false);
+    }
+
+    fn start_score(&mut self, app: AppScore) {
         self.stop_audio();
-        self.app = AppScore::default_score();
+        self.app = app;
         self.current_path = None;
         self.dirty = false;
         self.score_revision = self.score_revision.wrapping_add(1);
         Self::clear_recovery_file();
-        self.set_status("Created new score (Piano, 4/4, 8 measures)", false);
     }
 
     pub fn delete_note(
@@ -1253,29 +1287,36 @@ impl Backend {
             .map_or(0.0, AudioEngine::total_duration_secs)
     }
 
-    pub fn preview_midi(&self, midi: u8) {
-        if let Some(audio) = &self.audio {
-            audio.play_preview_midi(midi);
-        }
-    }
-
-    pub fn preview_note(&self, note: &ruscore_core::Note) {
-        if note.is_rest || note.pitches.is_empty() {
+    /// Audition `note` as the instrument at `addr` plays it: its sound, transposition, or drum.
+    pub fn preview_note(&self, addr: &NoteAddr, note: &ruscore_core::Note) {
+        let Some(audio) = &self.audio else {
+            return;
+        };
+        let Some(part) = self.app.score().parts.get(addr.part) else {
+            return;
+        };
+        if note.is_rest {
             return;
         }
-        let midis: Vec<u8> = note
-            .pitches
-            .iter()
-            .map(|p| p.to_midi().clamp(0, 127) as u8)
+        let mut note = note.clone();
+        mark_kit_note(part, &mut note);
+        let transpose = part
+            .staves
+            .get(addr.staff)
+            .filter(|_| part.midi_channel != DRUM_CHANNEL)
+            .map_or(0, |s| i16::from(s.transpose_semitones));
+        let midis: Vec<u8> = (0..note.pitches.len())
+            .map(|i| {
+                part.percussion_key(&note, i)
+                    .unwrap_or_else(|| (note.pitches[i].to_midi() + transpose).clamp(0, 127) as u8)
+            })
             .collect();
-        if let Some(audio) = &self.audio {
-            audio.play_preview_chord(&midis);
-        }
+        audio.play_preview(&midis, part.midi_channel, part.midi_program);
     }
 
     pub fn preview_addr(&self, addr: &NoteAddr) {
         if let Some(note) = self.app.note_at(addr) {
-            self.preview_note(note);
+            self.preview_note(addr, note);
         }
     }
 
@@ -1433,16 +1474,31 @@ impl Backend {
         self.apply_command(Command::SetTempo(SetTempoCmd { bpm }))
     }
 
-    pub fn add_part(&mut self, name: &str, short_name: &str, clefs: Vec<String>) -> bool {
-        let mut cmd = AddPartCmd::default();
-        cmd.name = name.to_string();
-        cmd.short_name = short_name.to_string();
-        cmd.clefs = clefs;
-        self.apply_command(Command::AddPart(cmd))
+    /// Append a built-in instrument with its clefs, transposition, sound, and drum map.
+    /// A blank `name` keeps the instrument's own name.
+    pub fn add_instrument(&mut self, preset: &InstrumentPreset, name: &str) -> bool {
+        let part_index = self.app.score().parts.len();
+        let mut command = add_instrument_command(self.app.score(), preset);
+        let name = name.trim();
+        if let (Command::Batch(batch), false) = (&mut command, name.is_empty()) {
+            batch.commands.push(Command::SetPartName(SetPartNameCmd {
+                part_index,
+                name: name.to_string(),
+                short_name: name.chars().take(4).collect(),
+            }));
+        }
+        let ok = self.apply_command(command);
+        if ok && preset.drum_kit {
+            self.set_status(
+                "Added Drum Kit: press P for drum pads, or N then A-G to enter drums",
+                false,
+            );
+        }
+        ok
     }
 
     pub fn delete_part(&mut self, part_index: usize) -> bool {
-        self.apply_command(Command::DeletePart(DeletePartCmd { part_index }))
+        self.apply_command(delete_part_command(self.app.score(), part_index))
     }
 
     pub fn add_staff(&mut self, part_index: usize, clef: Clef) -> bool {

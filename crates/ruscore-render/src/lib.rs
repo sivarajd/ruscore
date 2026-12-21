@@ -67,12 +67,42 @@ pub fn render_svg_with_layout_config(
     config: &SvgRenderConfig,
 ) -> Result<String, acorde_render_svg::RenderError> {
     let svg = acorde_render_svg::render_svg_with_layout_config(score, layout, config)?;
+    let svg = enlarge_metronome_marks(&svg);
     if matches!(config.glyph_source(), SvgGlyphSource::Smufl { .. }) {
         let shifted = shift_smufl_clefs_left(&svg, config.options().staff_size);
         Ok(apply_unicode_text_fonts(&shifted))
     } else {
         Ok(apply_unicode_text_fonts(&svg))
     }
+}
+
+/// Scale tempo marks up to a readable size. The renderer draws them at the size of a
+/// notehead; each group carries its printed box, so it can grow in place from the lower left.
+fn enlarge_metronome_marks(svg: &str) -> String {
+    const MARKER: &str = r#"<g class="acorde-metronome""#;
+    const SCALE: f32 = 2.2;
+    let mut out = String::with_capacity(svg.len());
+    let mut rest = svg;
+    while let Some(start) = rest.find(MARKER) {
+        let after = start + MARKER.len();
+        let tag = &rest[start..start + rest[start..].find('>').unwrap_or(0)];
+        let edge = |name: &str| -> Option<f32> {
+            find_attr_after(tag, MARKER, &format!("data-print-{name}=\""))?.parse().ok()
+        };
+        out.push_str(&rest[..after]);
+        if let (Some(left), Some(top), Some(bottom)) = (edge("left"), edge("top"), edge("bottom")) {
+            // The box spans 1.12 font sizes above the baseline and 0.3 below it.
+            let baseline = bottom - 0.3 * (bottom - top) / 1.42;
+            out.push_str(&format!(
+                r#" transform="translate({:.2} {:.2}) scale({SCALE})""#,
+                left * (1.0 - SCALE),
+                baseline * (1.0 - SCALE),
+            ));
+        }
+        rest = &rest[after..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Get render metadata (dimensions + hit-test bounds) for a score.
@@ -541,6 +571,18 @@ mod tests {
             brace_x < barline_x,
             "expected brace right edge ({brace_x}) left of opening barline ({barline_x})"
         );
+    }
+
+    #[test]
+    fn tempo_marks_grow_in_place() {
+        let svg = r#"<svg><g class="acorde-metronome" data-print-left="100" data-print-right="120" data-print-top="38.8" data-print-bottom="53"><text/></g></svg>"#;
+        let out = enlarge_metronome_marks(svg);
+        assert!(
+            out.contains(r#"transform="translate(-120.00 -60.00) scale(2.2)""#),
+            "{out}"
+        );
+        assert!(out.ends_with("<text/></g></svg>"));
+        assert_eq!(enlarge_metronome_marks("<svg></svg>"), "<svg></svg>");
     }
 
     #[test]

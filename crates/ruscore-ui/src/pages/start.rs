@@ -14,14 +14,7 @@ const MAX_RECENT_SCORES: usize = 8;
 
 /// Path where RuScore stores the recent scores list.
 pub fn recent_scores_path() -> PathBuf {
-    if let Some(dir) = std::env::var_os("APPDATA")
-        .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
-        .or_else(|| std::env::var_os("HOME"))
-    {
-        PathBuf::from(dir).join("RuScore").join("recent_scores.txt")
-    } else {
-        std::env::temp_dir().join("ruscore_recent_scores.txt")
-    }
+    crate::backend::app_data_dir().join("recent_scores.txt")
 }
 
 /// Load persisted recent score paths (filtering out non-existent files).

@@ -65,8 +65,9 @@ pub struct ScoreView {
     rendered_revision: u64,
     /// Manual dirty flag.
     dirty: bool,
-    /// Reusable egui texture handle for the rasterized SVG.
-    rasterized_texture: Option<TextureHandle>,
+    /// The rasterized page, cut into horizontal strips (top edge, height, in SVG units) that
+    /// each fit the GPU's texture size limit.
+    page_tiles: Vec<PageTile>,
     /// Rasterized image pixel size.
     rasterized_size: Vec2,
     /// Pending click event for `EditorPage`.
@@ -93,6 +94,29 @@ pub struct ScoreView {
     last_image_rect: Option<Rect>,
 }
 
+/// One horizontal strip of the rasterized page.
+struct PageTile {
+    texture: TextureHandle,
+    top: f32,
+    height: f32,
+}
+
+/// Pixels per SVG unit, and the (top, height) in pixels of each strip of a `width` x `height`
+/// page. Very large pages use fewer pixels so they stay within a few hundred megabytes.
+fn tile_layout(width: f32, height: f32, max_side: u32) -> (f32, Vec<(u32, u32)>) {
+    const SUPERSAMPLE: f32 = 2.0;
+    const MAX_PIXELS: f32 = 64_000_000.0;
+    let scale = SUPERSAMPLE
+        .min((MAX_PIXELS / (width * height)).sqrt())
+        .min(max_side as f32 / width);
+    let total = ((height * scale).ceil() as u32).max(1);
+    let strips = (0..total)
+        .step_by(max_side.max(1) as usize)
+        .map(|top| (top, max_side.min(total - top)))
+        .collect();
+    (scale, strips)
+}
+
 impl Default for ScoreView {
     fn default() -> Self {
         Self {
@@ -107,7 +131,7 @@ impl Default for ScoreView {
             address_bounds: Vec::new(),
             rendered_revision: 0,
             dirty: true,
-            rasterized_texture: None,
+            page_tiles: Vec::new(),
             rasterized_size: Vec2::ZERO,
             pending_click: None,
             pending_marquee: None,
@@ -178,8 +202,16 @@ impl ScoreView {
                 ScrollArea::both()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.vertical_centered(|ui| {
-                            if let Some(tex) = &self.rasterized_texture {
+                        // Centering a page wider than the view would push its left edge out of
+                        // reach of the scroll bar.
+                        let page_width = self.rasterized_size.x * self.zoom;
+                        let align = if page_width > ui.available_width() {
+                            egui::Align::Min
+                        } else {
+                            egui::Align::Center
+                        };
+                        ui.with_layout(egui::Layout::top_down(align), |ui| {
+                            if !self.page_tiles.is_empty() {
                                 let display_size = self.rasterized_size * self.zoom;
                                 // Frame the score as an A4-proportioned page sheet instead of a short strip.
                                 let min_page_height = (display_size.x * 1.414).max(display_size.y);
@@ -194,11 +226,11 @@ impl ScoreView {
                                     })
                                     .show(ui, |ui| {
                                         ui.set_min_size(vec2(display_size.x, min_page_height));
-                                        let response = ui.add(
-                                            egui::Image::new(tex)
-                                                .fit_to_exact_size(display_size)
-                                                .sense(Sense::click_and_drag()),
+                                        let (_, response) = ui.allocate_exact_size(
+                                            display_size,
+                                            Sense::click_and_drag(),
                                         );
+                                        self.paint_tiles(ui, response.rect);
                                         drawn_image_rect = Some(response.rect);
 
                                         let scale_to_screen_x =
@@ -578,6 +610,8 @@ impl ScoreView {
         bars_per_line: usize,
         ctx: &egui::Context,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        let engraved = ruscore_core::engraved_score(score);
+        let score = engraved.as_ref();
         let config = sheet_config_with_bars(bars_per_line);
         let layout = compute_layout_for_score(
             score,
@@ -587,43 +621,80 @@ impl ScoreView {
             },
         );
         let svg = render_svg_with_layout_config(score, &layout, &config)?;
-        let metadata = render_svg_metadata_with_config(score, &layout, &config)?;
+        let mut metadata = render_svg_metadata_with_config(score, &layout, &config)?;
+        // Names sit left of the music and titles above; hit-testing bounds move with it.
+        let (svg, music_left) = fonts::add_part_names(&svg, score);
+        metadata.width += music_left;
+        let page = fonts::add_title_block(&svg, metadata.width, metadata.height, &score.metadata);
+        let svg = page.svg;
+        metadata.height = page.height;
+        for bound in &mut metadata.address_bounds {
+            bound.x += music_left;
+            bound.y += page.music_top;
+        }
 
         self.svg_text = svg.clone();
         self.svg_size = vec2(metadata.width.max(1.0), metadata.height.max(1.0));
         self.address_bounds = metadata.address_bounds;
 
         // Rasterize at 2x scale using the embedded Leland SMuFL font.
-        let supersample = 2.0_f32;
         let tree = resvg::usvg::Tree::from_str(&svg, &fonts::usvg_options())?;
         let base_size = tree.size();
         let logical_w = base_size.width().max(1.0);
         let logical_h = base_size.height().max(1.0);
-        let px_w = (logical_w * supersample).ceil().max(1.0) as u32;
-        let px_h = (logical_h * supersample).ceil().max(1.0) as u32;
-        let mut pixmap =
-            resvg::tiny_skia::Pixmap::new(px_w, px_h).ok_or("Pixmap creation failed")?;
-        pixmap.fill(resvg::tiny_skia::Color::from_rgba8(255, 255, 255, 255));
-        resvg::render(
-            &tree,
-            resvg::tiny_skia::Transform::from_scale(supersample, supersample),
-            &mut pixmap.as_mut(),
-        );
-
-        let img = egui::ColorImage::from_rgba_unmultiplied(
-            [px_w as usize, px_h as usize],
-            pixmap.data(),
-        );
-
-        if let Some(handle) = &mut self.rasterized_texture {
-            handle.set(img, TextureOptions::LINEAR);
-        } else {
-            self.rasterized_texture =
-                Some(ctx.load_texture("svg_rasterized", img, TextureOptions::LINEAR));
+        let max_side = ctx.input(|i| i.max_texture_side).min(4096) as u32;
+        let (scale, strips) = tile_layout(logical_w, logical_h, max_side);
+        let px_w = ((logical_w * scale).ceil() as u32).clamp(1, max_side);
+        self.page_tiles.truncate(strips.len());
+        for (i, (top_px, height_px)) in strips.into_iter().enumerate() {
+            let mut pixmap = resvg::tiny_skia::Pixmap::new(px_w, height_px)
+                .ok_or("Pixmap creation failed")?;
+            pixmap.fill(resvg::tiny_skia::Color::from_rgba8(255, 255, 255, 255));
+            resvg::render(
+                &tree,
+                resvg::tiny_skia::Transform::from_scale(scale, scale)
+                    .post_translate(0.0, -(top_px as f32)),
+                &mut pixmap.as_mut(),
+            );
+            let img = egui::ColorImage::from_rgba_unmultiplied(
+                [px_w as usize, height_px as usize],
+                pixmap.data(),
+            );
+            let top = top_px as f32 / scale;
+            let height = height_px as f32 / scale;
+            if let Some(tile) = self.page_tiles.get_mut(i) {
+                tile.texture.set(img, TextureOptions::LINEAR);
+                (tile.top, tile.height) = (top, height);
+            } else {
+                let texture =
+                    ctx.load_texture(format!("score_page_{i}"), img, TextureOptions::LINEAR);
+                self.page_tiles.push(PageTile {
+                    texture,
+                    top,
+                    height,
+                });
+            }
         }
         self.rasterized_size = vec2(logical_w, logical_h);
 
         Ok(())
+    }
+
+    /// Draw the visible strips of the page into `rect`.
+    fn paint_tiles(&self, ui: &egui::Ui, rect: Rect) {
+        let zoom = rect.height() / self.rasterized_size.y.max(1.0);
+        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        for tile in &self.page_tiles {
+            let top = rect.min.y + tile.top * zoom;
+            let strip = Rect::from_min_size(
+                Pos2::new(rect.min.x, top),
+                vec2(rect.width(), tile.height * zoom),
+            );
+            if ui.is_rect_visible(strip) {
+                ui.painter()
+                    .image(tile.texture.id(), strip, uv, Color32::WHITE);
+            }
+        }
     }
 
     fn hit_test_at(
@@ -936,7 +1007,14 @@ fn clef_bottom_diatonic(clef: &ruscore_core::Clef) -> i32 {
         ruscore_core::Clef::Bass => 2 * 7 + 4,  // G2
         ruscore_core::Clef::Alto => 3 * 7 + 3,  // F3
         ruscore_core::Clef::Tenor => 3 * 7 + 1, // D3
-        _ => 4 * 7 + 2,                         // Treble E4
+        ruscore_core::Clef::Treble8vb => 3 * 7 + 2,
+        ruscore_core::Clef::Treble8va => 5 * 7 + 2,
+        ruscore_core::Clef::Bass8vb => 7 + 4,
+        ruscore_core::Clef::Bass8va => 3 * 7 + 4,
+        ruscore_core::Clef::Soprano => 4 * 7,
+        ruscore_core::Clef::MezzoSoprano => 3 * 7 + 5,
+        ruscore_core::Clef::Baritone => 2 * 7 + 6,
+        _ => 4 * 7 + 2, // Treble and percussion E4
     }
 }
 
@@ -1025,12 +1103,7 @@ fn chord_notehead_ys(b: &AddressBounds, score: &ruscore_core::Score) -> Vec<f32>
         return vec![anchor_y];
     }
 
-    let clef_bottom: i32 = match staff.clef {
-        ruscore_core::Clef::Bass => 2 * 7 + 4,  // G2
-        ruscore_core::Clef::Alto => 3 * 7 + 3,  // F3
-        ruscore_core::Clef::Tenor => 3 * 7 + 1, // D3
-        _ => 4 * 7 + 2,                         // Treble E4
-    };
+    let clef_bottom = clef_bottom_diatonic(&staff.clef);
     let positions: Vec<i32> = note
         .pitches
         .iter()
@@ -1062,5 +1135,28 @@ fn chord_notehead_ys(b: &AddressBounds, score: &ruscore_core::Score) -> Vec<f32>
             .into_iter()
             .map(|pos| anchor_y + (max_pos - pos) as f32 * 0.5 * space)
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tall_pages_are_split_into_strips_within_the_texture_limit() {
+        let (scale, strips) = tile_layout(1000.0, 500.0, 4096);
+        assert_eq!((scale, strips), (2.0, vec![(0, 1000)]));
+
+        let (scale, strips) = tile_layout(1000.0, 12_000.0, 4096);
+        assert_eq!(scale, 2.0);
+        assert!(strips.iter().all(|(_, h)| *h <= 4096));
+        assert_eq!(strips.iter().map(|(_, h)| h).sum::<u32>(), 24_000);
+        assert!(strips.windows(2).all(|w| w[0].0 + w[0].1 == w[1].0));
+
+        // An enormous page loses sharpness instead of exhausting memory.
+        let (scale, strips) = tile_layout(1000.0, 200_000.0, 4096);
+        let pixels: u64 = strips.iter().map(|(_, h)| u64::from(*h)).sum::<u64>()
+            * (1000.0 * scale) as u64;
+        assert!(pixels < 66_000_000, "{pixels}");
     }
 }

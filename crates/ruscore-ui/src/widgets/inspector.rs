@@ -1,4 +1,5 @@
 use crate::{Backend, Theme};
+use ruscore_core::instruments::INSTRUMENTS;
 use ruscore_core::{
     format_chord_symbol, parse_chord_symbol, Articulation, Barline, Clef, Duration, Dynamic,
     NoteAddr, OttavaKind,
@@ -12,6 +13,7 @@ pub struct Inspector {
     selected: Option<NoteAddr>,
     selected_count: usize,
     new_part_name: String,
+    new_instrument_idx: usize,
     del_part_idx: usize,
     staff_part_idx: usize,
     ds_part_idx: usize,
@@ -488,21 +490,39 @@ impl Inspector {
                     self.clef_part_idx = self.clef_part_idx.min(max_part);
                     self.transpose_part_idx = self.transpose_part_idx.min(max_part);
 
-                    ui.label("Add Part:");
+                    ui.label("Add Instrument:");
+                    let chosen = &INSTRUMENTS[self.new_instrument_idx.min(INSTRUMENTS.len() - 1)];
+                    egui::ComboBox::from_id_salt("add_instrument")
+                        .selected_text(crate::fonts::ui_text(chosen.name))
+                        .width(ui.available_width() - 16.0)
+                        .show_ui(ui, |ui| {
+                            let mut family = "";
+                            for (i, item) in INSTRUMENTS.iter().enumerate() {
+                                if item.family != family {
+                                    family = item.family;
+                                    ui.label(
+                                        egui::RichText::new(family)
+                                            .small()
+                                            .color(Theme::muted_text(ui.visuals())),
+                                    );
+                                }
+                                ui.selectable_value(
+                                    &mut self.new_instrument_idx,
+                                    i,
+                                    crate::fonts::ui_text(item.name),
+                                );
+                            }
+                        });
                     ui.horizontal(|ui| {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.new_part_name)
-                                .hint_text("Instrument name")
+                                .hint_text("Name (optional)")
                                 .desired_width(130.0),
                         );
-                        if ui.button("Add").clicked() {
-                            let name = self.new_part_name.trim();
-                            if !name.is_empty() {
-                                let short: String = name.chars().take(4).collect();
-                                if backend.add_part(name, &short, vec!["Treble".to_string()]) {
-                                    self.new_part_name.clear();
-                                }
-                            }
+                        if ui.button("Add").clicked()
+                            && backend.add_instrument(chosen, &self.new_part_name)
+                        {
+                            self.new_part_name.clear();
                         }
                     });
 

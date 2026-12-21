@@ -1,0 +1,268 @@
+//! Concert pitch versus written notation.
+//!
+//! `score.settings.key_signature` holds the concert key. A transposing staff (B♭ clarinet,
+//! F horn, ...) shows a different, written key, and a percussion staff shows none. Those
+//! keys are worked out here whenever the score is drawn, exported, or edited, so changing
+//! the concert key or undoing it always updates every staff.
+
+use crate::percussion::{is_kit_part, is_percussion_staff, mark_kit_note};
+use acorde_core::*;
+use std::borrow::Cow;
+
+/// Key at the start of a staff that has no explicit key of its own.
+fn derived_key(score: &Score, part: &Part, staff: &Staff) -> KeySignature {
+    let mut key = score.settings.key_signature.clone();
+    key.fifths = if is_percussion_staff(part, staff) {
+        0
+    } else {
+        transpose_fifths(
+            key.fifths,
+            &key.mode,
+            staff.transpose_semitones.saturating_neg(),
+        )
+    };
+    key
+}
+
+/// Written key (in fifths) in force on a staff at `measure`.
+pub fn written_key_fifths(score: &Score, part: usize, staff: usize, measure: usize) -> i8 {
+    let concert = score.settings.key_signature.fifths;
+    let Some(p) = score.parts.get(part) else {
+        return concert;
+    };
+    let Some(s) = p.staves.get(staff) else {
+        return concert;
+    };
+    s.measures
+        .iter()
+        .take(measure.saturating_add(1))
+        .rev()
+        .find_map(|m| m.key_sig.as_ref())
+        .map_or_else(|| derived_key(score, p, s).fifths, |k| k.fifths)
+}
+
+/// The score as it should be drawn, exported, and played: derived keys filled in, and every
+/// note of a drum part tied to a kit piece.
+pub fn written_score(score: &Score) -> Cow<'_, Score> {
+    let mut out = Cow::Borrowed(score);
+    for (p, part) in score.parts.iter().enumerate() {
+        let kit = is_kit_part(part);
+        for (s, staff) in part.staves.iter().enumerate() {
+            let key = derived_key(score, part, staff);
+            let needs_key = key != score.settings.key_signature
+                && staff.measures.first().is_some_and(|m| m.key_sig.is_none());
+            if needs_key {
+                out.to_mut().parts[p].staves[s].measures[0].key_sig = Some(key);
+            }
+            if !kit {
+                continue;
+            }
+            for (m, measure) in staff.measures.iter().enumerate() {
+                for (v, voice) in measure.voices.iter().enumerate() {
+                    for (n, note) in voice.iter().enumerate() {
+                        let mut marked = note.clone();
+                        if mark_kit_note(part, &mut marked) {
+                            out.to_mut().parts[p].staves[s].measures[m].voices[v][n] = marked;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// [`written_score`] plus the opening tempo mark, for the page view and PDF.
+pub fn engraved_score(score: &Score) -> Cow<'_, Score> {
+    let mut out = written_score(score);
+    let has_tempo = score.parts.iter().flat_map(|p| &p.staves).any(|s| {
+        s.measures.first().is_some_and(|m| {
+            m.metronome_mark.is_some()
+                || m.tempo_text.is_some()
+                || m.texts.iter().any(|t| t.metronome.is_some())
+        })
+    });
+    if !has_tempo && score.settings.tempo_bpm > 0 {
+        let first = out
+            .to_mut()
+            .parts
+            .first_mut()
+            .and_then(|p| p.staves.first_mut())
+            .and_then(|s| s.measures.first_mut());
+        if let Some(measure) = first {
+            measure.metronome_mark = Some(MetronomeMark::new(
+                Duration::Quarter,
+                score.settings.tempo_bpm,
+            ));
+        }
+    }
+    out
+}
+
+/// Title to print: the editable title, or an imported first-page title when that is blank.
+pub fn page_title(meta: &ScoreMetadata) -> &str {
+    if meta.title.trim().is_empty() {
+        meta.display_title().trim()
+    } else {
+        meta.title.trim()
+    }
+}
+
+/// Undo what file formats spell out per staff, after loading.
+///
+/// Files store the written key on every staff and repeat the tempo in the first bar. Left in
+/// place, those copies would hide later changes to the concert key or tempo. A staff whose key
+/// disagrees with the rest (or is spelled differently) keeps its own.
+pub fn normalize_loaded_score(score: &mut Score) {
+    normalize_keys(score);
+    normalize_tempo(score);
+}
+
+fn normalize_keys(score: &mut Score) {
+    let opening = score.settings.key_signature.clone();
+    let mut concert: Option<(KeySignature, bool)> = None;
+    let mut agree = true;
+    for part in &score.parts {
+        for staff in &part.staves {
+            if is_percussion_staff(part, staff) {
+                continue;
+            }
+            let Some(first) = staff.measures.first() else {
+                continue;
+            };
+            let mut key = first.key_sig.clone().unwrap_or_else(|| opening.clone());
+            key.fifths = transpose_fifths(key.fifths, &key.mode, staff.transpose_semitones);
+            let concert_pitch = staff.transpose_semitones % 12 == 0;
+            match &concert {
+                None => concert = Some((key, concert_pitch)),
+                Some((known, known_concert)) => {
+                    let same = (known.fifths - key.fifths).rem_euclid(12) == 0
+                        && known.mode == key.mode;
+                    agree &= same;
+                    // Prefer the spelling printed on a staff that sounds as written.
+                    if same && concert_pitch && !known_concert {
+                        concert = Some((key, true));
+                    }
+                }
+            }
+        }
+    }
+    let Some((concert, _)) = concert else {
+        return;
+    };
+    if agree {
+        score.settings.key_signature = concert;
+    }
+    let reference = score.clone();
+    for (part, ref_part) in score.parts.iter_mut().zip(&reference.parts) {
+        for (staff, ref_staff) in part.staves.iter_mut().zip(&ref_part.staves) {
+            let percussion = is_percussion_staff(ref_part, ref_staff);
+            let Some(first) = staff.measures.first_mut() else {
+                continue;
+            };
+            let written = first.key_sig.clone().unwrap_or_else(|| opening.clone());
+            let derived = derived_key(&reference, ref_part, ref_staff);
+            first.key_sig = if percussion || written == derived {
+                None
+            } else {
+                Some(written)
+            };
+        }
+    }
+}
+
+fn normalize_tempo(score: &mut Score) {
+    let bpm = score.settings.tempo_bpm;
+    for staff in score.parts.iter_mut().flat_map(|p| &mut p.staves) {
+        let Some(first) = staff.measures.first_mut() else {
+            continue;
+        };
+        let plain = |mark: &MetronomeMark| {
+            let mut expected = MetronomeMark::new(Duration::Quarter, bpm);
+            expected.parentheses = mark.parentheses;
+            let unlabelled = mark
+                .written
+                .as_ref()
+                .is_none_or(|w| w.before.trim().is_empty() && w.after.trim().is_empty());
+            expected.written = mark.written.clone();
+            unlabelled && *mark == expected
+        };
+        if first.metronome_mark.as_ref().is_some_and(plain) && first.tempo_text.is_none() {
+            first.metronome_mark = None;
+        }
+        if first.metronome_mark.is_none() && first.tempo == Some(bpm) {
+            first.tempo = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::instruments::{add_instrument_command, preset};
+    use crate::AppScore;
+
+    fn app_with(ids: &[&str], fifths: i8) -> AppScore {
+        let mut app = AppScore::new_with_score(Score::new("T", 96, 4, 4, fifths, 2));
+        for id in ids {
+            let cmd = add_instrument_command(app.score(), preset(id).unwrap());
+            app.apply(cmd).unwrap();
+        }
+        app
+    }
+
+    #[test]
+    fn transposing_staves_get_their_written_key() {
+        let mut app = app_with(&["clarinet-bb", "alto-sax", "horn-f", "contrabass", "drum-kit"], 0);
+        let fifths = |app: &AppScore| -> Vec<i8> {
+            (0..6)
+                .map(|p| written_key_fifths(app.score(), p, 0, 1))
+                .collect()
+        };
+        assert_eq!(fifths(&app), [0, 2, 3, 1, 0, 0]);
+
+        app.apply(Command::SetKeySignature(SetKeySignatureCmd { fifths: -3 }))
+            .unwrap();
+        assert_eq!(fifths(&app), [-3, -1, 0, -2, -3, 0]);
+        app.undo().unwrap();
+        assert_eq!(fifths(&app), [0, 2, 3, 1, 0, 0]);
+    }
+
+    #[test]
+    fn written_score_fills_keys_and_normalizing_removes_them() {
+        let app = app_with(&["clarinet-bb", "drum-kit"], 2);
+        let mut saved = written_score(app.score()).into_owned();
+        let first_key = |s: &Score, p: usize| {
+            s.parts[p].staves[0].measures[0].key_sig.clone().map(|k| k.fifths)
+        };
+        assert_eq!(first_key(&saved, 0), None);
+        assert_eq!(first_key(&saved, 1), Some(4));
+        assert_eq!(first_key(&saved, 2), Some(0));
+
+        normalize_loaded_score(&mut saved);
+        assert_eq!(saved.settings.key_signature.fifths, 2);
+        assert!((0..3).all(|p| first_key(&saved, p).is_none()));
+    }
+
+    #[test]
+    fn staves_in_unrelated_keys_keep_them() {
+        let mut score = app_with(&["flute"], 0).score().clone();
+        let key = KeySignature {
+            fifths: 3,
+            ..Default::default()
+        };
+        score.parts[1].staves[0].measures[0].key_sig = Some(key);
+        normalize_loaded_score(&mut score);
+        assert_eq!(written_key_fifths(&score, 0, 0, 0), 0);
+        assert_eq!(written_key_fifths(&score, 1, 0, 0), 3);
+    }
+
+    #[test]
+    fn engraved_score_shows_the_current_tempo() {
+        let app = app_with(&[], 0);
+        let engraved = engraved_score(app.score());
+        let mark = engraved.parts[0].staves[0].measures[0].metronome_mark.clone();
+        assert_eq!(mark.unwrap().per_minute, 96);
+        assert!(app.score().parts[0].staves[0].measures[0].metronome_mark.is_none());
+    }
+}

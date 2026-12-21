@@ -1,6 +1,11 @@
+mod timbre;
+
+use timbre::Voice;
+
 use rodio::{Decoder, OutputStream, Sink, Source};
 use ruscore_core::{
-    to_playback_events, MetronomeConfig, NoteAddr, PlaybackEvent, PlaybackOptions, Score,
+    percussion::DRUM_CHANNEL, to_playback_events, written_score, MetronomeConfig, NoteAddr,
+    PlaybackEvent, PlaybackOptions, Score,
 };
 use std::fs::File;
 use std::io::BufReader;
@@ -113,7 +118,7 @@ impl AudioEngine {
     }
 
     /// Load or clear an optional SoundFont (`.sf2`) used for synthesis.
-    /// When `None`, playback falls back to the built-in 4-harmonic synthesizer.
+    /// When `None`, playback falls back to the built-in synthesizer.
     pub fn set_soundfont(&self, path: Option<&Path>) -> Result<(), String> {
         let Some(p) = path.filter(|p| !p.as_os_str().is_empty()) else {
             *self.soundfont.lock().unwrap() = None;
@@ -267,13 +272,9 @@ impl AudioEngine {
         self.state.lock().unwrap().total_duration_secs
     }
 
-    /// Play a short warm preview tone for a single MIDI pitch without stopping score playback.
-    pub fn play_preview_midi(&self, midi: u8) {
-        self.play_preview_chord(&[midi]);
-    }
-
-    /// Play a short warm preview tone for a chord of MIDI pitches.
-    pub fn play_preview_chord(&self, midis: &[u8]) {
+    /// Play a short preview of sounding MIDI keys with a part's own instrument sound
+    /// (`channel` 9 plays drum sounds) without stopping score playback.
+    pub fn play_preview(&self, midis: &[u8], channel: u8, program: u8) {
         if midis.is_empty() {
             return;
         }
@@ -285,6 +286,8 @@ impl AudioEngine {
                 ev.duration_secs = 0.24;
                 ev.pitch_midi = midi;
                 ev.velocity = 92;
+                ev.channel = channel;
+                ev.program = program;
                 ev
             })
             .collect();
@@ -331,7 +334,7 @@ impl AudioEngine {
 
     /// Compute playback events from a score with default options.
     pub fn compute_playback_events(score: &Score) -> Vec<PlaybackEvent> {
-        to_playback_events(score, &Default::default())
+        to_playback_events(&written_score(score), &Default::default())
     }
 
     /// Compute playback events with tempo multiplier and optional metronome clicks.
@@ -345,7 +348,7 @@ impl AudioEngine {
         if metronome {
             options.metronome = Some(MetronomeConfig::default());
         }
-        to_playback_events(score, &options)
+        to_playback_events(&written_score(score), &options)
     }
 
     /// Return the start time (in seconds) of `addr` in `events`, if present.
@@ -380,22 +383,23 @@ impl AudioEngine {
 struct ScheduledEvent {
     start_sample: u64,
     end_sample: u64,
-    phase_inc: f64,
+    voice: Voice,
+    freq: f64,
     gain: f32,
-    is_metronome: bool,
 }
 
 struct ActiveEvent {
     start_sample: u64,
     end_sample: u64,
     phase: f64,
-    phase_inc: f64,
+    noise: timbre::Noise,
+    voice: Voice,
+    freq: f64,
     gain: f32,
-    is_metronome: bool,
 }
 
-/// A rodio `Source` that synthesizes sine-wave tones for notes and crisp woodblock
-/// ticks for metronome events.
+/// A rodio `Source` that synthesizes each instrument family and drum sound, plus crisp
+/// woodblock ticks for metronome events.
 struct PlaybackSource {
     pending: Vec<ScheduledEvent>,
     next_pending: usize,
@@ -412,28 +416,32 @@ impl PlaybackSource {
             .into_iter()
             .filter_map(|e| {
                 let start = (e.time_secs.max(0.0) * sr).round() as u64;
-                let (end, freq, gain) = if e.is_metronome {
-                    // Short woodblock click: accented high tick on downbeat, softer low tick otherwise.
-                    let dur_s = 0.045;
-                    let end = start + (dur_s * sr).ceil() as u64;
-                    let freq = if e.pitch_midi <= 76 { 1320.0 } else { 880.0 };
-                    let gain = (e.velocity as f32 / 127.0) * 0.45;
-                    (end, freq, gain)
+                let voice = if e.is_metronome {
+                    Voice::Click
+                } else if e.channel == DRUM_CHANNEL {
+                    Voice::drum(e.pitch_midi)
                 } else {
-                    let end = ((e.time_secs + e.duration_secs).max(0.0) * sr).ceil() as u64;
-                    let freq = Self::midi_to_freq(e.pitch_midi) as f64;
-                    let gain = (e.velocity as f32 / 127.0) * 0.3;
-                    (end, freq, gain)
+                    Voice::instrument(e.program)
                 };
+                let level = e.velocity as f32 / 127.0;
+                let (freq, gain) = match voice {
+                    // Accented high tick on the downbeat, softer low tick otherwise.
+                    Voice::Click if e.pitch_midi <= 76 => (1320.0, level * 0.45),
+                    Voice::Click => (880.0, level * 0.45),
+                    _ => (f64::from(Self::midi_to_freq(e.pitch_midi)), level * 0.3),
+                };
+                // Drums and clicks ring for their own length, not the written one.
+                let secs = voice.ring_secs().unwrap_or(e.duration_secs);
+                let end = ((e.time_secs.max(0.0) + secs) * sr).ceil() as u64;
                 if end <= start {
                     return None;
                 }
                 Some(ScheduledEvent {
                     start_sample: start,
                     end_sample: end,
-                    phase_inc: 2.0 * std::f64::consts::PI * freq / sr,
+                    voice,
+                    freq,
                     gain,
-                    is_metronome: e.is_metronome,
                 })
             })
             .collect();
@@ -480,42 +488,25 @@ impl Iterator for PlaybackSource {
                 start_sample: ev.start_sample,
                 end_sample: ev.end_sample,
                 phase: 0.0,
-                phase_inc: ev.phase_inc,
+                noise: timbre::Noise::new(ev.start_sample),
+                voice: ev.voice,
+                freq: ev.freq,
                 gain: ev.gain,
-                is_metronome: ev.is_metronome,
             });
             self.next_pending += 1;
         }
 
         let mut sample: f32 = 0.0;
-        let attack_samples = (0.005 * self.sample_rate as f32).max(1.0);
-        let release_samples = (0.015 * self.sample_rate as f32).max(1.0);
         let sr = self.sample_rate as f32;
 
         self.active.retain_mut(|ev| {
             if now >= ev.end_sample {
                 return false;
             }
-            if ev.is_metronome {
-                let t = (now - ev.start_sample) as f32 / (ev.end_sample - ev.start_sample) as f32;
-                let env = (1.0 - t).powi(3);
-                sample += (ev.phase.sin() as f32) * ev.gain * env;
-            } else {
-                let elapsed = (now - ev.start_sample) as f32;
-                let remaining = (ev.end_sample - now) as f32;
-                let attack = (elapsed / attack_samples).min(1.0);
-                let release = (remaining / release_samples).min(1.0);
-                let decay = (-((elapsed / sr) * 2.2)).exp().max(0.2);
-                let env = attack * release * decay;
-                // Warm piano/plucked harmonic blend (fundamental + 2nd..4th harmonics).
-                let p = ev.phase;
-                let wave = p.sin()
-                    + 0.32 * (2.0 * p).sin()
-                    + 0.14 * (3.0 * p).sin()
-                    + 0.05 * (4.0 * p).sin();
-                sample += (wave as f32 * 0.66) * ev.gain * env;
-            }
-            ev.phase += ev.phase_inc;
+            let elapsed = (now - ev.start_sample) as f32 / sr;
+            let remaining = (ev.end_sample - now) as f32 / sr;
+            sample += ev.gain * ev.voice.sample(ev.phase, elapsed, remaining, &mut ev.noise);
+            ev.phase += std::f64::consts::TAU * ev.voice.pitch(ev.freq, elapsed) / f64::from(sr);
             true
         });
 
@@ -548,8 +539,34 @@ struct SfMidiEvent {
     sample: u64,
     is_on: bool,
     channel: i32,
+    /// General MIDI program the channel must be set to, or `None` for drums and clicks.
+    program: Option<i32>,
     key: i32,
     velocity: i32,
+}
+
+/// Gives every (part, program) pair its own synthesizer channel, whatever channel numbers the
+/// score stores, so parts never share or overwrite each other's sound.
+#[derive(Default)]
+struct ChannelMap {
+    pairs: Vec<(usize, u8)>,
+}
+
+impl ChannelMap {
+    /// Channels wrap after fifteen pairs; the program is then reselected note by note.
+    fn channel_for(&mut self, part: usize, program: u8) -> i32 {
+        let pair = (part, program);
+        let slot = self.pairs.iter().position(|p| *p == pair).unwrap_or_else(|| {
+            self.pairs.push(pair);
+            self.pairs.len() - 1
+        });
+        let channel = (slot % 15) as i32;
+        if channel >= i32::from(DRUM_CHANNEL) {
+            channel + 1
+        } else {
+            channel
+        }
+    }
 }
 
 /// Optional SoundFont (`.sf2`) synthesizer `Source` backed by pure-Rust `rustysynth`.
@@ -557,6 +574,8 @@ struct SoundFontSource {
     synth: rustysynth::Synthesizer,
     events: Vec<SfMidiEvent>,
     next_event: usize,
+    /// Program currently selected on each synthesizer channel.
+    programs: [Option<i32>; 16],
     left: Vec<f32>,
     right: Vec<f32>,
     buf_pos: usize,
@@ -576,16 +595,25 @@ impl SoundFontSource {
         let mut events = Vec::with_capacity(playback_events.len() * 2);
         let mut max_end = 0u64;
 
+        let mut channels = ChannelMap::default();
+
         for e in playback_events {
             let start = (e.time_secs.max(0.0) * sr).round() as u64;
-            let (end, channel, key, velocity) = if e.is_metronome {
+            let (end, channel, program, key, velocity) = if e.is_metronome {
                 // GM percussion channel 9: high/low woodblock (76 / 77)
                 let key = if e.pitch_midi <= 76 { 76 } else { 77 };
                 let end = start + (0.08 * sr).ceil() as u64;
-                (end, 9, key, i32::from(e.velocity))
+                (end, i32::from(DRUM_CHANNEL), None, key, i32::from(e.velocity))
             } else {
                 let end = ((e.time_secs + e.duration_secs).max(0.0) * sr).ceil() as u64;
-                (end, 0, i32::from(e.pitch_midi), i32::from(e.velocity))
+                let key = i32::from(e.pitch_midi);
+                let velocity = i32::from(e.velocity);
+                if e.channel == DRUM_CHANNEL {
+                    (end, i32::from(DRUM_CHANNEL), None, key, velocity)
+                } else {
+                    let channel = channels.channel_for(e.part_index, e.program);
+                    (end, channel, Some(i32::from(e.program)), key, velocity)
+                }
             };
             if end <= start {
                 continue;
@@ -595,6 +623,7 @@ impl SoundFontSource {
                 sample: start,
                 is_on: true,
                 channel,
+                program,
                 key,
                 velocity,
             });
@@ -602,6 +631,7 @@ impl SoundFontSource {
                 sample: end,
                 is_on: false,
                 channel,
+                program,
                 key,
                 velocity: 0,
             });
@@ -615,6 +645,7 @@ impl SoundFontSource {
             synth,
             events,
             next_event: 0,
+            programs: [None; 16],
             left: vec![0.0; Self::BLOCK_SIZE],
             right: vec![0.0; Self::BLOCK_SIZE],
             buf_pos: 0,
@@ -631,6 +662,12 @@ impl SoundFontSource {
                 break;
             }
             if ev.is_on {
+                let current = &mut self.programs[ev.channel as usize];
+                if ev.program.is_some() && *current != ev.program {
+                    *current = ev.program;
+                    self.synth
+                        .process_midi_message(ev.channel, 0xC0, ev.program.unwrap_or(0), 0);
+                }
                 self.synth.note_on(ev.channel, ev.key, ev.velocity);
             } else {
                 self.synth.note_off(ev.channel, ev.key);
@@ -732,6 +769,51 @@ mod tests {
         let score = score_with_notes();
         let events = to_playback_events(&score, &PlaybackOptions::default());
         assert_eq!(events.len(), 2);
+    }
+
+    #[test]
+    fn parts_get_separate_channels_that_skip_the_drum_channel() {
+        let mut map = ChannelMap::default();
+        let channels: Vec<i32> = (0..15).map(|p| map.channel_for(p, 40)).collect();
+        assert!(!channels.contains(&9));
+        assert_eq!(channels.iter().max(), Some(&15));
+        assert_eq!(map.channel_for(3, 40), 3);
+        assert_eq!(map.channel_for(3, 41), 0, "sixteenth pair wraps");
+    }
+
+    #[test]
+    fn instruments_and_drums_sound_different() {
+        let render = |channel: u8, program: u8, midi: u8| -> Vec<f32> {
+            let mut ev = PlaybackEvent::default();
+            ev.duration_secs = 0.3;
+            ev.pitch_midi = midi;
+            ev.velocity = 100;
+            ev.channel = channel;
+            ev.program = program;
+            PlaybackSource::new(vec![ev]).collect()
+        };
+        let sounds = [
+            render(0, 0, 60),
+            render(0, 40, 60),
+            render(0, 73, 60),
+            render(0, 71, 60),
+            render(0, 56, 60),
+            render(9, 0, 36),
+            render(9, 0, 38),
+            render(9, 0, 42),
+            render(9, 0, 49),
+        ];
+        for (i, a) in sounds.iter().enumerate() {
+            let peak = a.iter().fold(0.0_f32, |m, s| m.max(s.abs()));
+            assert!((0.02..0.6).contains(&peak), "sound {i} peaks at {peak}");
+            for b in &sounds[i + 1..] {
+                let n = a.len().min(b.len()).min(4000);
+                let diff: f32 = a[..n].iter().zip(&b[..n]).map(|(x, y)| (x - y).abs()).sum();
+                assert!(diff / n as f32 > 0.002, "sound {i} matches a later one");
+            }
+        }
+        // A crash cymbal rings on after a short written note; a closed hi-hat does not.
+        assert!(sounds[8].len() > 40_000 && sounds[7].len() < 8_000);
     }
 
     #[test]

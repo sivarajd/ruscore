@@ -33,3 +33,5 @@ rust-analyzer/
 *.tmp
 *.temp
 .local/
+.agents/
+settings.local.json

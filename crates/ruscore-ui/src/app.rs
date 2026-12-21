@@ -1,3 +1,4 @@
+use crate::pages::new_score::{NewScoreWizard, WizardAction};
 use crate::pages::start::StartAction;
 use crate::{Backend, EditorPage, ScoreView, StartPage, Theme, ThemeMode, Toolbar, Transport};
 
@@ -19,6 +20,8 @@ pub struct RuScoreApp {
     show_settings: bool,
     show_recovery: bool,
     pending_action: Option<PendingReplaceAction>,
+    /// The New Score wizard while it is open.
+    new_score: Option<NewScoreWizard>,
     dialog_needs_focus: bool,
     shortcuts_needs_focus: bool,
     settings_needs_focus: bool,
@@ -46,6 +49,7 @@ impl RuScoreApp {
             show_settings: false,
             show_recovery,
             pending_action: None,
+            new_score: None,
             dialog_needs_focus: false,
             shortcuts_needs_focus: false,
             settings_needs_focus: false,
@@ -71,9 +75,7 @@ impl RuScoreApp {
     fn execute_replace_action(&mut self, action: PendingReplaceAction, ctx: &egui::Context) {
         match action {
             PendingReplaceAction::NewScore => {
-                self.backend.new_score();
-                self.editor_page.reset_selection();
-                self.show_start = false;
+                self.new_score = Some(NewScoreWizard::new());
             }
             PendingReplaceAction::OpenScore => {
                 if Toolbar::open_file_dialog(&mut self.backend) {
@@ -93,6 +95,32 @@ impl RuScoreApp {
                 Backend::clear_recovery_file();
                 self.allow_close = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
+
+    /// Whether any dialog covers the main window.
+    fn modal_open(&self) -> bool {
+        self.pending_action.is_some()
+            || self.new_score.is_some()
+            || self.show_shortcuts
+            || self.show_settings
+            || self.show_recovery
+    }
+
+    fn show_new_score_wizard(&mut self, ctx: &egui::Context) {
+        let Some(wizard) = &mut self.new_score else {
+            return;
+        };
+        match wizard.ui(ctx) {
+            WizardAction::None => {}
+            WizardAction::Cancel => self.new_score = None,
+            WizardAction::Create(setup) => {
+                if self.backend.new_score_from(&setup) {
+                    self.new_score = None;
+                    self.editor_page.reset_selection();
+                    self.show_start = false;
+                }
             }
         }
     }
@@ -232,13 +260,15 @@ impl eframe::App for RuScoreApp {
                 (n, o, f1)
             });
 
-            if new_pressed {
+            // Ctrl+N and Ctrl+O wait until open dialogs are dealt with.
+            let modal_open = self.modal_open();
+            if new_pressed && !modal_open {
                 self.request_replace_action(PendingReplaceAction::NewScore, ui.ctx());
             }
-            if open_pressed {
+            if open_pressed && !modal_open && self.pending_action.is_none() {
                 self.request_replace_action(PendingReplaceAction::OpenScore, ui.ctx());
             }
-            if f1_pressed {
+            if f1_pressed && self.new_score.is_none() {
                 self.show_shortcuts = !self.show_shortcuts;
                 if self.show_shortcuts {
                     self.shortcuts_needs_focus = true;
@@ -246,10 +276,7 @@ impl eframe::App for RuScoreApp {
             }
         }
 
-        let modal_open = self.pending_action.is_some()
-            || self.show_shortcuts
-            || self.show_settings
-            || self.show_recovery;
+        let modal_open = self.modal_open();
 
         // Top MuseScore-style main toolbar.
         egui::Panel::top("toolbar_panel").show(ui, |ui| {
@@ -578,6 +605,7 @@ impl eframe::App for RuScoreApp {
             }
         }
 
+        self.show_new_score_wizard(ui.ctx());
         self.show_unsaved_dialog(ui.ctx());
     }
 }

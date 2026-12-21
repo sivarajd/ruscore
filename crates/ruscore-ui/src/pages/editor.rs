@@ -3,7 +3,10 @@ use crate::widgets::palette::Palette;
 use crate::widgets::score_view::ScoreView;
 use crate::widgets::toolbar::Toolbar;
 use crate::{Backend, Theme};
-use ruscore_core::{Duration, Note, NoteAddr, Pitch, SelectionFilter, Step};
+use ruscore_core::percussion::{
+    drum_shortcut, is_kit_part, kit_note, kit_piece_for_letter, nearest_kit_piece,
+};
+use ruscore_core::{written_key_fifths, Duration, Note, NoteAddr, Pitch, SelectionFilter, Step};
 
 /// Inline lyric editor state anchored directly beneath the active note on the score canvas.
 struct LyricEditorState {
@@ -253,7 +256,16 @@ impl EditorPage {
             egui::Panel::bottom("virtual_piano_panel")
                 .resizable(false)
                 .show(ui, |ui| {
-                    self.show_piano_keyboard(ui, backend);
+                    let on_drums = backend
+                        .score()
+                        .parts
+                        .get(self.entry_cursor.part)
+                        .is_some_and(is_kit_part);
+                    if on_drums {
+                        self.show_drum_pads(ui, backend);
+                    } else {
+                        self.show_piano_keyboard(ui, backend);
+                    }
                 });
         }
 
@@ -755,6 +767,18 @@ impl EditorPage {
 
     fn add_note_from_palette(&mut self, backend: &mut Backend, addr: NoteAddr) {
         let (step, octave, alter, duration, dot_count, is_rest) = self.palette.params();
+        // On a drum staff the letters pick kit pieces (B = bass drum, A = snare, ...).
+        if let Some(part) = backend.score().parts.get(addr.part).filter(|p| is_kit_part(p)) {
+            if !is_rest {
+                let Some(piece) = kit_piece_for_letter(part, step.to_char()) else {
+                    return;
+                };
+                let mut note = kit_note(piece, duration);
+                note.dot_count = dot_count;
+                self.enter_note(backend, addr, note);
+                return;
+            }
+        }
         let pitch = Pitch {
             step,
             octave,
@@ -765,12 +789,8 @@ impl EditorPage {
         self.insert_note_and_advance(backend, addr, Some(pitch), duration, dot_count, is_rest);
     }
 
-    /// Insert/overwrite a note at `addr`, highlight the entered note, and advance `entry_cursor`
-    /// forward (automatically rolling into the next measure when the bar fills up).
-    ///
-    /// - In **Insert Mode** (`I`): pushes downstream notes forward across barlines with auto-ties.
-    /// - In **Overwrite Mode**: replaces only the beats covered without silently losing later notes
-    ///   (auto-tying across the barline if a note extends past the end of the bar).
+    /// Build a note from a written pitch and enter it with [`Self::enter_note`]. On a drum
+    /// staff the pitch snaps to the kit piece drawn closest to it.
     fn insert_note_and_advance(
         &mut self,
         backend: &mut Backend,
@@ -780,30 +800,38 @@ impl EditorPage {
         dot_count: u8,
         is_rest: bool,
     ) {
+        let piece = pitch.as_ref().and_then(|p| {
+            let part = backend.score().parts.get(addr.part)?;
+            nearest_kit_piece(part, p)
+        });
+        let mut note = match (pitch, piece) {
+            _ if is_rest => Note::rest(duration),
+            (_, Some(piece)) => kit_note(piece, duration),
+            (Some(p), None) => Note::new(p, duration),
+            (None, None) => Note::rest(duration),
+        };
+        note.dot_count = dot_count;
+        self.enter_note(backend, addr, note);
+    }
+
+    /// Insert/overwrite `note` at `addr`, highlight it, and advance `entry_cursor` forward
+    /// (automatically rolling into the next measure when the bar fills up).
+    ///
+    /// - In **Insert Mode** (`I`): pushes downstream notes forward across barlines with auto-ties.
+    /// - In **Overwrite Mode**: replaces only the beats covered without silently losing later notes
+    ///   (auto-tying across the barline if a note extends past the end of the bar).
+    fn enter_note(&mut self, backend: &mut Backend, addr: NoteAddr, note: Note) {
         let target = NoteAddr {
             voice: self.palette.active_voice,
             ..addr
         };
-        if !is_rest {
-            if let Some(p) = &pitch {
-                backend.preview_midi(p.to_midi().clamp(0, 127) as u8);
-            }
-        }
+        backend.preview_note(&target, &note);
         let current_voice_len = voice_len_at(backend, &target).unwrap_or(0);
         let insert_pos = target.note.min(current_voice_len);
         let insert_addr = NoteAddr {
             note: insert_pos,
             ..target.clone()
         };
-
-        let mut note = if is_rest {
-            Note::rest(duration.clone())
-        } else if let Some(p) = pitch.clone() {
-            Note::new(p, duration.clone())
-        } else {
-            Note::rest(duration.clone())
-        };
-        note.dot_count = dot_count;
 
         let ok = if self.palette.insert_mode {
             backend.insert_note_reflow(&insert_addr, note)
@@ -1569,6 +1597,14 @@ impl EditorPage {
 
     fn chord_pitch_for_note(&self, backend: &Backend, addr: &NoteAddr, step: Step) -> Pitch {
         let (_, palette_oct, alter, _, _, _) = self.palette.params();
+        let drum = backend
+            .score()
+            .parts
+            .get(addr.part)
+            .and_then(|part| kit_piece_for_letter(part, step.to_char()));
+        if let Some(pitch) = drum.and_then(|p| kit_note(p, Duration::Quarter).pitches.pop()) {
+            return pitch;
+        }
         let Some(note) = backend.app().note_at(addr) else {
             return Pitch {
                 step,
@@ -1641,6 +1677,50 @@ impl EditorPage {
             }
         }
         ok
+    }
+
+    /// Drum pads shown in place of the piano while the cursor is on a drum staff.
+    fn show_drum_pads(&mut self, ui: &mut egui::Ui, backend: &mut Backend) {
+        let target = self.target_addr_for_insert();
+        let Some(part) = backend.score().parts.get(target.part) else {
+            return;
+        };
+        ui.label(
+            egui::RichText::new(if self.palette.note_input_active {
+                "Drum pads (P): click a pad or press its letter to enter a hit"
+            } else {
+                "Drum pads (P): click to audition (press N to enter notes)"
+            })
+            .small()
+            .color(Theme::muted_text(ui.visuals())),
+        );
+        let mut hit = None;
+        ui.horizontal_wrapped(|ui| {
+            for piece in &part.percussion_instruments {
+                if piece.staff_position.is_none() {
+                    continue;
+                }
+                let name = piece.name.as_deref().unwrap_or("Percussion");
+                let label = match piece.midi_unpitched.and_then(drum_shortcut) {
+                    Some(letter) => format!("{name}  ({letter})"),
+                    None => name.to_string(),
+                };
+                let pad = egui::Button::new(label).min_size(egui::vec2(112.0, 34.0));
+                if ui.add(pad).clicked() {
+                    hit = Some(kit_note(piece, Duration::Quarter));
+                }
+            }
+        });
+        if let Some(mut note) = hit {
+            if self.palette.note_input_active {
+                let (_, _, _, duration, dot_count, _) = self.palette.params();
+                note.duration = duration;
+                note.dot_count = dot_count;
+                self.enter_note(backend, target, note);
+            } else {
+                backend.preview_note(&target, &note);
+            }
+        }
     }
 
     fn show_piano_keyboard(&mut self, ui: &mut egui::Ui, backend: &mut Backend) {
@@ -1738,13 +1818,19 @@ impl EditorPage {
         }
 
         if let Some(midi) = clicked_midi {
-            backend.preview_midi(midi);
+            let target = self.target_addr_for_insert();
+            let key = written_key_fifths(
+                backend.score(),
+                target.part,
+                target.staff,
+                target.measure,
+            );
+            let pitch = Pitch::from_midi(midi, key < 0);
+            let (_, _, _, duration, dot_count, _) = self.palette.params();
             if self.palette.note_input_active {
-                let prefer_flat = backend.score().settings.key_signature.fifths < 0;
-                let pitch = Pitch::from_midi(midi, prefer_flat);
-                let (_, _, _, duration, dot_count, _) = self.palette.params();
-                let target = self.target_addr_for_insert();
                 self.insert_note_and_advance(backend, target, Some(pitch), duration, dot_count, false);
+            } else {
+                backend.preview_note(&target, &Note::new(pitch, duration));
             }
         }
     }
@@ -1974,6 +2060,97 @@ fn collect_all_note_addrs(score: &ruscore_core::Score) -> Vec<NoteAddr> {
 mod tests {
     use super::*;
     use ruscore_core::{deserialize_clipboard_notes, serialize_clipboard_notes};
+
+    #[test]
+    fn drum_letters_clicks_arrows_and_triplets_keep_kit_identity() {
+        let mut backend = Backend::new();
+        backend.new_score();
+        let kit = ruscore_core::instruments::preset("drum-kit").unwrap();
+        assert!(backend.add_instrument(kit, ""));
+        let mut editor = EditorPage::new();
+        editor.entry_cursor = NoteAddr {
+            part: 1,
+            ..default_addr()
+        };
+        for step in [Step::B, Step::G, Step::A, Step::E] {
+            enter_pitch(&mut editor, &mut backend, step);
+        }
+        let keys = |backend: &Backend| -> Vec<Option<u8>> {
+            let part = &backend.score().parts[1];
+            part.staves[0].measures[0].voices[0]
+                .iter()
+                .map(|n| part.percussion_key(n, 0))
+                .collect()
+        };
+        assert_eq!(keys(&backend), [Some(36), Some(42), Some(38), Some(46)]);
+
+        // Up/Down walks the kit, telling closed and open hi-hat apart; undo restores it.
+        let at = |note| NoteAddr {
+            part: 1,
+            note,
+            ..default_addr()
+        };
+        assert!(backend.transpose_notes(&[at(1), at(3)], 1));
+        assert_eq!(keys(&backend), [Some(36), Some(46), Some(38), Some(49)]);
+        backend.undo();
+        assert_eq!(keys(&backend), [Some(36), Some(42), Some(38), Some(46)]);
+
+        assert!(backend.toggle_triplet(&[at(3)]));
+        assert_eq!(keys(&backend)[3], Some(46));
+        let events =
+            ruscore_audio::AudioEngine::compute_events(backend.score(), 1.0, false);
+        let played: Vec<(u8, u8)> = events.iter().map(|e| (e.channel, e.pitch_midi)).collect();
+        assert_eq!(played, [(9, 36), (9, 42), (9, 38), (9, 46)]);
+    }
+
+    #[test]
+    fn instrument_picker_renders_and_drum_pads_enter_hits() {
+        let mut backend = Backend::new();
+        backend.new_score();
+        let kit = ruscore_core::instruments::preset("drum-kit").unwrap();
+        assert!(backend.add_instrument(kit, "My Kit"));
+        assert_eq!(backend.score().parts[1].name, "My Kit");
+        let mut editor = EditorPage::new();
+        editor.palette.note_input_active = true;
+        editor.entry_cursor.part = 1;
+
+        let ctx = egui::Context::default();
+        // Opens every collapsed section, including the instrument picker.
+        ctx.memory_mut(|m| m.set_everything_is_visible(true));
+        let mut frame = |events: Vec<egui::Event>, inspector: bool| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 700.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                if inspector {
+                    editor.inspector.ui(ui, &mut backend);
+                } else {
+                    editor.show_drum_pads(ui, &mut backend);
+                }
+            });
+            output.textures_delta.clear();
+        };
+        frame(vec![], true);
+        frame(vec![], false);
+        let pos = egui::pos2(60.0, 45.0); // first pad: bass drum
+        for pressed in [true, false] {
+            let click = egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            frame(vec![egui::Event::PointerMoved(pos), click], false);
+        }
+        let part = &backend.score().parts[1];
+        let first = &part.staves[0].measures[0].voices[0][0];
+        assert_eq!(part.percussion_key(first, 0), Some(36));
+    }
 
     fn enter_pitch(editor: &mut EditorPage, backend: &mut Backend, step: Step) {
         editor.palette.set_step(step);

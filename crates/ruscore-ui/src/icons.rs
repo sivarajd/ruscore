@@ -18,6 +18,8 @@ pub enum Icon {
     ZoomIn,
     Palettes,
     Properties,
+    MoveUp,
+    MoveDown,
     // Transport
     Rewind,
     Play,
@@ -263,6 +265,18 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                     pos2(c.x - s * 0.18, c.y),
                     pos2(c.x + s * 0.26, c.y - s * 0.28),
                     pos2(c.x + s * 0.26, c.y + s * 0.28),
+                ],
+                color,
+                Stroke::NONE,
+            ));
+        }
+        Icon::MoveUp | Icon::MoveDown => {
+            let dir = if icon == Icon::MoveUp { -1.0 } else { 1.0 };
+            painter.add(Shape::convex_polygon(
+                vec![
+                    pos2(c.x - s * 0.34, c.y - s * 0.20 * dir),
+                    pos2(c.x + s * 0.34, c.y - s * 0.20 * dir),
+                    pos2(c.x, c.y + s * 0.26 * dir),
                 ],
                 color,
                 Stroke::NONE,

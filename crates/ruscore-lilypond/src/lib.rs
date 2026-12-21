@@ -1,10 +1,13 @@
-use ruscore_core::Score;
+use ruscore_core::percussion::{is_kit_part, is_percussion_staff};
+use ruscore_core::{page_title, written_score, KeySignature, Part, Pitch, Score, Staff};
 
 /// Convert a score to LilyPond `.ly` text.
 ///
 /// Produces valid LilyPond absolute-pitch source that can be compiled by
 /// GNU LilyPond to PDF, PS, SVG, PNG, or MIDI output.
 pub fn to_ly(score: &Score) -> String {
+    let written = written_score(score);
+    let score = written.as_ref();
     let mut out = String::new();
     out.push_str("\\version \"2.26.0\"\n\n");
     out.push_str("\\paper {\n");
@@ -18,20 +21,24 @@ pub fn to_ly(score: &Score) -> String {
 
     out.push_str("\\header {\n");
     out.push_str("  tagline = ##f\n");
-    out.push_str(&format!(
-        "  title = \"{}\"\n",
-        escape_ly(&score.metadata.title)
-    ));
-    out.push_str(&format!(
-        "  composer = \"{}\"\n",
-        escape_ly(&score.metadata.composer)
-    ));
+    let meta = &score.metadata;
+    for (field, value) in [
+        ("title", page_title(meta)),
+        ("subtitle", meta.display_subtitle()),
+        ("composer", &meta.composer),
+        ("poet", &meta.lyricist),
+        ("copyright", &meta.copyright),
+    ] {
+        // Title and composer are always present so the file is easy to complete by hand.
+        if !value.trim().is_empty() || matches!(field, "title" | "composer") {
+            out.push_str(&format!("  {field} = \"{}\"\n", escape_ly(value.trim())));
+        }
+    }
     out.push_str("}\n\n");
 
     out.push_str("\\score {\n  <<\n");
 
     let ts = &score.settings.time_signature;
-    let ks = &score.settings.key_signature;
     let tempo_bpm = score.settings.tempo_bpm;
 
     for (i, part) in score.parts.iter().enumerate() {
@@ -48,10 +55,12 @@ pub fn to_ly(score: &Score) -> String {
 
         for (s_idx, staff) in part.staves.iter().enumerate() {
             let indent = if multi_staff { "      " } else { "    " };
+            let drums = is_kit_part(part);
+            let context = if drums { "DrumStaff" } else { "Staff" };
             if multi_staff {
-                out.push_str(&format!("{indent}\\new Staff {{\n"));
+                out.push_str(&format!("{indent}\\new {context} {{\n"));
             } else {
-                out.push_str(&format!("{indent}\\new Staff \\with {{\n"));
+                out.push_str(&format!("{indent}\\new {context} \\with {{\n"));
                 out.push_str(&format!(
                     "{indent}  instrumentName = \"{}\"\n",
                     escape_ly(&part.name)
@@ -59,16 +68,26 @@ pub fn to_ly(score: &Score) -> String {
                 out.push_str(&format!("{indent}}} {{\n"));
             }
 
-            out.push_str(&format!("{indent}  \\clef {}\n", clef_to_ly(&staff.clef)));
-            out.push_str(&format!(
-                "{indent}  \\key {} \\{}\n",
-                key_tonic_to_ly(ks.fifths, &ks.mode),
-                if ks.mode.eq_ignore_ascii_case("minor") {
-                    "minor"
-                } else {
-                    "major"
+            if drums {
+                out.push_str(&format!("{indent}  \\drummode {{\n"));
+            } else {
+                out.push_str(&format!("{indent}  \\clef {}\n", clef_to_ly(&staff.clef)));
+            }
+            if !is_percussion_staff(part, staff) {
+                let ks = opening_key(score, staff);
+                out.push_str(&format!(
+                    "{indent}  \\key {} \\{}\n",
+                    key_tonic_to_ly(ks.fifths, &ks.mode),
+                    if ks.mode.eq_ignore_ascii_case("minor") {
+                        "minor"
+                    } else {
+                        "major"
+                    }
+                ));
+                if let Some(pitch) = transposition_to_ly(staff.transpose_semitones) {
+                    out.push_str(&format!("{indent}  \\transposition {pitch}\n"));
                 }
-            ));
+            }
             out.push_str(&format!(
                 "{indent}  \\time {}/{}\n",
                 ts.numerator, ts.denominator
@@ -77,6 +96,17 @@ pub fn to_ly(score: &Score) -> String {
                 out.push_str(&format!("{indent}  \\tempo 4 = {tempo_bpm}\n"));
             }
 
+            if let Some(length) = pickup_to_ly(score, staff) {
+                out.push_str(&format!("{indent}  \\partial {length}\n"));
+            }
+
+            let note_to_ly = |note: &ruscore_core::Note| {
+                if drums {
+                    drum_note_to_ly(part, note)
+                } else {
+                    note_to_ly(note)
+                }
+            };
             for measure in &staff.measures {
                 let non_empty_voices: Vec<&Vec<ruscore_core::Note>> =
                     measure.voices.iter().filter(|v| !v.is_empty()).collect();
@@ -100,6 +130,9 @@ pub fn to_ly(score: &Score) -> String {
                 }
             }
 
+            if drums {
+                out.push_str(&format!("{indent}  }}\n"));
+            }
             out.push_str(&format!("{indent}}}\n"));
         }
 
@@ -254,6 +287,13 @@ fn clef_to_ly(clef: &ruscore_core::Clef) -> &'static str {
         ruscore_core::Clef::Alto => "alto",
         ruscore_core::Clef::Tenor => "tenor",
         ruscore_core::Clef::Percussion => "percussion",
+        ruscore_core::Clef::Treble8vb => "\"treble_8\"",
+        ruscore_core::Clef::Treble8va => "\"treble^8\"",
+        ruscore_core::Clef::Bass8vb => "\"bass_8\"",
+        ruscore_core::Clef::Bass8va => "\"bass^8\"",
+        ruscore_core::Clef::Soprano => "soprano",
+        ruscore_core::Clef::MezzoSoprano => "mezzosoprano",
+        ruscore_core::Clef::Baritone => "baritone",
         _ => "treble",
     }
 }
@@ -298,6 +338,92 @@ fn key_tonic_to_ly(fifths: i8, mode: &str) -> &'static str {
             7 => "cis",
             _ => "c",
         }
+    }
+}
+
+/// Key printed at the start of `staff` (`written_score` has already filled transposed keys in).
+fn opening_key<'a>(score: &'a Score, staff: &'a Staff) -> &'a KeySignature {
+    staff
+        .measures
+        .first()
+        .and_then(|m| m.key_sig.as_ref())
+        .unwrap_or(&score.settings.key_signature)
+}
+
+/// Sounding pitch of a written middle C, as LilyPond's `\transposition` expects.
+fn transposition_to_ly(semitones: i8) -> Option<String> {
+    if semitones == 0 {
+        return None;
+    }
+    let sounding = (60 + i16::from(semitones)).clamp(0, 127) as u8;
+    Some(pitch_to_ly(&Pitch::from_midi(sounding, true)))
+}
+
+/// Length of a pickup bar for `\partial`, or `None` when the first bar is full.
+fn pickup_to_ly(score: &Score, staff: &Staff) -> Option<String> {
+    let meter = staff.meter_at(0, &score.settings.time_signature);
+    let beats = staff.measures.first()?.duration_beats(meter);
+    if beats >= meter.total_beats() - 1e-6 {
+        return None;
+    }
+    let units = (beats * 16.0).round() as u32; // 64th notes
+    if units == 0 {
+        return None;
+    }
+    // Largest plain note value dividing the length: 1 beat -> `4`, 3 beats -> `4*3`.
+    let value = 1 << units.trailing_zeros().min(6);
+    let (denominator, count) = (64 / value, units / value);
+    Some(if count == 1 {
+        denominator.to_string()
+    } else {
+        format!("{denominator}*{count}")
+    })
+}
+
+fn drum_note_to_ly(part: &Part, note: &ruscore_core::Note) -> String {
+    let dur = duration_to_ly(&note.duration);
+    let dots = ".".repeat(note.dot_count as usize);
+    if note.is_rest {
+        return format!("r{dur}{dots}");
+    }
+    let names: Vec<&str> = (0..note.pitches.len())
+        .map(|i| part.percussion_key(note, i).map_or("sn", drum_name))
+        .collect();
+    let tie = if note.tie_start { "~" } else { "" };
+    if let [name] = names[..] {
+        format!("{name}{dur}{dots}{tie}")
+    } else {
+        format!("<{}>{dur}{dots}{tie}", names.join(" "))
+    }
+}
+
+/// LilyPond drum name for a General MIDI percussion key.
+fn drum_name(key: u8) -> &'static str {
+    match key {
+        35 => "bda",
+        36 => "bd",
+        37 => "ss",
+        39 => "hc",
+        40 => "sne",
+        41 => "tomfl",
+        42 => "hhc",
+        43 => "tomfh",
+        44 => "hhp",
+        45 => "toml",
+        46 => "hho",
+        47 => "tomml",
+        48 => "tommh",
+        49 => "cymca",
+        50 => "tomh",
+        51 => "cymra",
+        52 => "cymch",
+        53 => "rb",
+        54 => "tamb",
+        55 => "cyms",
+        56 => "cb",
+        57 => "cymcb",
+        59 => "cymrb",
+        _ => "sn",
     }
 }
 
@@ -397,6 +523,80 @@ mod tests {
         assert!(ly.contains("\\time 4/4"));
         assert!(ly.contains("\\key c \\major"));
         assert!(ly.contains("\\tempo 4 = 120"));
+    }
+
+    #[test]
+    fn pickup_bar_and_credits_are_written() {
+        let mut score = Score::new("Waltz", 120, 3, 4, 0, 2);
+        assert!(!to_ly(&score).contains("\\partial"));
+        for (beats, expected) in [(1.0, "4"), (2.0, "2"), (1.5, "8*3"), (0.5, "8"), (0.25, "16")] {
+            score.parts[0].staves[0].measures[0].actual_length =
+                ruscore_core::MeasureLength::from_beats(beats);
+            let ly = to_ly(&score);
+            assert!(ly.contains(&format!("\\partial {expected}\n")), "{ly}");
+        }
+
+        assert!(!to_ly(&score).contains("poet"));
+        score.metadata.print_subtitle = "for \"two\"".into();
+        score.metadata.lyricist = "A. Poet".into();
+        score.metadata.copyright = "Public domain".into();
+        let ly = to_ly(&score);
+        assert!(ly.contains("subtitle = \"for \\\"two\\\"\""), "{ly}");
+        assert!(ly.contains("poet = \"A. Poet\""));
+        assert!(ly.contains("copyright = \"Public domain\""));
+    }
+
+    fn band_score() -> Score {
+        use ruscore_core::instruments::{add_instrument_command, preset};
+        use ruscore_core::percussion::{kit_note, kit_piece_for_letter};
+        let mut app = ruscore_core::AppScore::new_with_score(Score::new("Band", 120, 4, 4, 0, 1));
+        for id in ["clarinet-bb", "alto-sax", "tenor", "drum-kit"] {
+            let cmd = add_instrument_command(app.score(), preset(id).unwrap());
+            app.apply(cmd).unwrap();
+        }
+        let mut score = app.score().clone();
+        let drums = &score.parts[4];
+        let hit = |letter| kit_note(kit_piece_for_letter(drums, letter).unwrap(), Duration::Half);
+        let (hats, kick, snare) = (hit('G'), hit('B'), hit('A'));
+        let bar = &mut score.parts[4].staves[0].measures[0];
+        bar.voices[0] = vec![hats.clone(), hats];
+        bar.voices[1] = vec![kick, snare];
+        score
+    }
+
+    #[test]
+    fn transposing_and_drum_staves_are_written() {
+        let ly = to_ly(&band_score());
+        assert!(ly.contains("\\key d \\major"), "{ly}");
+        assert!(ly.contains("\\transposition bes\n"), "{ly}");
+        assert!(ly.contains("\\key a \\major"), "{ly}");
+        assert!(ly.contains("\\transposition ees\n"), "{ly}");
+        assert!(ly.contains("\\clef \"treble_8\""), "{ly}");
+        assert!(ly.contains("\\new DrumStaff"), "{ly}");
+        assert!(ly.contains("{ hhc2 hhc2 } \\\\ { bd2 sn2 }"), "{ly}");
+    }
+
+    /// Compiles the generated source with a real LilyPond:
+    /// `LILYPOND=<path> cargo test -p ruscore-lilypond -- --ignored`
+    #[test]
+    #[ignore = "needs a LilyPond install"]
+    fn lilypond_accepts_pickup_band_score() {
+        let mut score = band_score();
+        for part in &mut score.parts {
+            let first = &mut part.staves[0].measures[0];
+            first.actual_length = ruscore_core::MeasureLength::from_beats(2.0);
+            first.voices = Default::default();
+            first.voices[0] = vec![Note::rest(Duration::Half)];
+        }
+        let out = std::env::temp_dir().join(format!("ruscore_ly_{}/band.pdf", std::process::id()));
+        let bin = std::env::var_os("LILYPOND").map(std::path::PathBuf::from);
+        for score in [score, band_score()] {
+            let pdf =
+                render_with_lilypond_at(&to_ly(&score), &out, LilypondFormat::Pdf, bin.as_deref())
+                    .unwrap();
+            assert!(pdf.exists());
+        }
+        let _ = std::fs::remove_dir_all(out.parent().unwrap());
     }
 
     #[test]

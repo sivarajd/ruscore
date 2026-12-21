@@ -2,8 +2,15 @@ pub use acorde_core::*;
 
 mod commands;
 pub mod editing;
+pub mod instruments;
+pub mod percussion;
+pub mod setup;
+pub mod written;
 use commands::*;
 pub use editing::SelectionFilter;
+pub use written::{
+    engraved_score, normalize_loaded_score, page_title, written_key_fifths, written_score,
+};
 
 /// Application-level wrapper around the score engine.
 ///
@@ -826,6 +833,7 @@ impl AppScore {
         if note.dynamic.is_some() {
             commands.push(build_set_dynamic_cmd(addr, note.dynamic)?);
         }
+        commands.extend(build_identity_cmds(addr, note.is_unpitched, note.instrument_id, note.note_head)?);
         self.engine.apply(Command::Batch(BatchCmd {
             commands,
             label: Some("Remove Chord Pitch".to_string()),
@@ -855,13 +863,18 @@ impl AppScore {
                 "cannot add interval to a rest".into(),
             ));
         }
+        if note.is_unpitched {
+            return Err(acorde_core::Error::InvalidCommand(
+                "drum notes have no intervals".into(),
+            ));
+        }
         let top = note
             .pitches
             .iter()
             .max_by_key(|p| p.to_midi())
             .unwrap()
             .clone();
-        let fifths = self.engine.score.settings.key_signature.fifths;
+        let fifths = written_key_fifths(self.score(), addr.part, addr.staff, addr.measure);
         let next = step_diatonic_with_key(&top, diatonic_steps, fifths);
         let cmd = build_add_pitch_cmd(addr, next)?;
         self.engine.apply(cmd)
@@ -1025,7 +1038,11 @@ impl AppScore {
             return Err(acorde_core::Error::InvalidCommand("cannot transpose a rest".into()));
         }
 
-        let prefer_flat = self.engine.score.settings.key_signature.fifths < 0;
+        if note.is_unpitched {
+            return self.transpose_notes(std::slice::from_ref(addr), semitones);
+        }
+        let prefer_flat =
+            written_key_fifths(self.score(), addr.part, addr.staff, addr.measure) < 0;
         let new_pitches: Vec<Pitch> = note
             .pitches
             .iter()
@@ -1070,6 +1087,7 @@ impl AppScore {
         if note.dynamic.is_some() {
             commands.push(build_set_dynamic_cmd(addr, note.dynamic)?);
         }
+        commands.extend(build_identity_cmds(addr, note.is_unpitched, note.instrument_id, note.note_head)?);
 
         self.engine.apply(Command::Batch(BatchCmd {
             commands,
@@ -1099,7 +1117,11 @@ impl AppScore {
             ));
         }
 
-        let prefer_flat = self.engine.score.settings.key_signature.fifths < 0;
+        if note.is_unpitched {
+            return self.transpose_notes(std::slice::from_ref(addr), semitones);
+        }
+        let prefer_flat =
+            written_key_fifths(self.score(), addr.part, addr.staff, addr.measure) < 0;
         let mut new_pitches = note.pitches.clone();
         let mut changed = false;
         for &pi in pitch_indices {
@@ -1151,6 +1173,7 @@ impl AppScore {
         if note.dynamic.is_some() {
             commands.push(build_set_dynamic_cmd(addr, note.dynamic)?);
         }
+        commands.extend(build_identity_cmds(addr, note.is_unpitched, note.instrument_id, note.note_head)?);
 
         self.engine.apply(Command::Batch(BatchCmd {
             commands,
@@ -1177,7 +1200,6 @@ impl AppScore {
             return Err(acorde_core::Error::InvalidCommand("semitones must be non-zero".into()));
         }
         let sorted = dedup_sorted_desc(addrs);
-        let prefer_flat = self.engine.score.settings.key_signature.fifths < 0;
         let mut commands = Vec::new();
 
         for addr in sorted {
@@ -1187,6 +1209,12 @@ impl AppScore {
             if note.is_rest || note.pitches.is_empty() {
                 continue;
             }
+            if note.is_unpitched {
+                commands.extend(self.step_kit_note_commands(&addr, &note, semitones > 0)?);
+                continue;
+            }
+            let prefer_flat =
+                written_key_fifths(self.score(), addr.part, addr.staff, addr.measure) < 0;
             let new_pitches: Vec<Pitch> = note
                 .pitches
                 .iter()
@@ -1229,6 +1257,7 @@ impl AppScore {
             if note.dynamic.is_some() {
                 commands.push(build_set_dynamic_cmd(&addr, note.dynamic)?);
             }
+            commands.extend(build_identity_cmds(&addr, note.is_unpitched, note.instrument_id, note.note_head)?);
         }
 
         if commands.is_empty() {
@@ -1243,6 +1272,60 @@ impl AppScore {
 
     /// Delete multiple selected notes as a single atomic undoable batch.
     /// Replaces pitched notes with same-duration rests in-place (MuseScore behavior).
+    /// Commands moving a drum note to the next kit piece up or down the staff.
+    fn step_kit_note_commands(
+        &self,
+        addr: &NoteAddr,
+        note: &Note,
+        up: bool,
+    ) -> Result<Vec<Command>, acorde_core::Error> {
+        let Some(moved) = self
+            .score()
+            .parts
+            .get(addr.part)
+            .and_then(|part| percussion::step_kit_note(part, note, up))
+        else {
+            return Ok(Vec::new());
+        };
+        let mut commands = vec![build_delete_note_cmd(
+            note.id.clone(),
+            addr.part,
+            addr.staff,
+            addr.measure,
+            addr.voice,
+        )?];
+        let mut add_cmd = AddNoteCmd::default();
+        add_cmd.part_index = addr.part;
+        add_cmd.staff_index = addr.staff;
+        add_cmd.measure_index = addr.measure;
+        add_cmd.voice = addr.voice;
+        add_cmd.position = addr.note;
+        add_cmd.pitch = moved.pitches.first().cloned();
+        add_cmd.duration = moved.duration;
+        add_cmd.dot_count = moved.dot_count;
+        add_cmd.tuplet = moved.tuplet;
+        commands.push(Command::AddNote(add_cmd));
+        for extra in moved.pitches.into_iter().skip(1) {
+            commands.push(build_add_pitch_cmd(addr, extra)?);
+        }
+        if moved.tie_start {
+            commands.push(build_toggle_tie_cmd(addr)?);
+        }
+        for art in moved.articulations {
+            commands.push(build_toggle_articulation_cmd(addr, art)?);
+        }
+        if moved.dynamic.is_some() {
+            commands.push(build_set_dynamic_cmd(addr, moved.dynamic)?);
+        }
+        commands.extend(build_identity_cmds(
+            addr,
+            true,
+            moved.instrument_id,
+            moved.note_head,
+        )?);
+        Ok(commands)
+    }
+
     pub fn delete_notes(&mut self, addrs: &[NoteAddr]) -> Result<ChangeHint, acorde_core::Error> {
         let sorted = dedup_sorted_desc(addrs);
         // Group deleted note indices by (part, staff, measure, voice) in deterministic order.
@@ -1609,6 +1692,15 @@ impl AppScore {
                     Err(e) => return Some(Err(e)),
                 }
             }
+            match build_identity_cmds(
+                &insert_addr,
+                k.is_unpitched,
+                k.instrument_id.clone(),
+                k.note_head.clone(),
+            ) {
+                Ok(c) => commands.extend(c),
+                Err(e) => return Some(Err(e)),
+            }
         }
 
         Some(self.engine.apply(Command::Batch(BatchCmd {
@@ -1670,6 +1762,12 @@ impl AppScore {
             if existing.dynamic.is_some() {
                 commands.push(build_set_dynamic_cmd(addr, existing.dynamic)?);
             }
+            commands.extend(build_identity_cmds(
+                addr,
+                existing.is_unpitched,
+                existing.instrument_id.clone(),
+                existing.note_head.clone(),
+            )?);
         }
 
         // Slots 1 & 2: triplet rests of `sub_dur`.
@@ -1995,6 +2093,12 @@ impl AppScore {
                     if note.dynamic.is_some() {
                         commands.push(build_set_dynamic_cmd(&target_addr, note.dynamic)?);
                     }
+                    commands.extend(build_identity_cmds(
+                        &target_addr,
+                        note.is_unpitched,
+                        note.instrument_id.clone(),
+                        note.note_head.clone(),
+                    )?);
                 }
             }
         }

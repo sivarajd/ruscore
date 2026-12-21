@@ -93,6 +93,9 @@ pub fn export_score_pdf_with_bars(
     };
     use std::collections::HashMap;
 
+    let engraved = ruscore_core::engraved_score(score);
+    let score = engraved.as_ref();
+
     const A4_W: f32 = 595.28;
     const A4_H: f32 = 841.89;
     const MARGIN_X: f32 = 36.0;
@@ -110,6 +113,7 @@ pub fn export_score_pdf_with_bars(
         },
     );
     let svg = render_svg_with_layout_config(score, &layout, &config)?;
+    let (svg, _) = add_part_names(&svg, score);
     let opts = pdf_usvg_options();
     let tree = svg2pdf::usvg::Tree::from_str(&svg, &opts)?;
     let svg_size = tree.size();
@@ -133,8 +137,9 @@ pub fn export_score_pdf_with_bars(
     let meta = &score.metadata;
     {
         let mut info = pdf.document_info(info_id);
-        if !meta.title.trim().is_empty() {
-            info.title(TextStr(meta.title.trim()));
+        let title = ruscore_core::page_title(meta);
+        if !title.is_empty() {
+            info.title(TextStr(title));
         }
         if !meta.composer.trim().is_empty() {
             info.author(TextStr(meta.composer.trim()));
@@ -147,21 +152,14 @@ pub fn export_score_pdf_with_bars(
     }
 
     // Build optional Page 1 vector metadata header (supports full Unicode / Indic shaping).
-    let has_header = !meta.title.trim().is_empty()
-        || !meta.print_subtitle.trim().is_empty()
-        || !meta.composer.trim().is_empty()
-        || !meta.lyricist.trim().is_empty();
-    let header_h = if has_header { 68.0_f32 } else { 0.0_f32 };
-    let copyright_h = if !meta.copyright.trim().is_empty() {
-        16.0_f32
-    } else {
-        0.0_f32
-    };
+    let header_h = title_block_height(meta);
+    let has_header = header_h > 0.0;
+    let copyright_h = copyright_height(meta);
     let page1_print_h = (print_h - header_h - copyright_h).max(120.0);
     let first_page_svg_h = page1_print_h / scale;
 
     let header_xobj_id = if has_header {
-        let header_svg = build_pdf_header_svg(meta, print_w, header_h);
+        let header_svg = wrap_svg(&title_block_elements(meta, print_w), print_w, header_h);
         let header_tree = svg2pdf::usvg::Tree::from_str(&header_svg, &opts)?;
         let (chunk, x_ref) =
             svg2pdf::to_chunk(&header_tree, svg2pdf::ConversionOptions::default())
@@ -176,7 +174,7 @@ pub fn export_score_pdf_with_bars(
     };
 
     let copyright_xobj_id = if copyright_h > 0.0 {
-        let c_svg = build_pdf_copyright_svg(&meta.copyright, print_w, copyright_h);
+        let c_svg = wrap_svg(&copyright_element(meta, print_w), print_w, copyright_h);
         let c_tree = svg2pdf::usvg::Tree::from_str(&c_svg, &opts)?;
         let (chunk, x_ref) = svg2pdf::to_chunk(&c_tree, svg2pdf::ConversionOptions::default())
             .map_err(|e| format!("PDF copyright conversion failed: {e}"))?;
@@ -292,51 +290,228 @@ fn escape_xml_text(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-fn build_pdf_header_svg(meta: &ruscore_core::ScoreMetadata, w: f32, h: f32) -> String {
-    let mut svg = format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w:.2}" height="{h:.2}" viewBox="0 0 {w:.2} {h:.2}">"#
-    );
-    let cx = w * 0.5;
-    if !meta.title.trim().is_empty() {
-        let ff = ruscore_render::unicode_font_family_for(&meta.title).unwrap_or("serif");
-        svg.push_str(&format!(
-            r#"<text x="{cx:.2}" y="22" text-anchor="middle" font-family="{ff}" font-size="20" font-weight="bold" fill="black">{}</text>"#,
-            escape_xml_text(meta.title.trim())
-        ));
+/// Height of the title block in points, or 0 when there is nothing to print.
+fn title_block_height(meta: &ruscore_core::ScoreMetadata) -> f32 {
+    let blank = ruscore_core::page_title(meta).is_empty()
+        && [meta.display_subtitle(), &meta.composer, &meta.lyricist]
+            .iter()
+            .all(|t| t.trim().is_empty());
+    if blank {
+        0.0
+    } else {
+        68.0
     }
-    if !meta.print_subtitle.trim().is_empty() {
-        let ff = ruscore_render::unicode_font_family_for(&meta.print_subtitle).unwrap_or("serif");
-        svg.push_str(&format!(
-            r##"<text x="{cx:.2}" y="38" text-anchor="middle" font-family="{ff}" font-size="11.5" fill="#333333">{}</text>"##,
-            escape_xml_text(meta.print_subtitle.trim())
-        ));
-    }
-    if !meta.lyricist.trim().is_empty() {
-        let ff = ruscore_render::unicode_font_family_for(&meta.lyricist).unwrap_or("serif");
-        svg.push_str(&format!(
-            r##"<text x="0" y="58" text-anchor="start" font-family="{ff}" font-size="10.5" fill="#222222">{}</text>"##,
-            escape_xml_text(meta.lyricist.trim())
-        ));
-    }
-    if !meta.composer.trim().is_empty() {
-        let ff = ruscore_render::unicode_font_family_for(&meta.composer).unwrap_or("serif");
-        svg.push_str(&format!(
-            r##"<text x="{w:.2}" y="58" text-anchor="end" font-family="{ff}" font-size="10.5" fill="#222222">{}</text>"##,
-            escape_xml_text(meta.composer.trim())
-        ));
-    }
-    svg.push_str("</svg>");
-    ruscore_render::apply_unicode_text_fonts(&svg)
 }
 
-fn build_pdf_copyright_svg(copyright: &str, w: f32, h: f32) -> String {
-    let ff = ruscore_render::unicode_font_family_for(copyright).unwrap_or("serif");
-    let raw = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w:.2}" height="{h:.2}" viewBox="0 0 {w:.2} {h:.2}"><text x="{cx:.2}" y="11" text-anchor="middle" font-family="{ff}" font-size="8.5" fill="#444444">{}</text></svg>"##,
-        escape_xml_text(copyright.trim()),
-        cx = w * 0.5
+/// Height of the copyright line in points, or 0 without one.
+fn copyright_height(meta: &ruscore_core::ScoreMetadata) -> f32 {
+    if meta.copyright.trim().is_empty() {
+        0.0
+    } else {
+        16.0
+    }
+}
+
+fn text_element(text: &str, x: f32, y: f32, anchor: &str, size: f32, style: &str) -> String {
+    if text.trim().is_empty() {
+        return String::new();
+    }
+    let family = ruscore_render::unicode_font_family_for(text).unwrap_or("serif");
+    format!(
+        r#"<text x="{x:.2}" y="{y}" text-anchor="{anchor}" font-family="{family}" font-size="{size}" {style}>{}</text>"#,
+        escape_xml_text(text.trim())
+    )
+}
+
+/// Title, subtitle, and credits laid out for a page `w` points wide.
+fn title_block_elements(meta: &ruscore_core::ScoreMetadata, w: f32) -> String {
+    let cx = w * 0.5;
+    let credit = "fill=\"#222222\"";
+    [
+        text_element(
+            ruscore_core::page_title(meta),
+            cx,
+            22.0,
+            "middle",
+            20.0,
+            "font-weight=\"bold\" fill=\"black\"",
+        ),
+        text_element(meta.display_subtitle(), cx, 38.0, "middle", 11.5, "fill=\"#333333\""),
+        text_element(&meta.lyricist, 0.0, 58.0, "start", 10.5, credit),
+        text_element(&meta.composer, w, 58.0, "end", 10.5, credit),
+    ]
+    .concat()
+}
+
+fn copyright_element(meta: &ruscore_core::ScoreMetadata, w: f32) -> String {
+    text_element(&meta.copyright, w * 0.5, 11.0, "middle", 8.5, "fill=\"#444444\"")
+}
+
+fn wrap_svg(body: &str, w: f32, h: f32) -> String {
+    ruscore_render::apply_unicode_text_fonts(&format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w:.2}" height="{h:.2}" viewBox="0 0 {w:.2} {h:.2}">{body}</svg>"#
+    ))
+}
+
+/// A rendered score with its title block above and copyright line below.
+pub struct TitledPage {
+    pub svg: String,
+    /// Distance from the top of the page to the top of the music.
+    pub music_top: f32,
+    pub height: f32,
+}
+
+/// Add the title, credits, and copyright of the PDF's first page to an on-screen score SVG.
+pub fn add_title_block(
+    svg: &str,
+    width: f32,
+    height: f32,
+    meta: &ruscore_core::ScoreMetadata,
+) -> TitledPage {
+    /// Printable width of an A4 page, so screen and PDF proportions match.
+    const PAGE_W: f32 = 523.28;
+    let scale = width / PAGE_W;
+    // Keep credits clear of the page edge; the PDF has real margins for this.
+    let inset = 12.0;
+    let music_top = title_block_height(meta) * scale;
+    let total = height + music_top + copyright_height(meta) * scale;
+    let extra = ruscore_render::apply_unicode_text_fonts(&format!(
+        r#"<g transform="translate({x:.2} {top:.2}) scale({scale:.4})">{title}</g><g transform="translate({x:.2} {height:.2}) scale({scale:.4})">{copyright}</g>"#,
+        x = inset * scale,
+        top = -music_top,
+        title = title_block_elements(meta, PAGE_W - 2.0 * inset),
+        copyright = copyright_element(meta, PAGE_W - 2.0 * inset),
+    ));
+    let mut page = slice_svg_viewbox(svg, width, -music_top, total);
+    if let Some(end) = page.rfind("</svg>") {
+        page.insert_str(end, &extra);
+    }
+    TitledPage {
+        svg: page,
+        music_top,
+        height: total,
+    }
+}
+
+/// Print instrument names left of the staves: full names on the first system, abbreviations
+/// on the others. Returns the new SVG and how far the music moved right, which is 0 for a
+/// single instrument.
+pub fn add_part_names(svg: &str, score: &ruscore_core::Score) -> (String, f32) {
+    const STAFF: &str = r#"<g class="acorde-staff">"#;
+    const SIZE: f32 = 14.0;
+    const LINE: f32 = 15.0;
+    /// Clear space between a name and the braces, which start at the old left edge.
+    const GAP: f32 = 4.0;
+
+    let staff_parts: Vec<usize> = score
+        .parts
+        .iter()
+        .enumerate()
+        .flat_map(|(p, part)| {
+            let shown = part.staves.iter().filter(|s| s.presentation.visible);
+            shown.map(move |_| p)
+        })
+        .collect();
+    // Vertical extent of every drawn staff, system by system.
+    let spans: Vec<(f32, f32)> = svg
+        .split(STAFF)
+        .skip(1)
+        .filter_map(|staff| {
+            let lines = &staff[..staff.find("</g>")?];
+            let ys = lines.split("y1=\"").skip(1);
+            let ys: Vec<f32> = ys.filter_map(|y| y.split('"').next()?.parse().ok()).collect();
+            let low = ys.iter().copied().fold(f32::INFINITY, f32::min);
+            let high = ys.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            low.is_finite().then_some((low, high))
+        })
+        .collect();
+    let (Some(root), Some(end)) = (svg.find("<svg"), svg.rfind("</svg>")) else {
+        return (svg.to_string(), 0.0);
+    };
+    let Some(open) = svg[root..].find('>').map(|i| root + i + 1) else {
+        return (svg.to_string(), 0.0);
+    };
+    if score.parts.len() < 2 || staff_parts.is_empty() || !spans.len().is_multiple_of(staff_parts.len()) {
+        return (svg.to_string(), 0.0);
+    }
+
+    let mut labels: Vec<(Vec<String>, f32)> = Vec::new();
+    for (system, staves) in spans.chunks(staff_parts.len()).enumerate() {
+        for (p, part) in score.parts.iter().enumerate() {
+            let own = || {
+                let pairs = staves.iter().zip(&staff_parts);
+                pairs.filter(|(_, owner)| **owner == p).map(|(span, _)| *span)
+            };
+            let (Some((top, _)), Some((_, bottom))) = (own().next(), own().next_back()) else {
+                continue;
+            };
+            let (name, hidden) = if system == 0 {
+                (&part.name, part.name_hidden)
+            } else {
+                (&part.short_name, part.short_name_hidden)
+            };
+            if !hidden && !name.trim().is_empty() {
+                labels.push((wrap_name(name.trim()), (top + bottom) / 2.0));
+            }
+        }
+    }
+    let widest = labels
+        .iter()
+        .flat_map(|(lines, _)| lines)
+        .map(|line| line.chars().count())
+        .max()
+        .unwrap_or(0);
+    if widest == 0 {
+        return (svg.to_string(), 0.0);
+    }
+    let shift = widest as f32 * SIZE * 0.52 + 2.0 * GAP;
+
+    let mut names = String::new();
+    for (lines, middle) in &labels {
+        let first = middle + SIZE * 0.33 - (lines.len() - 1) as f32 * LINE / 2.0;
+        for (i, line) in lines.iter().enumerate() {
+            let y = first + i as f32 * LINE;
+            names.push_str(&text_element(line, shift - GAP, y, "end", SIZE, "fill=\"black\""));
+        }
+    }
+    let size = |attr: &str| -> Option<f32> {
+        let tag = &svg[root..open];
+        let value = tag.split(&format!(" {attr}=\"")).nth(1)?;
+        value.split('"').next()?.parse().ok()
+    };
+    let (Some(width), Some(height)) = (size("width"), size("height")) else {
+        return (svg.to_string(), 0.0);
+    };
+    let page = format!(
+        r#"{}<g transform="translate({shift:.2} 0)">{}</g>{}</svg>"#,
+        &svg[..open],
+        without_engine_labels(&svg[open..end]),
+        ruscore_render::apply_unicode_text_fonts(&names),
     );
-    ruscore_render::apply_unicode_text_fonts(&raw)
+    (slice_svg_viewbox(&page, width + shift, 0.0, height), shift)
+}
+
+/// Split a long name into two lines at the space nearest its middle.
+fn wrap_name(name: &str) -> Vec<String> {
+    let count = name.chars().count();
+    let middle = name.len() / 2;
+    match name.match_indices(' ').map(|(i, _)| i).min_by_key(|i| i.abs_diff(middle)) {
+        Some(i) if count > 12 => vec![name[..i].to_string(), name[i + 1..].to_string()],
+        _ => vec![name.to_string()],
+    }
+}
+
+/// Drop the tiny part label the renderer prints beside brackets; full names replace it.
+fn without_engine_labels(body: &str) -> String {
+    const LABEL: &str = r#"<text class="acorde-part-label""#;
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body;
+    while let Some(start) = rest.find(LABEL) {
+        out.push_str(&rest[..start]);
+        rest = rest[start..].split_once("</text>").map_or("", |(_, after)| after);
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Rewrite the root `<svg>` tag's `width`, `height`, and `viewBox` to select a vertical page slice.
@@ -355,6 +530,12 @@ fn slice_svg_viewbox(svg: &str, width: f32, y0: f32, height: f32) -> String {
     ));
     let _ = open_tag;
     format!("{}{}{}", &svg[..start], new_tag, &svg[end..])
+}
+
+/// `text` with flat and sharp signs the interface font can show. Its own font has neither, so
+/// they would appear as empty boxes; the music font added as its fallback has both.
+pub fn ui_text(text: &str) -> String {
+    text.replace('♭', smufl::FLAT).replace('♯', smufl::SHARP)
 }
 
 /// Returns an `egui::FontId` for rendering SMuFL music glyphs at `size` pt.
@@ -627,5 +808,64 @@ mod tests {
             svg.contains(r#"<path class="acorde-lyric""#) || svg.contains("Nirmala UI"),
             "expected Indic lyric shaped to vector path or using Indic-capable font-family"
         );
+    }
+
+    #[test]
+    fn part_names_are_printed_beside_scores_with_several_instruments() {
+        use ruscore_core::setup::{ScoreSetup, TEMPLATES};
+        let config = default_sheet_config();
+        let render = |score: &Score| {
+            let layout = compute_layout_for_score(score, &LayoutConfig::default());
+            render_svg_with_layout_config(score, &layout, &config).unwrap()
+        };
+        let solo = ScoreSetup::default().build().unwrap();
+        let svg = render(&solo);
+        assert_eq!(add_part_names(&svg, &solo), (svg, 0.0));
+
+        let combo = TEMPLATES.iter().find(|t| t.name == "Jazz Combo").unwrap();
+        let score = ScoreSetup {
+            instruments: combo.choices(),
+            bars: 8,
+            ..Default::default()
+        }
+        .build()
+        .unwrap();
+        let svg = render(&score);
+        let systems = svg.matches(r#"<g class="acorde-staff">"#).count() / 6;
+        assert!(systems > 1);
+        let (named, shift) = add_part_names(&svg, &score);
+        assert!(shift > 20.0 && shift < 150.0, "{shift}");
+        assert_eq!(named.matches(">Piano<").count(), 1);
+        assert_eq!(named.matches(">Pno.<").count(), systems - 1);
+        let tree = resvg::usvg::Tree::from_str(&named, &usvg_options()).unwrap();
+        let plain = resvg::usvg::Tree::from_str(&svg, &usvg_options()).unwrap();
+        assert!((tree.size().width() - plain.size().width() - shift).abs() < 0.1);
+        assert_eq!(wrap_name("Baritone Saxophone"), ["Baritone", "Saxophone"]);
+        assert_eq!(wrap_name("Violin 1"), ["Violin 1"]);
+    }
+
+    #[test]
+    fn title_block_and_tempo_are_drawn_above_the_music() {
+        let mut score = Score::new("Song & Dance", 96, 4, 4, 0, 4);
+        score.metadata.composer = "A. Composer".into();
+        score.metadata.copyright = "Public domain".into();
+        let engraved = ruscore_core::engraved_score(&score);
+        let config = default_sheet_config();
+        let layout = compute_layout_for_score(&engraved, &LayoutConfig::default());
+        let svg = render_svg_with_layout_config(&engraved, &layout, &config).unwrap();
+        assert!(svg.contains("96"), "tempo mark missing");
+
+        let page = add_title_block(&svg, 1000.0, 200.0, &score.metadata);
+        assert!(page.music_top > 100.0 && page.height > 200.0 + page.music_top);
+        for text in ["Song &amp; Dance", "A. Composer", "Public domain"] {
+            assert!(page.svg.contains(text), "{text}");
+        }
+        let tree = resvg::usvg::Tree::from_str(&page.svg, &usvg_options()).unwrap();
+        assert!((tree.size().height() - page.height).abs() < 0.1);
+
+        score.metadata = Default::default();
+        score.metadata.title.clear();
+        let bare = add_title_block(&svg, 1000.0, 200.0, &score.metadata);
+        assert_eq!((bare.music_top, bare.height), (0.0, 200.0));
     }
 }

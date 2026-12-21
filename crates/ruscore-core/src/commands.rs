@@ -238,3 +238,49 @@ pub(crate) fn build_set_ottava_cmd(
         .map(Command::SetOttava)
         .map_err(|e| acorde_core::Error::InvalidCommand(e.to_string()))
 }
+
+/// Commands restoring what `AddNote` cannot carry: the notehead shape and, for drums, which
+/// kit piece the note plays. Empty for an ordinary note.
+pub(crate) fn build_identity_cmds(
+    addr: &NoteAddr,
+    is_unpitched: bool,
+    instrument_id: Option<String>,
+    note_head: NoteHead,
+) -> Result<Vec<Command>, acorde_core::Error> {
+    let with = |key: &str, value: serde_json::Value| {
+        let mut val = serde_json::json!({
+            "part_index": addr.part,
+            "staff_index": addr.staff,
+            "measure_index": addr.measure,
+            "voice": addr.voice,
+            "note_index": addr.note,
+        });
+        val[key] = value;
+        val
+    };
+    let invalid = |e: serde_json::Error| acorde_core::Error::InvalidCommand(e.to_string());
+    let mut commands = Vec::new();
+    if is_unpitched {
+        commands.push(
+            serde_json::from_value::<SetUnpitchedCmd>(with("is_unpitched", true.into()))
+                .map(Command::SetUnpitched)
+                .map_err(invalid)?,
+        );
+    }
+    if let Some(id) = instrument_id {
+        commands.push(
+            serde_json::from_value::<SetInstrumentIdCmd>(with("instrument_id", id.into()))
+                .map(Command::SetInstrumentId)
+                .map_err(invalid)?,
+        );
+    }
+    if note_head != NoteHead::Normal {
+        let head = serde_json::to_value(&note_head).map_err(invalid)?;
+        commands.push(
+            serde_json::from_value::<SetNoteHeadCmd>(with("note_head", head))
+                .map(Command::SetNoteHead)
+                .map_err(invalid)?,
+        );
+    }
+    Ok(commands)
+}

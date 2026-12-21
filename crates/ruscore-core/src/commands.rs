@@ -157,3 +157,84 @@ pub(crate) fn build_set_tuplet_cmd(
         .map(Command::SetTuplet)
         .map_err(|e| acorde_core::Error::InvalidCommand(e.to_string()))
 }
+
+pub(crate) fn build_set_lyric_cmd(
+    addr: &NoteAddr,
+    lyric: Option<Lyric>,
+    verse: Option<u8>,
+) -> Result<Command, acorde_core::Error> {
+    let val = serde_json::json!({
+        "part_index": addr.part,
+        "staff_index": addr.staff,
+        "measure_index": addr.measure,
+        "voice": addr.voice,
+        "note_index": addr.note,
+        "lyric": lyric,
+        "verse": verse,
+    });
+    serde_json::from_value::<SetLyricCmd>(val)
+        .map(Command::SetLyric)
+        .map_err(|e| acorde_core::Error::InvalidCommand(e.to_string()))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_add_hairpin_cmd(
+    part_index: usize,
+    staff_index: usize,
+    measure_index: usize,
+    voice: usize,
+    start_note_idx: usize,
+    end_note_idx: usize,
+    kind: HairpinKind,
+) -> Result<Command, acorde_core::Error> {
+    let val = serde_json::json!({
+        "part_index": part_index,
+        "staff_index": staff_index,
+        "measure_index": measure_index,
+        "voice": voice,
+        "start_note_idx": start_note_idx,
+        "end_note_idx": end_note_idx,
+        "kind": kind,
+    });
+    serde_json::from_value::<AddHairpinCmd>(val)
+        .map(Command::AddHairpin)
+        .map_err(|e| acorde_core::Error::InvalidCommand(e.to_string()))
+}
+
+pub(crate) fn build_set_grace_cmd(
+    addr: &NoteAddr,
+    is_grace: bool,
+    slash: bool,
+) -> Result<Command, acorde_core::Error> {
+    let val = serde_json::json!({
+        "part_index": addr.part,
+        "staff_index": addr.staff,
+        "measure_index": addr.measure,
+        "voice": addr.voice,
+        "note_index": addr.note,
+        "is_grace": is_grace,
+        "slash": slash,
+    });
+    serde_json::from_value::<SetGraceCmd>(val)
+        .map(Command::SetGrace)
+        .map_err(|e| acorde_core::Error::InvalidCommand(e.to_string()))
+}
+
+pub(crate) fn build_set_ottava_cmd(
+    addr: &NoteAddr,
+    ottava_start: Option<OttavaKind>,
+    ottava_end: bool,
+) -> Result<Command, acorde_core::Error> {
+    let val = serde_json::json!({
+        "part_index": addr.part,
+        "staff_index": addr.staff,
+        "measure_index": addr.measure,
+        "voice": addr.voice,
+        "note_index": addr.note,
+        "ottava_start": ottava_start,
+        "ottava_end": ottava_end,
+    });
+    serde_json::from_value::<SetOttavaCmd>(val)
+        .map(Command::SetOttava)
+        .map_err(|e| acorde_core::Error::InvalidCommand(e.to_string()))
+}

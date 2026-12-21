@@ -124,6 +124,16 @@ pub fn render_with_lilypond(
     output_path: &std::path::Path,
     format: LilypondFormat,
 ) -> Result<std::path::PathBuf, Box<dyn std::error::Error + Send + Sync>> {
+    render_with_lilypond_at(ly_text, output_path, format, None)
+}
+
+/// Compile LilyPond text using an optional explicit `lilypond` binary path.
+pub fn render_with_lilypond_at(
+    ly_text: &str,
+    output_path: &std::path::Path,
+    format: LilypondFormat,
+    lilypond_bin: Option<&std::path::Path>,
+) -> Result<std::path::PathBuf, Box<dyn std::error::Error + Send + Sync>> {
     use std::process::Command;
 
     let output_dir = output_path
@@ -136,10 +146,10 @@ pub fn render_with_lilypond(
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("score");
-    let ly_path = output_dir.join(format!("{stem}.ly"));
+    let ly_filename = format!("{stem}.ly");
+    let ly_path = output_dir.join(&ly_filename);
     std::fs::write(&ly_path, ly_text)?;
 
-    let out_base = output_dir.join(stem);
     let format_flag = match format {
         LilypondFormat::Pdf => "--pdf",
         LilypondFormat::Png => "--png",
@@ -148,14 +158,45 @@ pub fn render_with_lilypond(
         LilypondFormat::Ps => "--ps",
     };
 
-    let status = Command::new("lilypond")
-        .arg(format_flag)
-        .arg(format!("--output={}", out_base.to_string_lossy()))
-        .arg(&ly_path)
-        .status()?;
+    let program = lilypond_bin
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("lilypond"));
 
-    if !status.success() {
-        return Err(format!("lilypond failed with status: {status}").into());
+    let output = Command::new(program)
+        .current_dir(output_dir)
+        .arg(format_flag)
+        .arg(format!("--output={stem}"))
+        .arg(&ly_filename)
+        .output()
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                format!(
+                    "LilyPond not found at '{}' — configure path in Settings",
+                    program.display()
+                )
+            } else {
+                e.to_string()
+            }
+        })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr
+            .lines()
+            .rev()
+            .find(|l| {
+                let t = l.trim();
+                !t.is_empty() && !t.starts_with("Changing working directory")
+            })
+            .or_else(|| stderr.lines().rev().find(|l| !l.trim().is_empty()))
+            .unwrap_or("")
+            .trim();
+        let msg = if detail.is_empty() {
+            format!("lilypond failed with status: {}", output.status)
+        } else {
+            format!("{} ({})", detail, output.status)
+        };
+        return Err(msg.into());
     }
 
     let ext = match format {
@@ -167,6 +208,29 @@ pub fn render_with_lilypond(
     };
 
     Ok(output_dir.join(format!("{stem}.{ext}")))
+}
+
+/// Probe `PATH` and common install locations for a `lilypond` executable.
+pub fn detect_lilypond_path() -> Option<std::path::PathBuf> {
+    if std::process::Command::new("lilypond")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        return Some(std::path::PathBuf::from("lilypond"));
+    }
+    let candidates = [
+        r"C:\LilyPond\bin\lilypond.exe",
+        r"C:\Program Files\LilyPond\bin\lilypond.exe",
+        r"C:\Program Files (x86)\LilyPond\usr\bin\lilypond.exe",
+        "/usr/bin/lilypond",
+        "/usr/local/bin/lilypond",
+        "/opt/homebrew/bin/lilypond",
+    ];
+    candidates
+        .iter()
+        .map(std::path::PathBuf::from)
+        .find(|p| p.exists())
 }
 
 /// LilyPond output formats.

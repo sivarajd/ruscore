@@ -11,7 +11,7 @@ pub use backend::{Backend, LilyPondFormat};
 pub use icons::Icon;
 pub use pages::editor::EditorPage;
 pub use pages::start::StartPage;
-pub use theme::Theme;
+pub use theme::{Theme, ThemeMode};
 pub use widgets::inspector::Inspector;
 pub use widgets::palette::Palette;
 pub use widgets::score_view::ScoreView;

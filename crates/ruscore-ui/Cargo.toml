@@ -12,6 +12,8 @@ ruscore-layout = { path = "../ruscore-layout" }
 ruscore-render = { path = "../ruscore-render" }
 ruscore-audio = { path = "../ruscore-audio" }
 resvg = "0.44"
+svg2pdf = "0.13"
+pdf-writer = "0.12"
 arboard = "3.7"
 rfd = "0.13"
 ruscore-lilypond = { path = "../ruscore-lilypond" }

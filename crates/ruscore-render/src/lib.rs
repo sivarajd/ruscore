@@ -23,7 +23,14 @@ pub fn default_sheet_options() -> SvgRenderOptions {
 /// Default SVG rendering configuration using the Leland SMuFL music font
 /// and automatic beat-aware beaming for unmarked short-note runs.
 pub fn default_sheet_config() -> SvgRenderConfig {
-    SvgRenderConfig::new(default_sheet_options())
+    sheet_config_with_bars(4)
+}
+
+/// Sheet rendering configuration with a custom `measures_per_system` (`1..=16`).
+pub fn sheet_config_with_bars(bars_per_line: usize) -> SvgRenderConfig {
+    let mut opts = default_sheet_options();
+    opts.measures_per_system = bars_per_line.clamp(1, 16);
+    SvgRenderConfig::new(opts)
         .with_smufl_font(DEFAULT_SMUFL_FONT)
         .with_auto_beams()
 }
@@ -61,9 +68,10 @@ pub fn render_svg_with_layout_config(
 ) -> Result<String, acorde_render_svg::RenderError> {
     let svg = acorde_render_svg::render_svg_with_layout_config(score, layout, config)?;
     if matches!(config.glyph_source(), SvgGlyphSource::Smufl { .. }) {
-        Ok(shift_smufl_clefs_left(&svg, config.options().staff_size))
+        let shifted = shift_smufl_clefs_left(&svg, config.options().staff_size);
+        Ok(apply_unicode_text_fonts(&shifted))
     } else {
-        Ok(svg)
+        Ok(apply_unicode_text_fonts(&svg))
     }
 }
 
@@ -110,7 +118,17 @@ fn shift_smufl_clefs_left(svg: &str, staff_size: f32) -> String {
     else {
         return svg.to_string();
     };
-    let shift = desired.min((base_x1 - 4.0).max(0.0));
+    // Leave extra room on the left when a grand-staff brace/bracket is present so it never clips.
+    let has_connector = svg.contains("acorde-staff-brace")
+        || svg.contains("acorde-part-brace")
+        || svg.contains("acorde-staff-bracket")
+        || svg.contains("acorde-part-bracket");
+    let min_left = if has_connector {
+        (1.9 * staff_size).max(16.0)
+    } else {
+        4.0
+    };
+    let shift = desired.min((base_x1 - min_left).max(0.0));
     if shift <= 0.1 {
         return svg.to_string();
     }
@@ -120,6 +138,7 @@ fn shift_smufl_clefs_left(svg: &str, staff_size: f32) -> String {
     out = shift_attr_for_marker(&out, "class=\"acorde-clef ", "x=\"", -shift, Some(base_x1));
     out = shift_attr_for_marker(&out, "class=\"acorde-measure-number\"", "x=\"", -shift, Some(base_x1));
     out = shift_vertical_opening_barlines(&out, base_x1, -shift);
+    out = replace_and_shift_group_connectors(&out, base_x1 - shift, shift, staff_size);
 
     // Also shift opening key/time signatures left (by 60% of `shift`) so the first note
     // gets extra breathing room after the time signature without crowding the clef.
@@ -218,10 +237,311 @@ fn shift_vertical_opening_barlines(svg: &str, base_x: f32, delta: f32) -> String
     out
 }
 
+/// Replace `acorde-*-brace` stroked fallback paths with Leland's engraved SMuFL brace (`U+E000`)
+/// positioned cleanly to the left of the shifted opening barline, and shift bracket/square/line
+/// connectors left by the same offset.
+fn replace_and_shift_group_connectors(
+    svg: &str,
+    barline_x: f32,
+    shift: f32,
+    staff_size: f32,
+) -> String {
+    let mut out = String::with_capacity(svg.len());
+    let mut pos = 0;
+
+    while let Some(rel) = svg[pos..].find("<path ") {
+        let start = pos + rel;
+        let Some(rel_end) = svg[start..].find("/>") else {
+            break;
+        };
+        let end = start + rel_end + 2;
+        let tag = &svg[start..end];
+
+        let is_brace = tag.contains("class=\"acorde-staff-brace\"")
+            || tag.contains("class=\"acorde-part-brace\"");
+        let is_other_connector = tag.contains("class=\"acorde-staff-bracket\"")
+            || tag.contains("class=\"acorde-part-bracket\"")
+            || tag.contains("class=\"acorde-staff-square\"")
+            || tag.contains("class=\"acorde-part-square\"")
+            || tag.contains("class=\"acorde-staff-line\"")
+            || tag.contains("class=\"acorde-part-line\"");
+
+        if is_brace {
+            let class = if tag.contains("acorde-part-brace") {
+                "acorde-part-brace"
+            } else {
+                "acorde-staff-brace"
+            };
+            if let Some((top, bottom)) = find_attr_after(tag, "<path ", "d=\"")
+                .and_then(parse_brace_top_bottom)
+            {
+                let h = (bottom - top).max(staff_size * 4.0);
+                let brace_right_x = barline_x - 0.35 * staff_size;
+                out.push_str(&svg[pos..start]);
+                out.push_str(&format!(
+                    r#"<text class="{class}" x="{brace_right_x:.2}" y="{bottom:.2}" text-anchor="end" font-family="{DEFAULT_SMUFL_FONT}" font-size="{h:.2}" fill="black">&#xE000;</text>"#
+                ));
+                pos = end;
+                continue;
+            }
+        } else if is_other_connector && !tag.contains("acorde-staff-line") {
+            out.push_str(&svg[pos..start]);
+            out.push_str(&format!(r#"<g transform="translate(-{shift:.2}, 0)">{tag}</g>"#));
+            pos = end;
+            continue;
+        }
+
+        out.push_str(&svg[pos..end]);
+        pos = end;
+    }
+    out.push_str(&svg[pos..]);
+    out
+}
+
+/// Extract `(top_y, bottom_y)` from `d="M x,top C ... x,bottom"`.
+fn parse_brace_top_bottom(d: &str) -> Option<(f32, f32)> {
+    let after_m = d.trim().strip_prefix('M')?.trim();
+    let first_pair = after_m.split_whitespace().next()?;
+    let (_, top_str) = first_pair.split_once(',')?;
+    let last_pair = d.split_whitespace().last()?;
+    let (_, bot_str) = last_pair.split_once(',')?;
+    let top = top_str.parse::<f32>().ok()?;
+    let bottom = bot_str.parse::<f32>().ok()?;
+    if bottom > top {
+        Some((top, bottom))
+    } else {
+        None
+    }
+}
+
+/// Return a script-appropriate `font-family` list for `<text>` elements containing Indic scripts.
+pub fn unicode_font_family_for(text: &str) -> Option<&'static str> {
+    if text.chars().any(|c| ('\u{0B80}'..='\u{0BFF}').contains(&c)) {
+        Some("Nirmala UI, Noto Sans Tamil, Latha, serif")
+    } else if text.chars().any(|c| ('\u{0900}'..='\u{097F}').contains(&c)) {
+        Some("Nirmala UI, Noto Sans Devanagari, Mangal, serif")
+    } else if text.chars().any(|c| ('\u{0980}'..='\u{0D7F}').contains(&c)) {
+        Some("Nirmala UI, Noto Sans, serif")
+    } else {
+        None
+    }
+}
+
+fn contains_indic(text: &str) -> bool {
+    text.chars().any(|c| ('\u{0900}'..='\u{0D7F}').contains(&c))
+}
+
+fn unescape_xml(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+fn load_indic_font_data() -> Option<&'static (Vec<u8>, u32)> {
+    use std::sync::OnceLock;
+    static FONT: OnceLock<Option<(Vec<u8>, u32)>> = OnceLock::new();
+    FONT.get_or_init(|| {
+        let candidates = [
+            (r"C:\Windows\Fonts\Nirmala.ttc", 0u32),
+            (r"C:\Windows\Fonts\Nirmala.ttf", 0u32),
+            (r"C:\Windows\Fonts\latha.ttf", 0u32),
+            ("/usr/share/fonts/truetype/noto/NotoSansTamil-Regular.ttf", 0u32),
+            ("/usr/share/fonts/noto/NotoSansTamil-Regular.ttf", 0u32),
+        ];
+        for (path, face_index) in candidates {
+            if let Ok(bytes) = std::fs::read(path) {
+                return Some((bytes, face_index));
+            }
+        }
+        None
+    })
+    .as_ref()
+}
+
+struct SvgPathBuilder {
+    d: String,
+    gx: f32,
+    gy: f32,
+    scale: f32,
+}
+
+impl rustybuzz::ttf_parser::OutlineBuilder for SvgPathBuilder {
+    fn move_to(&mut self, x: f32, y: f32) {
+        use std::fmt::Write;
+        let _ = write!(self.d, "M{:.2} {:.2}", self.gx + x * self.scale, self.gy - y * self.scale);
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        use std::fmt::Write;
+        let _ = write!(self.d, "L{:.2} {:.2}", self.gx + x * self.scale, self.gy - y * self.scale);
+    }
+    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+        use std::fmt::Write;
+        let _ = write!(
+            self.d,
+            "Q{:.2} {:.2} {:.2} {:.2}",
+            self.gx + x1 * self.scale,
+            self.gy - y1 * self.scale,
+            self.gx + x * self.scale,
+            self.gy - y * self.scale
+        );
+    }
+    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        use std::fmt::Write;
+        let _ = write!(
+            self.d,
+            "C{:.2} {:.2} {:.2} {:.2} {:.2} {:.2}",
+            self.gx + x1 * self.scale,
+            self.gy - y1 * self.scale,
+            self.gx + x2 * self.scale,
+            self.gy - y2 * self.scale,
+            self.gx + x * self.scale,
+            self.gy - y * self.scale
+        );
+    }
+    fn close(&mut self) {
+        self.d.push('Z');
+    }
+}
+
+/// Shape an Indic `<text>` element into an SVG `<path>` using `rustybuzz` directly,
+/// bypassing `usvg 0.44`'s cluster-reordering bug that overlaps Tamil/Indic vowel signs.
+pub fn shape_indic_text_to_path(tag: &str, raw_text: &str) -> Option<String> {
+    let text = unescape_xml(raw_text);
+    if !contains_indic(&text) {
+        return None;
+    }
+    let (font_bytes, face_index) = load_indic_font_data()?;
+    let face = rustybuzz::Face::from_slice(font_bytes, *face_index)?;
+
+    let x: f32 = find_attr_after(tag, "<text", "x=\"")?.parse().ok()?;
+    let y: f32 = find_attr_after(tag, "<text", "y=\"")?.parse().ok()?;
+    let font_size: f32 = find_attr_after(tag, "<text", "font-size=\"")?.parse().ok()?;
+    let anchor = find_attr_after(tag, "<text", "text-anchor=\"").unwrap_or("start");
+    let fill = find_attr_after(tag, "<text", "fill=\"").unwrap_or("black");
+    let class_attr = find_attr_after(tag, "<text", "class=\"")
+        .map(|c| format!(r#" class="{c}""#))
+        .unwrap_or_default();
+
+    let mut buffer = rustybuzz::UnicodeBuffer::new();
+    buffer.push_str(&text);
+    buffer.guess_segment_properties();
+    let output = rustybuzz::shape(&face, &[], buffer);
+    let infos = output.glyph_infos();
+    let positions = output.glyph_positions();
+
+    let scale = font_size / face.units_per_em().max(1) as f32;
+    let total_adv: i32 = positions.iter().map(|p| p.x_advance).sum();
+    let total_w = total_adv as f32 * scale;
+    let mut cur_x = match anchor {
+        "middle" => x - total_w * 0.5,
+        "end" => x - total_w,
+        _ => x,
+    };
+
+    let mut builder = SvgPathBuilder {
+        d: String::new(),
+        gx: cur_x,
+        gy: y,
+        scale,
+    };
+    for (info, pos) in infos.iter().zip(positions.iter()) {
+        builder.gx = cur_x + pos.x_offset as f32 * scale;
+        builder.gy = y - pos.y_offset as f32 * scale;
+        let gid = rustybuzz::ttf_parser::GlyphId(info.glyph_id as u16);
+        let _ = face.outline_glyph(gid, &mut builder);
+        cur_x += pos.x_advance as f32 * scale;
+    }
+
+    if builder.d.is_empty() {
+        return None;
+    }
+    Some(format!(
+        r#"<path{class_attr} d="{}" fill="{fill}"/>"#,
+        builder.d
+    ))
+}
+
+pub fn apply_unicode_text_fonts(svg: &str) -> String {
+    let mut out = String::with_capacity(svg.len());
+    let mut pos = 0;
+
+    while let Some(rel) = svg[pos..].find("<text ") {
+        let start = pos + rel;
+        let Some(rel_tag_end) = svg[start..].find('>') else {
+            break;
+        };
+        let tag_end = start + rel_tag_end;
+        let Some(rel_close) = svg[tag_end..].find("</text>") else {
+            break;
+        };
+        let content_end = tag_end + rel_close;
+        let end = content_end + "</text>".len();
+
+        let tag = &svg[start..tag_end];
+        let text = &svg[tag_end + 1..content_end];
+
+        if let Some(path_svg) = shape_indic_text_to_path(tag, text) {
+            out.push_str(&svg[pos..start]);
+            out.push_str(&path_svg);
+            pos = end;
+            continue;
+        }
+        if tag.contains("font-family=\"serif\"") {
+            if let Some(family) = unicode_font_family_for(text) {
+                let new_tag = tag.replace(
+                    "font-family=\"serif\"",
+                    &format!("font-family=\"{family}\""),
+                );
+                out.push_str(&svg[pos..start]);
+                out.push_str(&new_tag);
+                out.push_str(&svg[tag_end..end]);
+                pos = end;
+                continue;
+            }
+        }
+        out.push_str(&svg[pos..end]);
+        pos = end;
+    }
+    out.push_str(&svg[pos..]);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use ruscore_core::Score;
+
+    #[test]
+    fn piano_grand_staff_uses_smufl_brace_left_of_barline() {
+        let score = Score::template(ruscore_core::ScoreTemplate::Piano);
+        let config = default_sheet_config();
+        let layout = compute_layout_for_score(
+            &score,
+            &LayoutConfig {
+                measures_per_row: config.measures_per_system,
+                ..Default::default()
+            },
+        );
+        let svg = render_svg_with_layout_config(&score, &layout, &config).unwrap();
+        assert!(
+            svg.contains("&#xE000;") && svg.contains("class=\"acorde-staff-brace\""),
+            "expected Leland SMuFL brace glyph in piano SVG"
+        );
+        let barline_x: f32 = find_attr_after(&svg, "class=\"acorde-staff-line\"", "x1=\"")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let brace_x: f32 = find_attr_after(&svg, "class=\"acorde-staff-brace\"", "x=\"")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(
+            brace_x < barline_x,
+            "expected brace right edge ({brace_x}) left of opening barline ({barline_x})"
+        );
+    }
 
     #[test]
     fn smufl_clef_shift_adds_clearance_before_time_sig() {

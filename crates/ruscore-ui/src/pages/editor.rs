@@ -5,6 +5,15 @@ use crate::widgets::toolbar::Toolbar;
 use crate::{Backend, Theme};
 use ruscore_core::{Duration, Note, NoteAddr, Pitch, SelectionFilter, Step};
 
+/// Inline lyric editor state anchored directly beneath the active note on the score canvas.
+struct LyricEditorState {
+    addr: NoteAddr,
+    text: String,
+    /// True when the previous note ended with `-` (so the next syllable is `middle` or `end`).
+    in_word: bool,
+    needs_focus: bool,
+}
+
 /// Main MuseScore-compatible score editor workspace.
 ///
 /// Layout:
@@ -20,10 +29,15 @@ pub struct EditorPage {
     entry_cursor: NoteAddr,
     pub selection_filter: SelectionFilter,
     pub show_filter: bool,
+    pub show_piano: bool,
     pub show_palettes: bool,
     pub show_inspector: bool,
     /// In-app clipboard fallback if OS clipboard is unavailable or empty.
     pub(crate) internal_clipboard: Option<String>,
+    /// Open right-click score context menu: `(screen_pos, target_measure_addr)`.
+    context_menu: Option<(egui::Pos2, Option<NoteAddr>)>,
+    /// Active inline lyric editor (`Ctrl+L`).
+    lyric_editor: Option<LyricEditorState>,
 }
 
 impl EditorPage {
@@ -35,9 +49,12 @@ impl EditorPage {
             entry_cursor: default_addr(),
             selection_filter: SelectionFilter::default(),
             show_filter: false,
+            show_piano: false,
             show_palettes: true,
             show_inspector: true,
             internal_clipboard: None,
+            context_menu: None,
+            lyric_editor: None,
         }
     }
 
@@ -156,6 +173,9 @@ impl EditorPage {
             if actions.toggle_filter {
                 self.show_filter = !self.show_filter;
             }
+            if actions.toggle_piano {
+                self.show_piano = !self.show_piano;
+            }
             if actions.add_note {
                 self.add_note_from_palette(backend, self.target_addr_for_insert());
             }
@@ -227,6 +247,15 @@ impl EditorPage {
         );
         self.score_view
             .set_active_playback(backend.active_playback_addrs());
+
+        // Optional Virtual Piano strip (toggle with P or toolbar Piano button).
+        if self.show_piano {
+            egui::Panel::bottom("virtual_piano_panel")
+                .resizable(false)
+                .show(ui, |ui| {
+                    self.show_piano_keyboard(ui, backend);
+                });
+        }
 
         // Center Score canvas.
         egui::CentralPanel::default()
@@ -319,11 +348,379 @@ impl EditorPage {
             } else if let Some(hit) = click.hit {
                 self.score_view
                     .set_single_notehead_selection(hit.clone(), click.pitch_index);
+                backend.preview_addr(&hit);
                 self.entry_cursor = hit;
             } else {
                 self.score_view.clear_selection();
                 self.entry_cursor = target;
             }
+        }
+
+        if let Some(req) = self.score_view.take_context_request() {
+            let target = req.hit.clone().or(req.nearest.clone());
+            if let Some(hit) = req.hit {
+                // Preserve an existing multi-selection when right-clicking one of its items.
+                if !self.score_view.selected_items.contains(&hit) {
+                    self.score_view
+                        .set_single_notehead_selection(hit.clone(), req.pitch_index);
+                    self.entry_cursor = hit;
+                }
+            }
+            self.context_menu = Some((req.screen_pos, target));
+        }
+
+        self.show_context_menu(ui.ctx(), backend);
+        self.show_lyric_editor(ui.ctx(), backend);
+    }
+
+    fn open_lyric_editor(&mut self, backend: &Backend, addr: NoteAddr) {
+        let existing = backend
+            .app()
+            .note_at(&addr)
+            .and_then(|n| n.lyric.as_ref())
+            .map(|l| l.text.clone())
+            .unwrap_or_default();
+        self.score_view.set_single_selection(Some(addr.clone()));
+        self.entry_cursor = addr.clone();
+        self.lyric_editor = Some(LyricEditorState {
+            addr,
+            text: existing,
+            in_word: false,
+            needs_focus: true,
+        });
+    }
+
+    fn step_lyric_addr(backend: &Backend, from: &NoteAddr, forward: bool) -> Option<NoteAddr> {
+        let staff = backend
+            .score()
+            .parts
+            .get(from.part)?
+            .staves
+            .get(from.staff)?;
+        let mut all = Vec::new();
+        for (mi, m) in staff.measures.iter().enumerate() {
+            if let Some(voice) = m.voices.get(from.voice) {
+                for (ni, n) in voice.iter().enumerate() {
+                    if !n.is_rest {
+                        all.push(NoteAddr {
+                            part: from.part,
+                            staff: from.staff,
+                            measure: mi,
+                            voice: from.voice,
+                            note: ni,
+                        });
+                    }
+                }
+            }
+        }
+        let idx = all.iter().position(|a| a == from)?;
+        if forward {
+            all.get(idx + 1).cloned()
+        } else {
+            idx.checked_sub(1).and_then(|i| all.get(i).cloned())
+        }
+    }
+
+    fn show_lyric_editor(&mut self, ctx: &egui::Context, backend: &mut Backend) {
+        let Some(mut state) = self.lyric_editor.take() else {
+            return;
+        };
+
+        let anchor_pos = if let Some(r) = self.score_view.note_screen_rect(&state.addr) {
+            egui::pos2((r.center().x - 48.0).max(8.0), r.bottom() + 26.0)
+        } else {
+            ctx.content_rect().center()
+        };
+
+        let (esc, enter, tab, shift, left, right) = ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::Escape),
+                i.key_pressed(egui::Key::Enter),
+                i.key_pressed(egui::Key::Tab),
+                i.modifiers.shift,
+                i.key_pressed(egui::Key::ArrowLeft),
+                i.key_pressed(egui::Key::ArrowRight),
+            )
+        });
+
+        let mut close_editor = esc;
+        let mut commit_action: Option<(&'static str, bool, Option<bool>)> = None; // (syllabic, extend, step_forward)
+
+        let area_resp = egui::Area::new(egui::Id::unique("inline_lyric_editor"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(anchor_pos)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style())
+                    .stroke(egui::Stroke::new(1.5, Theme::ACCENT))
+                    .inner_margin(egui::Margin::symmetric(6, 4))
+                    .show(ui, |ui| {
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut state.text)
+                                .desired_width(92.0)
+                                .hint_text("lyric"),
+                        );
+                        if state.needs_focus {
+                            resp.request_focus();
+                            state.needs_focus = false;
+                        }
+                        ui.label(
+                            egui::RichText::new("Space next · - syl · _ ext · Esc")
+                                .small()
+                                .color(Theme::muted_text(ui.visuals())),
+                        );
+                    });
+            });
+
+        // Detect delimiter typed directly into the lyric field.
+        if !close_editor {
+            if let Some(stripped) = state.text.strip_suffix(' ') {
+                state.text = stripped.to_string();
+                let syl = if state.in_word { "end" } else { "single" };
+                state.in_word = false;
+                commit_action = Some((syl, false, Some(true)));
+            } else if let Some(stripped) = state.text.strip_suffix('-') {
+                state.text = stripped.to_string();
+                let syl = if state.in_word { "middle" } else { "begin" };
+                state.in_word = true;
+                commit_action = Some((syl, false, Some(true)));
+            } else if let Some(stripped) = state.text.strip_suffix('_') {
+                state.text = stripped.to_string();
+                let syl = if state.in_word { "end" } else { "single" };
+                state.in_word = false;
+                commit_action = Some((syl, true, Some(true)));
+            } else if enter {
+                let syl = if state.in_word { "end" } else { "single" };
+                state.in_word = false;
+                commit_action = Some((syl, false, None));
+                close_editor = true;
+            } else if tab && !shift {
+                let syl = if state.in_word { "end" } else { "single" };
+                commit_action = Some((syl, false, Some(true)));
+            } else if tab && shift {
+                commit_action = Some(("single", false, Some(false)));
+            } else if right && state.text.is_empty() {
+                commit_action = Some(("single", false, Some(true)));
+            } else if left && state.text.is_empty() {
+                commit_action = Some(("single", false, Some(false)));
+            } else if ctx.input(|i| i.pointer.any_click()) {
+                if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+                    if !area_resp.response.rect.contains(pos) {
+                        let syl = if state.in_word { "end" } else { "single" };
+                        commit_action = Some((syl, false, None));
+                        close_editor = true;
+                    }
+                }
+            }
+        }
+
+        if let Some((syl, extend, step_dir)) = commit_action {
+            let trimmed = state.text.trim();
+            if !trimmed.is_empty() {
+                backend.set_lyric_full(&state.addr, Some(trimmed.to_string()), syl, extend, Some(1));
+            }
+            if let Some(forward) = step_dir {
+                if let Some(next_addr) = Self::step_lyric_addr(backend, &state.addr, forward) {
+                    let next_text = backend
+                        .app()
+                        .note_at(&next_addr)
+                        .and_then(|n| n.lyric.as_ref())
+                        .map(|l| l.text.clone())
+                        .unwrap_or_default();
+                    self.score_view
+                        .set_single_selection(Some(next_addr.clone()));
+                    self.entry_cursor = next_addr.clone();
+                    state.addr = next_addr;
+                    state.text = next_text;
+                    state.needs_focus = true;
+                } else {
+                    close_editor = true;
+                }
+            }
+        }
+
+        if !close_editor {
+            self.lyric_editor = Some(state);
+        }
+    }
+
+    fn show_context_menu(&mut self, ctx: &egui::Context, backend: &mut Backend) {
+        let Some((pos, target)) = self.context_menu.clone() else {
+            return;
+        };
+        let mut close_menu = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+
+        let multi = self.score_view.selected_items.len() > 1;
+        let single_note = if !multi {
+            self.score_view
+                .selected
+                .as_ref()
+                .and_then(|a| backend.app().note_at(a).cloned())
+        } else {
+            None
+        };
+        let is_rest = single_note.as_ref().is_some_and(|n| n.is_rest);
+        let is_pitched = single_note.as_ref().is_some_and(|n| !n.is_rest);
+        let has_head_sel = self.score_view.has_notehead_selection();
+        let active_meas = target
+            .as_ref()
+            .or(self.score_view.selected.as_ref())
+            .map_or(self.entry_cursor.measure, |a| a.measure);
+        let active_part = target
+            .as_ref()
+            .or(self.score_view.selected.as_ref())
+            .map_or(0, |a| a.part);
+        let active_staff = target
+            .as_ref()
+            .or(self.score_view.selected.as_ref())
+            .map_or(0, |a| a.staff);
+        let measure_count = backend.score().measure_count();
+
+        let area_resp = egui::Area::new(egui::Id::unique("score_context_menu"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_min_width(180.0);
+
+                    if multi || is_pitched {
+                        if ui.button("Cut  (Ctrl+X)").clicked() {
+                            self.cut_selected(backend);
+                            close_menu = true;
+                        }
+                        if ui.button("Copy  (Ctrl+C)").clicked() {
+                            self.copy_selected(backend);
+                            close_menu = true;
+                        }
+                    }
+                    if ui.button("Paste  (Ctrl+V)").clicked() {
+                        self.paste_selected(backend);
+                        close_menu = true;
+                    }
+
+                    if multi || is_pitched || is_rest {
+                        ui.separator();
+                    }
+
+                    if multi || is_pitched {
+                        if has_head_sel && ui.button("Remove Selected Head(s)  (Del)").clicked() {
+                            self.delete_selected(backend);
+                            close_menu = true;
+                        }
+                        if ui.button("Toggle Tie  (T)").clicked() {
+                            let items = self.filtered_selection(backend);
+                            backend.toggle_notes_tie(&items);
+                            close_menu = true;
+                        }
+                        if ui.button("Toggle Slur  (S)").clicked() {
+                            self.toggle_slur_on_selection(backend);
+                            close_menu = true;
+                        }
+                        if ui.button("Enharmonic Respell  (J)").clicked() {
+                            let items = self.filtered_selection(backend);
+                            backend.cycle_enharmonic_notes(&items);
+                            close_menu = true;
+                        }
+                        if is_pitched && !multi && ui.button("Edit Lyric  (Ctrl+L)").clicked() {
+                            if let Some(addr) = self.score_view.selected.clone() {
+                                self.open_lyric_editor(backend, addr);
+                            }
+                            close_menu = true;
+                        }
+                    }
+                    if multi || is_pitched || is_rest {
+                        let triplet_label = if single_note
+                            .as_ref()
+                            .is_some_and(|n| n.tuplet.is_some())
+                        {
+                            "Unwrap Triplet  (Ctrl+3)"
+                        } else {
+                            "Split into Triplet  (Ctrl+3)"
+                        };
+                        if ui.button(triplet_label).clicked() {
+                            self.apply_triplet(backend);
+                            close_menu = true;
+                        }
+                    }
+                    if multi {
+                        ui.menu_button("Beam", |ui| {
+                            if ui.button("Join Selected").clicked() {
+                                let items = self.filtered_selection(backend);
+                                backend.beam_notes_together(&items);
+                                close_menu = true;
+                            }
+                            if ui.button("Start New Beam Here").clicked() {
+                                let items = self.filtered_selection(backend);
+                                backend.set_notes_beam(&items, ruscore_core::BeamState::Begin);
+                                close_menu = true;
+                            }
+                            if ui.button("Reset to Auto").clicked() {
+                                let items = self.filtered_selection(backend);
+                                backend.set_notes_beam(&items, ruscore_core::BeamState::None);
+                                close_menu = true;
+                            }
+                        });
+                    }
+                    if (multi || is_pitched) && ui.button("Delete  (Del)").clicked() {
+                        self.delete_selected(backend);
+                        close_menu = true;
+                    }
+
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new(format!("Bar {}", active_meas + 1))
+                            .small()
+                            .color(Theme::muted_text(ui.visuals())),
+                    );
+                    if ui.button("+ Bar After").clicked() {
+                        backend.add_measure(active_meas);
+                        close_menu = true;
+                    }
+                    if ui.button("Clear Bar").clicked() {
+                        backend.clear_voice_in_measures(
+                            active_part,
+                            active_staff,
+                            0,
+                            &[active_meas],
+                        );
+                        close_menu = true;
+                    }
+                    ui.add_enabled_ui(measure_count > 1, |ui| {
+                        if ui.button("Delete Bar").clicked() {
+                            backend.delete_measure_by_index(active_meas);
+                            close_menu = true;
+                        }
+                    });
+                    let (sys_brk, page_brk) = backend
+                        .score()
+                        .parts
+                        .get(active_part)
+                        .and_then(|p| p.staves.get(active_staff))
+                        .and_then(|s| s.measures.get(active_meas))
+                        .map_or((false, false), |m| (m.system_break, m.page_break));
+                    if ui.selectable_label(sys_brk, "System Break  (Enter)").clicked() {
+                        backend.set_system_break(active_meas, !sys_brk);
+                        close_menu = true;
+                    }
+                    if ui
+                        .selectable_label(page_brk, "Page Break  (Ctrl+Enter)")
+                        .clicked()
+                    {
+                        backend.set_page_break(active_meas, !page_brk);
+                        close_menu = true;
+                    }
+                });
+            });
+
+        if !close_menu && ctx.input(|i| i.pointer.any_pressed()) {
+            let clicked_inside = ctx
+                .input(|i| i.pointer.interact_pos())
+                .is_some_and(|p| area_resp.response.rect.contains(p));
+            if !clicked_inside {
+                close_menu = true;
+            }
+        }
+        if close_menu {
+            self.context_menu = None;
         }
     }
 
@@ -387,6 +784,11 @@ impl EditorPage {
             voice: self.palette.active_voice,
             ..addr
         };
+        if !is_rest {
+            if let Some(p) = &pitch {
+                backend.preview_midi(p.to_midi().clamp(0, 127) as u8);
+            }
+        }
         let current_voice_len = voice_len_at(backend, &target).unwrap_or(0);
         let insert_pos = target.note.min(current_voice_len);
         let insert_addr = NoteAddr {
@@ -717,18 +1119,117 @@ impl EditorPage {
             }
         }
 
+        self.navigate_to(backend, addr, extend_range);
+    }
+
+    fn navigate_to(&mut self, backend: &Backend, target: NoteAddr, extend_range: bool) {
         if extend_range {
             let anchor = self
                 .score_view
                 .selection_anchor
                 .clone()
                 .or_else(|| self.score_view.selected.clone())
-                .unwrap_or_else(|| addr.clone());
-            self.select_range(backend, &anchor, &addr);
+                .unwrap_or_else(|| target.clone());
+            self.select_range(backend, &anchor, &target);
         } else {
-            self.score_view.set_single_selection(Some(addr.clone()));
+            self.score_view.set_single_selection(Some(target.clone()));
         }
-        self.entry_cursor = addr;
+        self.entry_cursor = target;
+    }
+
+    fn current_nav_addr(&self) -> NoteAddr {
+        self.score_view
+            .selected
+            .clone()
+            .unwrap_or_else(|| self.entry_cursor.clone())
+    }
+
+    fn move_by_bar(&mut self, backend: &Backend, delta: isize, extend_range: bool) {
+        let mut addr = self.current_nav_addr();
+        let Some(staff) = backend
+            .score()
+            .parts
+            .get(addr.part)
+            .and_then(|p| p.staves.get(addr.staff))
+        else {
+            return;
+        };
+        if staff.measures.is_empty() {
+            return;
+        }
+        if delta < 0 {
+            if addr.measure > 0 {
+                addr.measure -= 1;
+            }
+            addr.note = 0;
+        } else if delta > 0 {
+            if addr.measure + 1 < staff.measures.len() {
+                addr.measure += 1;
+            }
+            addr.note = 0;
+        }
+        self.navigate_to(backend, addr, extend_range);
+    }
+
+    fn move_to_system_edge(&mut self, backend: &Backend, to_end: bool, extend_range: bool) {
+        let mut addr = self.current_nav_addr();
+        let Some(staff) = backend
+            .score()
+            .parts
+            .get(addr.part)
+            .and_then(|p| p.staves.get(addr.staff))
+        else {
+            return;
+        };
+        if staff.measures.is_empty() {
+            return;
+        }
+        let mps = ruscore_render::default_sheet_config()
+            .measures_per_system
+            .max(1);
+        let (sys_start, sys_end) = system_bounds_for_measure(staff, addr.measure, mps);
+        if to_end {
+            addr.measure = sys_end;
+            let len = staff
+                .measures
+                .get(sys_end)
+                .and_then(|m| m.voices.get(addr.voice))
+                .map_or(0, Vec::len);
+            addr.note = len.saturating_sub(1);
+        } else {
+            addr.measure = sys_start;
+            addr.note = 0;
+        }
+        self.navigate_to(backend, addr, extend_range);
+    }
+
+    fn move_to_score_edge(&mut self, backend: &Backend, to_end: bool, extend_range: bool) {
+        let mut addr = self.current_nav_addr();
+        let Some(staff) = backend
+            .score()
+            .parts
+            .get(addr.part)
+            .and_then(|p| p.staves.get(addr.staff))
+        else {
+            return;
+        };
+        if staff.measures.is_empty() {
+            return;
+        }
+        if to_end {
+            let last_m = staff.measures.len() - 1;
+            addr.measure = last_m;
+            let len = staff
+                .measures
+                .get(last_m)
+                .and_then(|m| m.voices.get(addr.voice))
+                .map_or(0, Vec::len);
+            addr.note = len.saturating_sub(1);
+        } else {
+            addr.measure = 0;
+            addr.note = 0;
+        }
+        self.navigate_to(backend, addr, extend_range);
     }
 
     /// MuseScore-compatible keyboard shortcuts.
@@ -813,6 +1314,14 @@ impl EditorPage {
 
                 match key {
                     egui::Key::A => self.select_all(backend),
+                    egui::Key::L => {
+                        let addr = self
+                            .score_view
+                            .selected
+                            .clone()
+                            .unwrap_or_else(|| self.entry_cursor.clone());
+                        self.open_lyric_editor(backend, addr);
+                    }
                     egui::Key::S => {
                         Toolbar::save_file_dialog(backend);
                     }
@@ -867,6 +1376,10 @@ impl EditorPage {
                             self.palette.shift_octave(-1);
                         }
                     }
+                    egui::Key::ArrowLeft => self.move_by_bar(backend, -1, shift),
+                    egui::Key::ArrowRight => self.move_by_bar(backend, 1, shift),
+                    egui::Key::Home => self.move_to_score_edge(backend, false, shift),
+                    egui::Key::End => self.move_to_score_edge(backend, true, shift),
                     egui::Key::Num3 => {
                         self.apply_triplet(backend);
                     }
@@ -904,12 +1417,14 @@ impl EditorPage {
                     }
                     continue;
                 }
+                continue;
             }
 
             match key {
                 egui::Key::F6 => self.show_filter = !self.show_filter,
                 egui::Key::F9 => self.show_palettes = !self.show_palettes,
                 egui::Key::F8 => self.show_inspector = !self.show_inspector,
+                egui::Key::P => self.show_piano = !self.show_piano,
                 egui::Key::I => {
                     self.palette.insert_mode = !self.palette.insert_mode;
                     backend.set_status(
@@ -928,7 +1443,14 @@ impl EditorPage {
                         let _ = backend.play_score_from(self.score_view.selected.as_ref());
                     }
                 }
-                egui::Key::Home => backend.stop_audio(),
+                egui::Key::Home => {
+                    if backend.is_playing() && !shift {
+                        backend.stop_audio();
+                    } else {
+                        self.move_to_system_edge(backend, false, shift);
+                    }
+                }
+                egui::Key::End => self.move_to_system_edge(backend, true, shift),
                 egui::Key::J => {
                     let items = self.filtered_selection(backend);
                     if !items.is_empty() {
@@ -1101,13 +1623,130 @@ impl EditorPage {
             if !whole_notes.is_empty() && backend.transpose_notes(&whole_notes, semitones) {
                 any_ok = true;
             }
+            if any_ok {
+                if let Some(primary) = self.score_view.selected.as_ref() {
+                    backend.preview_addr(primary);
+                }
+            }
             return any_ok;
         }
         let items = self.filtered_selection(backend);
         if items.is_empty() {
             return false;
         }
-        backend.transpose_notes(&items, semitones)
+        let ok = backend.transpose_notes(&items, semitones);
+        if ok {
+            if let Some(primary) = items.first() {
+                backend.preview_addr(primary);
+            }
+        }
+        ok
+    }
+
+    fn show_piano_keyboard(&mut self, ui: &mut egui::Ui, backend: &mut Backend) {
+        const WHITE_PCS: [u8; 7] = [0, 2, 4, 5, 7, 9, 11];
+        const BLACK_PCS: [(usize, u8); 5] = [(0, 1), (1, 3), (3, 6), (4, 8), (5, 10)];
+        let base_midi = 60u8; // C4..B5 (2 octaves)
+        let num_white = 14usize;
+        let key_w = (ui.available_width() / num_white as f32).clamp(24.0, 44.0);
+        let key_h = 74.0;
+        let total_size = egui::vec2(key_w * num_white as f32, key_h);
+
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("Piano (P) — C4–B5")
+                    .small()
+                    .color(Theme::muted_text(ui.visuals())),
+            );
+            ui.label(
+                egui::RichText::new(if self.palette.note_input_active {
+                    "Click key to enter note"
+                } else {
+                    "Click key to audition (press N to enter notes)"
+                })
+                .small()
+                .color(Theme::muted_text(ui.visuals())),
+            );
+        });
+
+        let (rect, response) = ui.allocate_exact_size(total_size, egui::Sense::click());
+        let painter = ui.painter();
+        let mut clicked_midi: Option<u8> = None;
+        let click_pos = if response.clicked() {
+            response.interact_pointer_pos()
+        } else {
+            None
+        };
+
+        // Check black keys first (they sit on top of white keys).
+        let bk_w = key_w * 0.6;
+        let bk_h = key_h * 0.6;
+        let mut black_rects = Vec::new();
+        for oct in 0..2u8 {
+            for &(w_idx, pc) in &BLACK_PCS {
+                let x = rect.min.x + (oct as usize * 7 + w_idx + 1) as f32 * key_w - bk_w * 0.5;
+                let r = egui::Rect::from_min_size(egui::pos2(x, rect.min.y), egui::vec2(bk_w, bk_h));
+                let midi = base_midi + oct * 12 + pc;
+                if let Some(p) = click_pos {
+                    if clicked_midi.is_none() && r.contains(p) {
+                        clicked_midi = Some(midi);
+                    }
+                }
+                black_rects.push(r);
+            }
+        }
+
+        // Draw white keys.
+        for oct in 0..2u8 {
+            for (w_idx, &pc) in WHITE_PCS.iter().enumerate() {
+                let x = rect.min.x + (oct as usize * 7 + w_idx) as f32 * key_w;
+                let r = egui::Rect::from_min_size(egui::pos2(x, rect.min.y), egui::vec2(key_w, key_h));
+                let midi = base_midi + oct * 12 + pc;
+                if let Some(p) = click_pos {
+                    if clicked_midi.is_none() && r.contains(p) {
+                        clicked_midi = Some(midi);
+                    }
+                }
+                painter.rect(
+                    r,
+                    2.0,
+                    egui::Color32::WHITE,
+                    egui::Stroke::new(1.0, egui::Color32::from_gray(120)),
+                    egui::StrokeKind::Inside,
+                );
+                if pc == 0 {
+                    painter.text(
+                        egui::pos2(r.center().x, r.max.y - 10.0),
+                        egui::Align2::CENTER_CENTER,
+                        format!("C{}", 4 + oct),
+                        egui::FontId::proportional(10.0),
+                        egui::Color32::from_gray(90),
+                    );
+                }
+            }
+        }
+
+        // Draw black keys on top.
+        for r in black_rects {
+            painter.rect(
+                r,
+                2.0,
+                egui::Color32::from_rgb(32, 34, 38),
+                egui::Stroke::new(1.0, egui::Color32::BLACK),
+                egui::StrokeKind::Inside,
+            );
+        }
+
+        if let Some(midi) = clicked_midi {
+            backend.preview_midi(midi);
+            if self.palette.note_input_active {
+                let prefer_flat = backend.score().settings.key_signature.fifths < 0;
+                let pitch = Pitch::from_midi(midi, prefer_flat);
+                let (_, _, _, duration, dot_count, _) = self.palette.params();
+                let target = self.target_addr_for_insert();
+                self.insert_note_and_advance(backend, target, Some(pitch), duration, dot_count, false);
+            }
+        }
     }
 
     fn apply_triplet(&mut self, backend: &mut Backend) {
@@ -1218,6 +1857,32 @@ fn voice_len_at(backend: &Backend, addr: &NoteAddr) -> Option<usize> {
         .voices
         .get(addr.voice)
         .map(Vec::len)
+}
+
+fn system_bounds_for_measure(
+    staff: &ruscore_core::Staff,
+    target_m: usize,
+    measures_per_system: usize,
+) -> (usize, usize) {
+    let total = staff.measures.len();
+    if total == 0 {
+        return (0, 0);
+    }
+    let target_m = target_m.min(total - 1);
+    let mut start = 0;
+    let mut count = 0;
+    for (i, m) in staff.measures.iter().enumerate() {
+        count += 1;
+        let is_break = m.system_break || m.page_break || count >= measures_per_system || i + 1 == total;
+        if is_break {
+            if target_m >= start && target_m <= i {
+                return (start, i);
+            }
+            start = i + 1;
+            count = 0;
+        }
+    }
+    (0, total - 1)
 }
 
 /// Return the slot immediately after `addr` in the same `(part, staff, voice)`,
@@ -1763,5 +2428,53 @@ mod tests {
         // Ctrl+Click on another note adds a1 to selection.
         editor.score_view.toggle_pitch_in_selection(a1.clone(), None);
         assert_eq!(editor.score_view.selected_items, vec![a0, a1]);
+    }
+
+    #[test]
+    fn navigation_shortcuts_bar_line_score_and_extend_work() {
+        let mut backend = Backend::new();
+        let mut editor = EditorPage::new();
+        // Default score has 8 measures (4 per system: bars 0..=3, 4..=7).
+        editor.score_view.set_single_selection(Some(NoteAddr {
+            part: 0,
+            staff: 0,
+            measure: 2,
+            voice: 0,
+            note: 0,
+        }));
+
+        // Ctrl+Right / Ctrl+Left jump by bar.
+        editor.move_by_bar(&backend, 1, false);
+        assert_eq!(editor.score_view.selected.as_ref().unwrap().measure, 3);
+        editor.move_by_bar(&backend, -1, false);
+        assert_eq!(editor.score_view.selected.as_ref().unwrap().measure, 2);
+
+        // Home / End jump to current system start/end (bar 0 / bar 3).
+        editor.move_to_system_edge(&backend, false, false);
+        assert_eq!(editor.score_view.selected.as_ref().unwrap().measure, 0);
+        // Pressing Home again stays on bar 0 (does not jump elsewhere).
+        editor.move_to_system_edge(&backend, false, false);
+        assert_eq!(editor.score_view.selected.as_ref().unwrap().measure, 0);
+        editor.move_to_system_edge(&backend, true, false);
+        assert_eq!(editor.score_view.selected.as_ref().unwrap().measure, 3);
+
+        // Ctrl+End / Ctrl+Home jump to score end/start (bar 7 / bar 0).
+        editor.move_to_score_edge(&backend, true, false);
+        assert_eq!(editor.score_view.selected.as_ref().unwrap().measure, 7);
+        editor.move_to_system_edge(&backend, false, false);
+        assert_eq!(editor.score_view.selected.as_ref().unwrap().measure, 4);
+        editor.move_to_score_edge(&backend, false, false);
+        assert_eq!(editor.score_view.selected.as_ref().unwrap().measure, 0);
+
+        // Shift+End extends selection across the first system (bars 0..=3).
+        editor.move_to_system_edge(&backend, true, true);
+        assert_eq!(editor.score_view.selected_items.len(), 4);
+        assert_eq!(editor.score_view.selected.as_ref().unwrap().measure, 3);
+
+        // Explicit system break after bar 1 splits system 0 into bars 0..=1.
+        backend.set_system_break(1, true);
+        editor.move_to_score_edge(&backend, false, false);
+        editor.move_to_system_edge(&backend, true, false);
+        assert_eq!(editor.score_view.selected.as_ref().unwrap().measure, 1);
     }
 }

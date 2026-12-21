@@ -81,147 +81,263 @@ impl StartPage {
     pub fn ui_action(&mut self, ui: &mut egui::Ui, backend: &Backend) -> StartAction {
         let mut action = StartAction::None;
 
-        ui.vertical_centered(|ui| {
-            ui.add_space(40.0);
-            ui.heading(egui::RichText::new("RuScore").size(38.0).strong());
-            ui.add_space(6.0);
-            ui.label(
-                egui::RichText::new("MuseScore-compatible sheet music editor in Rust")
-                    .color(Theme::MUTED_TEXT),
-            );
-            ui.add_space(28.0);
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add_space(24.0);
+                let wide = ui.available_width() >= 860.0;
 
-            egui::Frame::new()
-                .fill(Theme::TOOLBAR_BG)
-                .stroke(egui::Stroke::new(1.0, Theme::BORDER))
-                .corner_radius(egui::CornerRadius::same(8))
-                .inner_margin(egui::Margin::same(24))
-                .show(ui, |ui| {
-                    ui.set_width(320.0);
+                let render_left = |this: &mut Self, ui: &mut egui::Ui, action: &mut StartAction| {
                     ui.vertical_centered(|ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new("New Score (Ctrl+N)").size(18.0),
-                                )
-                                .fill(Theme::ACCENT)
-                                .min_size(egui::vec2(220.0, 42.0)),
-                            )
-                            .clicked()
-                        {
-                            self.last_error = None;
-                            action = StartAction::NewScore;
-                        }
+                        ui.heading(egui::RichText::new("RuScore").size(38.0).strong());
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new("MuseScore-compatible sheet music editor in Rust")
+                                .color(Theme::muted_text(ui.visuals())),
+                        );
+                        ui.add_space(24.0);
 
-                        ui.add_space(12.0);
+                        egui::Frame::new()
+                            .fill(ui.visuals().faint_bg_color)
+                            .stroke(egui::Stroke::new(1.0, Theme::border(ui.visuals())))
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .inner_margin(egui::Margin::same(24))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width().min(320.0));
+                                ui.vertical_centered(|ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new("New Score (Ctrl+N)")
+                                                    .size(17.0)
+                                                    .color(egui::Color32::WHITE),
+                                            )
+                                            .fill(Theme::ACCENT)
+                                            .min_size(egui::vec2(220.0, 42.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        this.last_error = None;
+                                        *action = StartAction::NewScore;
+                                    }
 
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new("Open Score (Ctrl+O)").size(18.0),
-                                )
-                                .min_size(egui::vec2(220.0, 42.0)),
-                            )
-                            .clicked()
-                        {
-                            self.last_error = None;
-                            action = StartAction::OpenScore;
-                        }
+                                    ui.add_space(12.0);
 
-                        if let Some((msg, true)) = backend.status_message() {
-                            ui.add_space(10.0);
-                            ui.colored_label(Theme::ERROR_TEXT, msg);
-                        } else if let Some(err) = &self.last_error {
-                            ui.add_space(10.0);
-                            ui.colored_label(Theme::ERROR_TEXT, err);
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new("Open Score (Ctrl+O)")
+                                                    .size(17.0),
+                                            )
+                                            .min_size(egui::vec2(220.0, 42.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        this.last_error = None;
+                                        *action = StartAction::OpenScore;
+                                    }
+
+                                    if let Some((msg, true)) = backend.status_message() {
+                                        ui.add_space(10.0);
+                                        ui.colored_label(Theme::ERROR_TEXT, msg);
+                                    } else if let Some(err) = &this.last_error {
+                                        ui.add_space(10.0);
+                                        ui.colored_label(Theme::ERROR_TEXT, err);
+                                    }
+                                });
+                            });
+
+                        if !this.recent_scores.is_empty() {
+                            ui.add_space(16.0);
+                            egui::Frame::new()
+                                .fill(ui.visuals().panel_fill)
+                                .stroke(egui::Stroke::new(1.0, Theme::border(ui.visuals())))
+                                .corner_radius(egui::CornerRadius::same(8))
+                                .inner_margin(egui::Margin::same(14))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width().min(320.0));
+                                    ui.label(egui::RichText::new("Recent Scores").strong());
+                                    ui.add_space(6.0);
+                                    for path in &this.recent_scores {
+                                        let name = path
+                                            .file_name()
+                                            .and_then(|n| n.to_str())
+                                            .unwrap_or("score");
+                                        if ui
+                                            .button(name)
+                                            .on_hover_text(path.display().to_string())
+                                            .clicked()
+                                        {
+                                            *action = StartAction::OpenRecent(path.clone());
+                                        }
+                                    }
+                                });
                         }
                     });
-                });
+                };
 
-            if !self.recent_scores.is_empty() {
-                ui.add_space(16.0);
-                egui::Frame::new()
-                    .fill(Theme::PANEL_BG)
-                    .stroke(egui::Stroke::new(1.0, Theme::BORDER))
-                    .corner_radius(egui::CornerRadius::same(8))
-                    .inner_margin(egui::Margin::same(14))
-                    .show(ui, |ui| {
-                        ui.set_width(420.0);
-                        ui.label(egui::RichText::new("Recent Scores").strong());
-                        ui.add_space(4.0);
-                        for path in &self.recent_scores {
-                            let name = path
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("score");
-                            if ui
-                                .button(name)
-                                .on_hover_text(path.display().to_string())
-                                .clicked()
-                            {
-                                action = StartAction::OpenRecent(path.clone());
-                            }
-                        }
+                let render_shortcuts = |ui: &mut egui::Ui| {
+                    egui::Frame::new()
+                        .fill(ui.visuals().panel_fill)
+                        .stroke(egui::Stroke::new(1.0, Theme::border(ui.visuals())))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::same(16))
+                        .show(ui, |ui| {
+                            ui.label(egui::RichText::new("Keyboard Shortcuts (F1)").strong());
+                            ui.add_space(8.0);
+                            Self::shortcuts_grid(ui, "start_shortcuts_grid");
+                        });
+                };
+
+                if wide {
+                    let pad = ((ui.available_width() - 1080.0) * 0.5).max(20.0);
+                    ui.horizontal_top(|ui| {
+                        ui.add_space(pad);
+                        ui.allocate_ui(egui::vec2(350.0, ui.available_height()), |ui| {
+                            render_left(self, ui, &mut action);
+                        });
+                        ui.add_space(24.0);
+                        let right_w = (ui.available_width() - pad).clamp(480.0, 700.0);
+                        ui.allocate_ui(egui::vec2(right_w, ui.available_height()), |ui| {
+                            render_shortcuts(ui);
+                        });
                     });
-            }
-
-            ui.add_space(28.0);
-
-            egui::Frame::new()
-                .fill(Theme::PANEL_BG)
-                .stroke(egui::Stroke::new(1.0, Theme::BORDER))
-                .corner_radius(egui::CornerRadius::same(8))
-                .inner_margin(egui::Margin::same(16))
-                .show(ui, |ui| {
-                    ui.set_width(420.0);
-                    ui.label(egui::RichText::new("Keyboard Shortcuts (F1)").strong());
-                    ui.add_space(6.0);
-                    Self::shortcuts_grid(ui, "start_shortcuts_grid");
-                });
-        });
+                } else {
+                    ui.vertical_centered(|ui| {
+                        render_left(self, ui, &mut action);
+                        ui.add_space(20.0);
+                        ui.set_max_width(ui.available_width().min(700.0));
+                        render_shortcuts(ui);
+                    });
+                }
+                ui.add_space(24.0);
+            });
 
         action
     }
 
-    /// Reusable keyboard shortcut reference table (shared between StartPage and F1 dialog).
+    /// Reusable grouped keyboard shortcut reference (shared between StartPage and F1 modal).
     pub fn shortcuts_grid(ui: &mut egui::Ui, id: &str) {
-        egui::Grid::new(id)
-            .num_columns(2)
-            .spacing([24.0, 4.0])
-            .show(ui, |ui| {
-                for (key, desc) in [
-                    ("N / I", "Note Input / Insert-Overwrite mode"),
+        let render_group = |ui: &mut egui::Ui, group_id: &str, title: &str, items: &[(&str, &str)]| {
+            ui.label(
+                egui::RichText::new(title)
+                    .small()
+                    .strong()
+                    .color(Theme::accent_soft_fg(ui.visuals())),
+            );
+            ui.add_space(3.0);
+            egui::Grid::new(group_id)
+                .num_columns(2)
+                .min_col_width(114.0)
+                .spacing([12.0, 5.0])
+                .show(ui, |ui| {
+                    for (key, desc) in items {
+                        egui::Frame::new()
+                            .fill(ui.visuals().faint_bg_color)
+                            .stroke(egui::Stroke::new(1.0, Theme::border(ui.visuals())))
+                            .corner_radius(egui::CornerRadius::same(3))
+                            .inner_margin(egui::Margin::symmetric(6, 2))
+                            .show(ui, |ui| {
+                                ui.label(egui::RichText::new(*key).small().monospace().strong());
+                            });
+                        ui.label(egui::RichText::new(*desc).small().color(Theme::muted_text(ui.visuals())));
+                        ui.end_row();
+                    }
+                });
+            ui.add_space(10.0);
+        };
+
+        let left_groups: &[(&str, &[(&str, &str)])] = &[
+            (
+                "NOTE INPUT & PITCH",
+                &[
+                    ("N", "Toggle Note Input mode"),
+                    ("I", "Toggle Insert / Overwrite mode"),
                     ("A–G", "Enter pitch (in Note Input mode)"),
-                    ("Shift+A–G", "Stack chord pitch onto selected note"),
-                    ("Alt+1–8", "Stack diatonic interval (3rd, 5th, ...)"),
-                    ("J", "Cycle enharmonic spelling (F# <-> Gb)"),
-                    ("1–7", "Duration: 64th (1) to Whole (7)"),
-                    (". / 0", "Augmentation dot / Insert rest"),
+                    ("Shift+A–G", "Stack chord pitch onto note"),
+                    ("Alt+1–8", "Stack diatonic interval above top"),
+                    ("Up / Down", "Pitch ±1 semitone (head or chord)"),
+                    ("Ctrl+Up / Down", "Pitch ±1 octave"),
+                    ("J", "Cycle enharmonic (F# <-> Gb)"),
                     ("- / = / +", "Flat / Natural / Sharp"),
-                    ("T / Del", "Toggle tie / Delete current note"),
-                    ("S / Ctrl+3", "Toggle slur / Toggle triplet (3:2)"),
-                    ("Enter / Ctrl+Enter", "System break / Page break on bar"),
-                    ("Backspace", "Delete previous note (like text editor)"),
-                    ("Ctrl+Del", "Force remove slot (ripple)"),
-                    ("Ctrl+Alt+1–4", "Switch active Voice 1–4"),
-                    ("F6", "Selection Filter (layers & voices)"),
-                    ("Ctrl+Click", "Toggle individual notes (list)"),
-                    ("Shift+Click/Drag", "Range / rectangular selection"),
-                    ("Shift+Left/Right", "Extend range selection"),
-                    ("Shift+Up/Down", "Expand notehead to whole chord"),
+                ],
+            ),
+            (
+                "DURATION & NOTATION",
+                &[
+                    ("1–7", "64th (1) to Whole (7)"),
+                    (".", "Toggle augmentation dot"),
+                    ("0", "Insert rest / turn note to rest"),
+                    ("T", "Toggle tie"),
+                    ("S", "Toggle slur (range or next note)"),
+                    ("Ctrl+L", "Inline lyric editor (Space / - / _)"),
+                    ("Ctrl+3", "Split into / unwrap triplet (3:2)"),
+                ],
+            ),
+            (
+                "EDITING & CLIPBOARD",
+                &[
+                    ("Del", "Delete note/head (full bar -> rest)"),
+                    ("Backspace", "Delete previous note"),
+                    ("Ctrl+Del / Bksp", "Force ripple-remove slot"),
+                    ("Ctrl+C / X / V", "Copy / Cut / Paste (multi-note)"),
+                    ("Ctrl+Z", "Undo"),
+                    ("Ctrl+Y / Shift+Z", "Redo"),
+                ],
+            ),
+        ];
+
+        let right_groups: &[(&str, &[(&str, &str)])] = &[
+            (
+                "SELECTION & NAVIGATION",
+                &[
+                    ("Left / Right", "Previous / next note (+Shift extend)"),
+                    ("Ctrl+Left / Right", "Previous / next bar (+Shift extend)"),
+                    ("Home / End", "Start / end of line (+Shift extend)"),
+                    ("Ctrl+Home / End", "Start / end of score (+Shift extend)"),
+                    ("Shift+Up / Down", "Expand notehead to whole chord"),
+                    ("Ctrl+Click", "Toggle notes / chord heads"),
+                    ("Shift+Click/Drag", "Range or marquee selection"),
                     ("Ctrl+A", "Select all notes"),
-                    ("Up / Down", "Pitch up / down one semitone"),
-                    ("Ctrl+Up/Down", "Pitch (or octave) up / down one octave"),
+                    ("Esc", "Exit Note Input / clear selection"),
+                ],
+            ),
+            (
+                "SCORE, VOICES & VIEW",
+                &[
+                    ("Ctrl+Alt+1–4", "Switch active Voice 1–4"),
                     ("Ctrl+B", "Append measure"),
-                    ("Space / Home", "Play-Stop / Rewind"),
+                    ("Enter", "Toggle system break (Normal mode)"),
+                    ("Ctrl+Enter", "Toggle page break"),
+                    ("Ctrl++ / - / 0", "Zoom in / out / reset (100%)"),
+                    ("F6", "Toggle Selection Filter"),
+                    ("P", "Toggle Virtual Piano keyboard"),
                     ("F9 / F8", "Toggle Palettes / Properties"),
-                    ("F1", "Show keyboard shortcuts"),
-                ] {
-                    ui.label(egui::RichText::new(key).monospace().strong());
-                    ui.label(egui::RichText::new(desc).color(Theme::MUTED_TEXT));
-                    ui.end_row();
+                ],
+            ),
+            (
+                "PLAYBACK & FILES",
+                &[
+                    ("Space", "Play / Stop from selection"),
+                    ("Home", "Stop & rewind"),
+                    ("Ctrl+N / O / S", "New / Open / Save score"),
+                    ("F1", "Toggle shortcuts guide"),
+                ],
+            ),
+        ];
+
+        ui.columns(2, |cols| {
+            cols[0].vertical(|ui| {
+                for (idx, (title, items)) in left_groups.iter().enumerate() {
+                    render_group(ui, &format!("{id}_l_{idx}"), title, items);
                 }
             });
+            cols[1].vertical(|ui| {
+                for (idx, (title, items)) in right_groups.iter().enumerate() {
+                    render_group(ui, &format!("{id}_r_{idx}"), title, items);
+                }
+            });
+        });
     }
 
     /// Legacy wrapper returning `true` if a new score or file was opened directly.

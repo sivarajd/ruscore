@@ -7,8 +7,8 @@ use egui::{
 use ruscore_core::NoteAddr;
 use ruscore_layout::LayoutConfig;
 use ruscore_render::{
-    compute_layout_for_score, default_sheet_config, render_svg_metadata_with_config,
-    render_svg_with_layout_config, AddressBounds,
+    compute_layout_for_score, render_svg_metadata_with_config, render_svg_with_layout_config,
+    sheet_config_with_bars, AddressBounds,
 };
 
 /// Click event emitted when the user clicks inside the score sheet.
@@ -26,6 +26,15 @@ pub struct ScoreClick {
 pub struct MarqueeSelection {
     pub addrs: Vec<NoteAddr>,
     pub additive: bool,
+}
+
+/// Right-click context menu trigger emitted by `ScoreView`.
+#[derive(Debug, Clone)]
+pub struct ScoreContextRequest {
+    pub screen_pos: Pos2,
+    pub hit: Option<NoteAddr>,
+    pub nearest: Option<NoteAddr>,
+    pub pitch_index: Option<usize>,
 }
 
 /// Score canvas: renders a score SVG via resvg (Leland SMuFL font) into a reusable egui texture.
@@ -64,6 +73,8 @@ pub struct ScoreView {
     pending_click: Option<ScoreClick>,
     /// Pending Shift+Drag marquee selection event.
     pending_marquee: Option<MarqueeSelection>,
+    /// Pending right-click context menu trigger.
+    pending_context: Option<ScoreContextRequest>,
     /// Active Shift+Drag start/current points in SVG coordinates.
     drag_start_svg: Option<Pos2>,
     drag_current_svg: Option<Pos2>,
@@ -76,7 +87,10 @@ pub struct ScoreView {
     insert_mode: bool,
     active_voice: usize,
     entry_cursor: Option<NoteAddr>,
+    /// Active playback note addresses (empty when stopped).
     active_playback: Vec<NoteAddr>,
+    /// Last drawn screen rect of the rendered score image (for anchored popovers).
+    last_image_rect: Option<Rect>,
 }
 
 impl Default for ScoreView {
@@ -97,6 +111,7 @@ impl Default for ScoreView {
             rasterized_size: Vec2::ZERO,
             pending_click: None,
             pending_marquee: None,
+            pending_context: None,
             drag_start_svg: None,
             drag_current_svg: None,
             drag_additive: false,
@@ -106,6 +121,7 @@ impl Default for ScoreView {
             active_voice: 0,
             entry_cursor: None,
             active_playback: Vec::new(),
+            last_image_rect: None,
         }
     }
 }
@@ -135,7 +151,7 @@ impl ScoreView {
     pub fn ui(&mut self, ui: &mut egui::Ui, backend: &Backend) {
         let rev = backend.score_revision();
         if self.dirty || self.rendered_revision != rev {
-            match self.render_score(backend.score(), ui.ctx()) {
+            match self.render_score(backend.score(), backend.bars_per_line(), ui.ctx()) {
                 Ok(()) => {
                     self.dirty = false;
                     self.rendered_revision = rev;
@@ -148,13 +164,15 @@ impl ScoreView {
         }
 
         let mut clicked_event: Option<(Pos2, Modifiers)> = None;
+        let mut secondary_event: Option<(Pos2, Pos2)> = None;
         let mut drag_started: Option<(Pos2, bool)> = None;
         let mut drag_moved: Option<Pos2> = None;
         let mut drag_stopped = false;
+        let mut drawn_image_rect: Option<Rect> = None;
         let modifiers = ui.input(|i| i.modifiers);
 
         egui::Frame::new()
-            .fill(Theme::CANVAS_BG)
+            .fill(ui.visuals().extreme_bg_color)
             .inner_margin(egui::Margin::same(16))
             .show(ui, |ui| {
                 ScrollArea::both()
@@ -163,15 +181,25 @@ impl ScoreView {
                         ui.vertical_centered(|ui| {
                             if let Some(tex) = &self.rasterized_texture {
                                 let display_size = self.rasterized_size * self.zoom;
+                                // Frame the score as an A4-proportioned page sheet instead of a short strip.
+                                let min_page_height = (display_size.x * 1.414).max(display_size.y);
                                 egui::Frame::new()
                                     .fill(Color32::WHITE)
-                                    .stroke(Stroke::new(1.0, Color32::from_gray(180)))
+                                    .stroke(Stroke::new(1.0, Color32::from_gray(165)))
+                                    .shadow(egui::epaint::Shadow {
+                                        offset: [0, 3],
+                                        blur: 12,
+                                        spread: 0,
+                                        color: Color32::from_black_alpha(70),
+                                    })
                                     .show(ui, |ui| {
+                                        ui.set_min_size(vec2(display_size.x, min_page_height));
                                         let response = ui.add(
                                             egui::Image::new(tex)
                                                 .fit_to_exact_size(display_size)
                                                 .sense(Sense::click_and_drag()),
                                         );
+                                        drawn_image_rect = Some(response.rect);
 
                                         let scale_to_screen_x =
                                             display_size.x / self.svg_size.x.max(1.0);
@@ -323,9 +351,7 @@ impl ScoreView {
                                                         painter.rect(
                                                             rect,
                                                             3.0,
-                                                            Color32::from_rgba_unmultiplied(
-                                                                38, 128, 235, 32,
-                                                            ),
+                                                            Theme::accent_alpha(32),
                                                             Stroke::new(
                                                                 if is_primary { 1.8 } else { 1.2 },
                                                                 Theme::ACCENT,
@@ -339,7 +365,7 @@ impl ScoreView {
 
                                         // Highlight active playback notes + green vertical playhead line.
                                         if !self.active_playback.is_empty() {
-                                            let play_color = Color32::from_rgb(56, 193, 114);
+                                            let play_color = Theme::PLAYHEAD;
                                             let mut playhead_x: Option<(f32, f32, f32)> = None;
                                             for active in &self.active_playback {
                                                 if let Some(b) = self.address_bounds.iter().find(|b| {
@@ -392,7 +418,7 @@ impl ScoreView {
                                             painter.rect(
                                                 r,
                                                 2.0,
-                                                Color32::from_rgba_unmultiplied(38, 128, 235, 36),
+                                                Theme::accent_alpha(36),
                                                 Stroke::new(1.5, Theme::ACCENT),
                                                 egui::StrokeKind::Inside,
                                             );
@@ -401,7 +427,7 @@ impl ScoreView {
                                         // Draw vertical insertion caret & hover ghost note in Note Input mode.
                                         if self.note_input_active {
                                             let caret_color = if self.insert_mode {
-                                                Color32::from_rgb(204, 118, 28)
+                                                Theme::INSERT
                                             } else {
                                                 Theme::ACCENT
                                             };
@@ -490,6 +516,11 @@ impl ScoreView {
                                                 clicked_event = Some((to_svg(pointer), modifiers));
                                             }
                                         }
+                                        if response.secondary_clicked() {
+                                            if let Some(pointer) = response.interact_pointer_pos() {
+                                                secondary_event = Some((pointer, to_svg(pointer)));
+                                            }
+                                        }
                                     });
                             } else {
                                 ui.label(
@@ -500,6 +531,10 @@ impl ScoreView {
                         });
                     });
             });
+
+        if let Some(rect) = drawn_image_rect {
+            self.last_image_rect = Some(rect);
+        }
 
         if let Some((start, additive)) = drag_started {
             self.drag_start_svg = Some(start);
@@ -526,14 +561,24 @@ impl ScoreView {
         if let Some((svg_pos, mods)) = clicked_event {
             self.emit_click(svg_pos, mods, backend.score());
         }
+        if let Some((screen_pos, svg_pos)) = secondary_event {
+            let (hit, nearest, pitch_index) = self.hit_test_at(svg_pos, backend.score());
+            self.pending_context = Some(ScoreContextRequest {
+                screen_pos,
+                hit,
+                nearest,
+                pitch_index,
+            });
+        }
     }
 
     fn render_score(
         &mut self,
         score: &ruscore_core::Score,
+        bars_per_line: usize,
         ctx: &egui::Context,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let config = default_sheet_config();
+        let config = sheet_config_with_bars(bars_per_line);
         let layout = compute_layout_for_score(
             score,
             &LayoutConfig {
@@ -581,38 +626,38 @@ impl ScoreView {
         Ok(())
     }
 
-    fn emit_click(&mut self, svg_pos: Pos2, modifiers: Modifiers, score: &ruscore_core::Score) {
+    fn hit_test_at(
+        &self,
+        svg_pos: Pos2,
+        score: &ruscore_core::Score,
+    ) -> (Option<NoteAddr>, Option<NoteAddr>, Option<usize>) {
         let mut hit_pitch: Option<usize> = None;
-        let hit = self
-            .address_bounds
-            .iter()
-            .find_map(|b| {
-                let space = (b.height / 1.2).max(1.0);
-                if svg_pos.x < b.x - 0.25 * space || svg_pos.x > b.x + b.width + 0.25 * space {
-                    return None;
+        let hit = self.address_bounds.iter().find_map(|b| {
+            let space = (b.height / 1.2).max(1.0);
+            if svg_pos.x < b.x - 0.25 * space || svg_pos.x > b.x + b.width + 0.25 * space {
+                return None;
+            }
+            let head_ys = chord_notehead_ys(b, score);
+            if head_ys.len() > 1 {
+                let min_y = head_ys.iter().copied().fold(f32::INFINITY, f32::min) - 0.6 * space;
+                let max_y = head_ys.iter().copied().fold(f32::NEG_INFINITY, f32::max) + 0.6 * space;
+                if svg_pos.y >= min_y && svg_pos.y <= max_y {
+                    hit_pitch = head_ys
+                        .iter()
+                        .enumerate()
+                        .min_by(|(_, a), (_, b)| {
+                            ((*a - svg_pos.y).abs()).total_cmp(&((*b - svg_pos.y).abs()))
+                        })
+                        .map(|(idx, _)| idx);
+                    return Some(bound_to_addr(b));
                 }
-                let head_ys = chord_notehead_ys(b, score);
-                if head_ys.len() > 1 {
-                    let min_y = head_ys.iter().copied().fold(f32::INFINITY, f32::min) - 0.6 * space;
-                    let max_y =
-                        head_ys.iter().copied().fold(f32::NEG_INFINITY, f32::max) + 0.6 * space;
-                    if svg_pos.y >= min_y && svg_pos.y <= max_y {
-                        hit_pitch = head_ys
-                            .iter()
-                            .enumerate()
-                            .min_by(|(_, a), (_, b)| {
-                                ((*a - svg_pos.y).abs()).total_cmp(&((*b - svg_pos.y).abs()))
-                            })
-                            .map(|(idx, _)| idx);
-                        return Some(bound_to_addr(b));
-                    }
-                    None
-                } else if svg_pos.y >= b.y && svg_pos.y <= b.y + b.height {
-                    Some(bound_to_addr(b))
-                } else {
-                    None
-                }
-            });
+                None
+            } else if svg_pos.y >= b.y && svg_pos.y <= b.y + b.height {
+                Some(bound_to_addr(b))
+            } else {
+                None
+            }
+        });
 
         let nearest = hit.clone().or_else(|| {
             self.address_bounds
@@ -626,7 +671,11 @@ impl ScoreView {
                 .min_by(|a, b| a.0.total_cmp(&b.0))
                 .map(|(_, addr)| addr)
         });
+        (hit, nearest, hit_pitch)
+    }
 
+    fn emit_click(&mut self, svg_pos: Pos2, modifiers: Modifiers, score: &ruscore_core::Score) {
+        let (hit, nearest, hit_pitch) = self.hit_test_at(svg_pos, score);
         self.click_addr = nearest.clone();
         self.pending_click = Some(ScoreClick {
             svg_pos,
@@ -651,12 +700,33 @@ impl ScoreView {
         out
     }
 
+    pub fn note_screen_rect(&self, addr: &NoteAddr) -> Option<Rect> {
+        let img = self.last_image_rect?;
+        let sx = img.width() / self.svg_size.x.max(1.0);
+        let sy = img.height() / self.svg_size.y.max(1.0);
+        let b = self.address_bounds.iter().find(|b| {
+            b.part == addr.part
+                && b.staff == addr.staff
+                && b.measure == addr.measure
+                && b.voice == addr.voice
+                && b.note == addr.note
+        })?;
+        Some(Rect::from_min_size(
+            Pos2::new(img.min.x + b.x * sx, img.min.y + b.y * sy),
+            vec2(b.width * sx, b.height * sy),
+        ))
+    }
+
     pub fn take_click(&mut self) -> Option<ScoreClick> {
         self.pending_click.take()
     }
 
     pub fn take_marquee(&mut self) -> Option<MarqueeSelection> {
         self.pending_marquee.take()
+    }
+
+    pub fn take_context_request(&mut self) -> Option<ScoreContextRequest> {
+        self.pending_context.take()
     }
 
     pub fn selected_pitches_for(&self, addr: &NoteAddr) -> Option<&[usize]> {

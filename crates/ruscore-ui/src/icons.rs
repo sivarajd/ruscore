@@ -430,7 +430,12 @@ pub fn icon_button(
         visuals.bg_stroke
     };
     let fg = if !enabled {
-        ui.visuals().weak_text_color()
+        Color32::from_rgba_unmultiplied(
+            ui.visuals().text_color().r(),
+            ui.visuals().text_color().g(),
+            ui.visuals().text_color().b(),
+            135,
+        )
     } else if selected {
         Color32::WHITE
     } else {
@@ -451,6 +456,9 @@ pub fn icon_button(
     };
     paint_icon(ui.painter(), icon_rect, icon, fg);
 
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::Button, enabled, selected, tooltip)
+    });
     response.on_hover_text(tooltip)
 }
 
@@ -483,7 +491,12 @@ pub fn smufl_button(
         visuals.bg_stroke
     };
     let fg = if !enabled {
-        ui.visuals().weak_text_color()
+        Color32::from_rgba_unmultiplied(
+            ui.visuals().text_color().r(),
+            ui.visuals().text_color().g(),
+            ui.visuals().text_color().b(),
+            135,
+        )
     } else if selected {
         Color32::WHITE
     } else {
@@ -498,6 +511,9 @@ pub fn smufl_button(
         egui::StrokeKind::Inside,
     );
     paint_smufl_centered(ui.painter(), rect.shrink(2.0), glyph, font_size, fg);
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::Button, enabled, selected, tooltip)
+    });
     response.on_hover_text(tooltip)
 }
 
@@ -540,7 +556,12 @@ pub fn icon_text_button(
         visuals.bg_stroke
     };
     let fg = if !enabled {
-        ui.visuals().weak_text_color()
+        Color32::from_rgba_unmultiplied(
+            ui.visuals().text_color().r(),
+            ui.visuals().text_color().g(),
+            ui.visuals().text_color().b(),
+            135,
+        )
     } else if selected {
         Color32::WHITE
     } else {
@@ -570,6 +591,77 @@ pub fn icon_text_button(
         .layout_no_wrap(label.to_string(), egui::TextStyle::Button.resolve(ui.style()), fg);
     ui.painter().galley(text_pos, text_galley, fg);
 
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::Button, enabled, selected, tooltip)
+    });
+    response.on_hover_text(tooltip)
+}
+
+/// Quiet panel toggle button (tinted accent bg + accent border) so panel switches
+/// don't compete visually with the active note tool or selected notes.
+pub fn icon_text_toggle_subtle(
+    ui: &mut Ui,
+    icon: Icon,
+    label: &str,
+    selected: bool,
+    tooltip: &str,
+) -> Response {
+    let font_id = egui::TextStyle::Button.resolve(ui.style());
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font_id, Color32::WHITE);
+    let icon_size = 16.0;
+    let pad_x = 8.0;
+    let gap = 5.0;
+    let height = 26.0;
+    let width = pad_x * 2.0 + icon_size + gap + galley.size().x;
+
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    let visuals = ui.style().interact_selectable(&response, selected);
+    let bg = if selected {
+        crate::Theme::accent_soft(ui.visuals())
+    } else {
+        visuals.bg_fill
+    };
+    let border = if selected {
+        Stroke::new(1.0, crate::Theme::ACCENT)
+    } else {
+        visuals.bg_stroke
+    };
+    let fg = if selected {
+        crate::Theme::accent_soft_fg(ui.visuals())
+    } else {
+        visuals.fg_stroke.color
+    };
+
+    ui.painter().rect(
+        rect,
+        visuals.corner_radius,
+        bg,
+        border,
+        egui::StrokeKind::Inside,
+    );
+
+    let icon_rect = Rect::from_center_size(
+        pos2(rect.min.x + pad_x + icon_size * 0.5, rect.center().y),
+        vec2(icon_size, icon_size),
+    );
+    paint_icon(ui.painter(), icon_rect, icon, fg);
+
+    let text_pos = pos2(
+        icon_rect.max.x + gap,
+        rect.center().y - galley.size().y * 0.5,
+    );
+    let text_galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        egui::TextStyle::Button.resolve(ui.style()),
+        fg,
+    );
+    ui.painter().galley(text_pos, text_galley, fg);
+
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::Button, true, selected, tooltip)
+    });
     response.on_hover_text(tooltip)
 }
 

@@ -1,4 +1,4 @@
-use crate::icons::{icon_button, icon_text_button, Icon};
+use crate::icons::{icon_button, icon_text_button, icon_text_toggle_subtle, Icon};
 use crate::{Backend, LilyPondFormat, Theme};
 
 /// Actions requested from the main toolbar.
@@ -10,6 +10,7 @@ pub struct ToolbarActions {
     pub toggle_palettes: bool,
     pub toggle_inspector: bool,
     pub toggle_shortcuts: bool,
+    pub toggle_settings: bool,
     pub zoom_delta: f32,
     pub zoom_reset: bool,
     pub score_replaced: bool,
@@ -80,6 +81,16 @@ impl<'a> Toolbar<'a> {
             }
 
             ui.menu_button("Export", |ui| {
+                if ui.button("PDF (.pdf)").clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("PDF", &["pdf"])
+                        .save_file()
+                    {
+                        let _ = self.backend.export_pdf(&path);
+                    }
+                    ui.close();
+                }
+                ui.separator();
                 if ui.button("MusicXML (.musicxml)").clicked() {
                     if let Some(path) = rfd::FileDialog::new()
                         .add_filter("MusicXML", &["musicxml", "xml"])
@@ -195,12 +206,11 @@ impl<'a> Toolbar<'a> {
 
                 ui.separator();
 
-                if icon_text_button(
+                if icon_text_toggle_subtle(
                     ui,
                     Icon::Palettes,
                     "Palettes",
                     self.show_palettes,
-                    true,
                     "Toggle Palettes panel (F9)",
                 )
                 .clicked()
@@ -208,12 +218,11 @@ impl<'a> Toolbar<'a> {
                     actions.toggle_palettes = true;
                 }
 
-                if icon_text_button(
+                if icon_text_toggle_subtle(
                     ui,
                     Icon::Properties,
                     "Properties",
                     self.show_inspector,
-                    true,
                     "Toggle Properties/Inspector panel (F8)",
                 )
                 .clicked()
@@ -231,6 +240,13 @@ impl<'a> Toolbar<'a> {
                 {
                     actions.toggle_shortcuts = true;
                 }
+                if ui
+                    .button("Settings")
+                    .on_hover_text("Appearance & LilyPond path settings")
+                    .clicked()
+                {
+                    actions.toggle_settings = true;
+                }
                 if !self.show_start {
                     ui.separator();
                     let dirty_mark = if self.backend.is_dirty() { " *" } else { "" };
@@ -241,9 +257,13 @@ impl<'a> Toolbar<'a> {
                     };
                     ui.add(
                         egui::Label::new(
-                            egui::RichText::new(format!("{title}{dirty_mark}"))
-                                .color(Theme::MUTED_TEXT)
-                                .small(),
+                            egui::RichText::new(format!("{title}{dirty_mark}")).color(
+                                if self.backend.is_dirty() {
+                                    Theme::insert_text(ui.visuals())
+                                } else {
+                                    ui.visuals().text_color()
+                                },
+                            ),
                         )
                         .truncate(),
                     );

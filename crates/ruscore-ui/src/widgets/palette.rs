@@ -1,7 +1,7 @@
 use crate::fonts::smufl;
-use crate::icons::{icon_button, icon_text_button, inline_icon, paint_icon, smufl_button, Icon};
+use crate::icons::{icon_button, icon_text_button, inline_icon, smufl_button, Icon};
 use crate::{Backend, Theme};
-use ruscore_core::{Articulation, Clef, Duration, Dynamic, NoteAddr, Step};
+use ruscore_core::{Articulation, Clef, Duration, Dynamic, HairpinKind, NoteAddr, Step};
 
 /// Actions triggered from the MuseScore-style Note Input toolbar.
 #[derive(Default)]
@@ -19,6 +19,7 @@ pub struct NoteInputToolbarActions {
     pub clear_voice_all: bool,
     pub hide_empty_rests: bool,
     pub toggle_filter: bool,
+    pub toggle_piano: bool,
     pub toggle_slur: bool,
     pub toggle_triplet: bool,
 }
@@ -77,7 +78,7 @@ impl Palette {
             if icon_button(
                 ui,
                 Icon::NoteInput,
-                32.0,
+                28.0,
                 self.note_input_active,
                 true,
                 "Toggle Note Input mode (N)",
@@ -100,11 +101,11 @@ impl Palette {
                     .color(if self.insert_mode {
                         egui::Color32::WHITE
                     } else {
-                        Theme::MUTED_TEXT
+                        Theme::muted_text(ui.visuals())
                     }),
             )
             .fill(if self.insert_mode {
-                egui::Color32::from_rgb(204, 118, 28)
+                Theme::INSERT
             } else {
                 egui::Color32::TRANSPARENT
             })
@@ -128,7 +129,7 @@ impl Palette {
 
             for (dur, icon, tip) in durations {
                 let selected = self.duration == dur;
-                if icon_button(ui, icon, 32.0, selected, true, tip).clicked() {
+                if icon_button(ui, icon, 28.0, selected, true, tip).clicked() {
                     self.duration = dur.clone();
                     if has_selection && !self.note_input_active {
                         actions.duration_changed = Some((dur, self.dot_count));
@@ -157,7 +158,7 @@ impl Palette {
             if icon_button(
                 ui,
                 Icon::Rest,
-                32.0,
+                28.0,
                 self.is_rest,
                 true,
                 "Rest mode (0)",
@@ -172,7 +173,7 @@ impl Palette {
                 (0i8, Icon::Natural, "Natural (=)"),
                 (1i8, Icon::Sharp, "Sharp (+)"),
             ] {
-                if icon_button(ui, icon, 30.0, self.accidental == alt, true, tip).clicked() {
+                if icon_button(ui, icon, 28.0, self.accidental == alt, true, tip).clicked() {
                     self.accidental = alt;
                 }
             }
@@ -193,14 +194,14 @@ impl Palette {
 
             ui.add_enabled_ui(has_selection, |ui| {
                 if ui
-                    .button("Slur")
+                    .add(egui::Button::new("Slur").min_size(egui::vec2(38.0, 26.0)))
                     .on_hover_text("Toggle slur on selected range or next note (S)")
                     .clicked()
                 {
                     actions.toggle_slur = true;
                 }
                 if ui
-                    .button("3:2")
+                    .add(egui::Button::new("3:2").min_size(egui::vec2(34.0, 26.0)))
                     .on_hover_text("Toggle triplet on selected note(s) (Ctrl+3)")
                     .clicked()
                 {
@@ -293,7 +294,7 @@ impl Palette {
                 let tip = format!("Voice {} (Ctrl+Alt+{})", v + 1, v + 1);
                 let btn = egui::Button::new(format!("V{}", v + 1))
                     .selected(selected)
-                    .min_size(egui::vec2(26.0, 24.0));
+                    .min_size(egui::vec2(28.0, 26.0));
                 if ui.add(btn).on_hover_text(tip).clicked() {
                     actions.set_voice = Some(v);
                 }
@@ -335,6 +336,13 @@ impl Palette {
             {
                 actions.toggle_filter = true;
             }
+            if ui
+                .add(egui::Button::new("Piano").min_size(egui::vec2(42.0, 26.0)))
+                .on_hover_text("Toggle on-screen virtual piano (P)")
+                .clicked()
+            {
+                actions.toggle_piano = true;
+            }
         });
 
         actions
@@ -352,7 +360,7 @@ impl Palette {
             egui::Label::new(
                 egui::RichText::new("Click to apply to score or selection")
                     .small()
-                    .color(Theme::MUTED_TEXT),
+                    .color(Theme::muted_text(ui.visuals())),
             )
             .wrap(),
         );
@@ -388,7 +396,8 @@ impl Palette {
                         });
                     }
 
-                    ui.horizontal_wrapped(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
                         for (clef, glyph, tip) in [
                             (Clef::Treble, smufl::G_CLEF, "Treble clef"),
                             (Clef::Bass, smufl::F_CLEF, "Bass clef"),
@@ -400,8 +409,8 @@ impl Palette {
                             if smufl_button(
                                 ui,
                                 glyph,
-                                egui::vec2(34.0, 34.0),
-                                20.0,
+                                egui::vec2(30.0, 30.0),
+                                18.0,
                                 false,
                                 true,
                                 label_tip,
@@ -470,9 +479,10 @@ impl Palette {
                         {
                             backend.set_tempo(bpm);
                         }
-                        ui.label(egui::RichText::new("BPM").small().color(Theme::MUTED_TEXT));
+                        ui.label(egui::RichText::new("BPM").small().color(Theme::muted_text(ui.visuals())));
                     });
                     ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
                         for (name, val) in [
                             ("Largo", 60),
                             ("Andante", 84),
@@ -480,7 +490,11 @@ impl Palette {
                             ("Allegro", 132),
                             ("Presto", 168),
                         ] {
-                            if ui.button(name).clicked() {
+                            if ui
+                                .button(egui::RichText::new(name).small())
+                                .on_hover_text(format!("Set tempo to {val} BPM"))
+                                .clicked()
+                            {
                                 backend.set_tempo(val);
                             }
                         }
@@ -521,6 +535,64 @@ impl Palette {
                             .clicked()
                         {
                             backend.set_notes_dynamic(selected, None);
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        let enabled = !selected.is_empty();
+                        for (kind, label, tip) in [
+                            (
+                                HairpinKind::Crescendo,
+                                "Cresc. <",
+                                "Add crescendo hairpin across selection",
+                            ),
+                            (
+                                HairpinKind::Decrescendo,
+                                "Dim. >",
+                                "Add decrescendo hairpin across selection",
+                            ),
+                        ] {
+                            if ui
+                                .add_enabled(enabled, egui::Button::new(label))
+                                .on_hover_text(tip)
+                                .clicked()
+                            {
+                                let first = &selected[0];
+                                let last_in_meas = selected
+                                    .iter()
+                                    .filter(|a| {
+                                        a.part == first.part
+                                            && a.staff == first.staff
+                                            && a.measure == first.measure
+                                            && a.voice == first.voice
+                                    })
+                                    .map(|a| a.note)
+                                    .max()
+                                    .unwrap_or(first.note);
+                                let max_note = backend
+                                    .score()
+                                    .parts
+                                    .get(first.part)
+                                    .and_then(|p| p.staves.get(first.staff))
+                                    .and_then(|s| s.measures.get(first.measure))
+                                    .and_then(|m| m.voices.get(first.voice))
+                                    .map(|v| v.len().saturating_sub(1))
+                                    .unwrap_or(last_in_meas);
+                                let end_note = if last_in_meas == first.note && first.note < max_note
+                                {
+                                    first.note + 1
+                                } else {
+                                    last_in_meas
+                                };
+                                backend.add_hairpin(
+                                    first.part,
+                                    first.staff,
+                                    first.measure,
+                                    first.voice,
+                                    first.note,
+                                    end_note,
+                                    kind,
+                                );
+                            }
                         }
                     });
                 });
@@ -593,6 +665,17 @@ impl Palette {
                         .and_then(|p| p.staves.first())
                         .and_then(|s| s.measures.get(target_measure))
                         .map_or((false, false), |m| (m.system_break, m.page_break));
+                    ui.horizontal(|ui| {
+                        ui.label("Bars / Line:");
+                        let mut bpl = backend.bars_per_line();
+                        if ui
+                            .add(egui::DragValue::new(&mut bpl).range(1..=16))
+                            .on_hover_text("Number of measures per system row")
+                            .changed()
+                        {
+                            backend.set_bars_per_line(bpl);
+                        }
+                    });
                     ui.horizontal_wrapped(|ui| {
                         if ui
                             .selectable_label(sys_break, "System Break")
@@ -668,8 +751,8 @@ fn key_button(
     selected: bool,
     tooltip: &str,
 ) -> egui::Response {
-    let w = if acc.is_some() { 34.0 } else { 26.0 };
-    let h = 24.0;
+    let w = if acc.is_some() { 38.0 } else { 28.0 };
+    let h = 26.0;
     let (rect, response) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::click());
     let visuals = ui.style().interact_selectable(&response, selected);
     let bg = if selected {
@@ -695,18 +778,31 @@ fn key_button(
         .painter()
         .layout_no_wrap(letter.to_string(), font_id, fg);
     if let Some(icon) = acc {
-        let total_w = galley.size().x + 11.0;
+        let glyph = match icon {
+            Icon::Flat => smufl::FLAT,
+            Icon::Sharp => smufl::SHARP,
+            _ => smufl::NATURAL,
+        };
+        let acc_w = 10.0;
+        let gap = 2.0;
+        let total_w = galley.size().x + gap + acc_w;
         let x0 = rect.center().x - total_w * 0.5;
         ui.painter().galley(
             egui::pos2(x0, rect.center().y - galley.size().y * 0.5),
             galley,
             fg,
         );
-        let icon_rect = egui::Rect::from_center_size(
-            egui::pos2(x0 + total_w - 5.0, rect.center().y - 1.0),
-            egui::vec2(11.0, 13.0),
+        let acc_font = egui::FontId::new(
+            17.5,
+            egui::FontFamily::Name(crate::fonts::MUSIC_FONT_FAMILY.into()),
         );
-        paint_icon(ui.painter(), icon_rect, icon, fg);
+        ui.painter().text(
+            egui::pos2(x0 + total_w - acc_w * 0.5, rect.center().y - 1.0),
+            egui::Align2::CENTER_CENTER,
+            glyph,
+            acc_font,
+            fg,
+        );
     } else {
         let pos = egui::pos2(
             rect.center().x - galley.size().x * 0.5,
@@ -715,5 +811,8 @@ fn key_button(
         ui.painter().galley(pos, galley, fg);
     }
 
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::Button, true, selected, tooltip)
+    });
     response.on_hover_text(tooltip)
 }

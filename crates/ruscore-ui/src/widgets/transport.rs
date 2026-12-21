@@ -54,8 +54,31 @@ impl Transport {
             ui.separator();
 
             let metro = backend.metronome_enabled();
+            let metro_btn = egui::Button::new(
+                egui::RichText::new("Metronome")
+                    .small()
+                    .color(if metro {
+                        Theme::accent_soft_fg(ui.visuals())
+                    } else {
+                        ui.visuals().text_color()
+                    }),
+            )
+            .fill(if metro {
+                Theme::accent_soft(ui.visuals())
+            } else {
+                ui.visuals().widgets.inactive.bg_fill
+            })
+            .stroke(egui::Stroke::new(
+                1.0,
+                if metro {
+                    Theme::ACCENT
+                } else {
+                    Theme::border(ui.visuals())
+                },
+            ))
+            .min_size(egui::vec2(72.0, 26.0));
             if ui
-                .selectable_label(metro, "Metronome")
+                .add(metro_btn)
                 .on_hover_text("Toggle metronome click track during playback")
                 .clicked()
             {
@@ -105,7 +128,7 @@ impl Transport {
             let mode_badge = if note_input_active {
                 ("NOTE INPUT (N)", Theme::ACCENT)
             } else {
-                ("NORMAL", Theme::MUTED_TEXT)
+                ("NORMAL", Theme::muted_text(ui.visuals()))
             };
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -118,9 +141,9 @@ impl Transport {
                 );
                 ui.separator();
                 let (ins_text, ins_color) = if insert_mode {
-                    ("INSERT (I)", egui::Color32::from_rgb(235, 148, 52))
+                    ("INSERT (I)", Theme::insert_text(ui.visuals()))
                 } else {
-                    ("OVERWRITE", Theme::MUTED_TEXT)
+                    ("OVERWRITE", Theme::muted_text(ui.visuals()))
                 };
                 ui.label(egui::RichText::new(ins_text).small().strong().color(ins_color));
                 ui.separator();
@@ -128,14 +151,27 @@ impl Transport {
                     egui::RichText::new(format!("V{}", active_voice + 1))
                         .small()
                         .strong()
-                        .color(Theme::MUTED_TEXT),
+                        .color(Theme::muted_text(ui.visuals())),
                 );
+                if let Some(addr) = play_from {
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new(format!("Bar {}", addr.measure + 1))
+                            .small()
+                            .strong()
+                            .color(if ui.visuals().dark_mode {
+                                Theme::ACCENT_HOVER
+                            } else {
+                                Theme::ACCENT
+                            }),
+                    );
+                }
                 ui.separator();
                 if let Some((msg, is_error)) = backend.status_message() {
                     let color = if is_error {
                         Theme::ERROR_TEXT
                     } else {
-                        Theme::MUTED_TEXT
+                        Theme::muted_text(ui.visuals())
                     };
                     ui.add(egui::Label::new(egui::RichText::new(msg).small().color(color)).truncate());
                 }
@@ -143,7 +179,8 @@ impl Transport {
         });
 
         if playing {
-            ui.ctx().request_repaint();
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(16));
         }
 
         changed

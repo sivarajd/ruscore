@@ -1787,6 +1787,125 @@ impl AppScore {
         }))
     }
 
+    /// Set or clear verse-1 lyric text on a note.
+    pub fn set_lyric(
+        &mut self,
+        addr: &NoteAddr,
+        text: Option<String>,
+    ) -> Result<ChangeHint, acorde_core::Error> {
+        self.set_lyric_full(addr, text, "single", false, Some(1))
+    }
+
+    /// Set or clear a lyric syllable with explicit syllabic position (`single`/`begin`/`middle`/`end`),
+    /// melisma extender flag, and verse number.
+    pub fn set_lyric_full(
+        &mut self,
+        addr: &NoteAddr,
+        text: Option<String>,
+        syllabic: &str,
+        extend: bool,
+        verse: Option<u8>,
+    ) -> Result<ChangeHint, acorde_core::Error> {
+        let lyric = text.and_then(|s| {
+            let trimmed = s.trim().to_string();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(Lyric {
+                    placement_above: None,
+                    text: trimmed,
+                    syllabic: syllabic.to_string(),
+                    extend,
+                })
+            }
+        });
+        let cmd = commands::build_set_lyric_cmd(addr, lyric, verse)?;
+        self.engine.apply(cmd)
+    }
+
+    /// Add a crescendo or decrescendo hairpin wedge within a measure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_hairpin(
+        &mut self,
+        part: usize,
+        staff: usize,
+        measure: usize,
+        voice: usize,
+        start_note: usize,
+        end_note: usize,
+        kind: HairpinKind,
+    ) -> Result<ChangeHint, acorde_core::Error> {
+        let (s, e) = if start_note <= end_note {
+            (start_note, end_note)
+        } else {
+            (end_note, start_note)
+        };
+        let cmd = commands::build_add_hairpin_cmd(part, staff, measure, voice, s, e, kind)?;
+        self.engine.apply(cmd)
+    }
+
+    /// Toggle grace note status on a note (`slash = true` for acciaccatura, `false` for appoggiatura).
+    pub fn set_grace(
+        &mut self,
+        addr: &NoteAddr,
+        is_grace: bool,
+        slash: bool,
+    ) -> Result<ChangeHint, acorde_core::Error> {
+        let cmd = commands::build_set_grace_cmd(addr, is_grace, slash)?;
+        self.engine.apply(cmd)
+    }
+
+    /// Set or clear an ottava marking (`8va`, `8vb`, `15ma`, `15mb`) on a note/range.
+    pub fn set_ottava(
+        &mut self,
+        start: &NoteAddr,
+        end: Option<&NoteAddr>,
+        kind: Option<OttavaKind>,
+    ) -> Result<ChangeHint, acorde_core::Error> {
+        let mut commands = vec![commands::build_set_ottava_cmd(start, kind, false)?];
+        if let Some(end_addr) = end {
+            if end_addr != start {
+                commands.push(commands::build_set_ottava_cmd(
+                    end_addr,
+                    None,
+                    kind.is_some(),
+                )?);
+            }
+        }
+        self.engine.apply(Command::Batch(BatchCmd {
+            commands,
+            label: Some("Set Ottava".to_string()),
+        }))
+    }
+
+    /// Set or clear a volta bracket (`1`, `2`, ...) on a measure.
+    pub fn set_volta(
+        &mut self,
+        measure_index: usize,
+        number: Option<u8>,
+    ) -> Result<ChangeHint, acorde_core::Error> {
+        let volta = number.map(|n| VoltaBracket {
+            number: n,
+            kind: "begin_end".to_string(),
+            numbers: Vec::new(),
+        });
+        self.engine
+            .apply(Command::SetVolta(SetVoltaCmd { measure_index, volta }))
+    }
+
+    /// Set or clear a navigation mark (`Segno`, `Coda`, `Fine`, `DalSegno`, `DaCapo`, etc.) on a measure.
+    pub fn set_navigation_mark(
+        &mut self,
+        measure_index: usize,
+        mark: Option<String>,
+    ) -> Result<ChangeHint, acorde_core::Error> {
+        self.engine
+            .apply(Command::SetNavigationMark(SetNavigationMarkCmd {
+                measure_index,
+                mark,
+            }))
+    }
+
     /// Serialize all voices of `(part, staff, measure)` for measure copy/paste.
     pub fn copy_measure_json(&self, part: usize, staff: usize, measure: usize) -> Option<String> {
         let m = self
@@ -2503,5 +2622,61 @@ mod tests {
         // Undo restores the previous state cleanly.
         app.undo().unwrap();
         assert!(app.score().parts[0].staves[0].measures[0].voices[0].len() >= 2);
+    }
+
+    #[test]
+    fn lyrics_hairpins_grace_ottava_volta_and_navigation_marks() {
+        let mut app = AppScore::default();
+        app.apply(make_add_note(Step::C, 4, Duration::Quarter)).unwrap();
+        app.apply(make_add_note(Step::D, 4, Duration::Quarter)).unwrap();
+        let a0 = NoteAddr { part: 0, staff: 0, measure: 0, voice: 0, note: 0 };
+        let a1 = NoteAddr { part: 0, staff: 0, measure: 0, voice: 0, note: 1 };
+
+        // Lyric
+        app.set_lyric(&a0, Some("la".to_string())).unwrap();
+        assert_eq!(
+            app.note_at(&a0).unwrap().lyric.as_ref().map(|l| l.text.as_str()),
+            Some("la")
+        );
+        app.set_lyric(&a0, None).unwrap();
+        assert!(app.note_at(&a0).unwrap().lyric.is_none());
+
+        // Hairpin
+        app.add_hairpin(0, 0, 0, 0, 0, 1, HairpinKind::Crescendo).unwrap();
+        assert_eq!(
+            app.note_at(&a0).unwrap().hairpin_start,
+            Some(HairpinKind::Crescendo)
+        );
+        assert!(app.note_at(&a1).unwrap().hairpin_end);
+
+        // Grace note
+        app.set_grace(&a0, true, true).unwrap();
+        assert!(app.note_at(&a0).unwrap().is_grace);
+        assert!(app.note_at(&a0).unwrap().grace_slash);
+        app.set_grace(&a0, false, false).unwrap();
+        assert!(!app.note_at(&a0).unwrap().is_grace);
+
+        // Ottava
+        app.set_ottava(&a0, Some(&a1), Some(OttavaKind::Va8)).unwrap();
+        assert_eq!(
+            app.note_at(&a0).unwrap().ottava_start,
+            Some(OttavaKind::Va8)
+        );
+        assert!(app.note_at(&a1).unwrap().ottava_end);
+
+        // Volta & Navigation mark
+        app.set_volta(0, Some(1)).unwrap();
+        assert_eq!(
+            app.score().parts[0].staves[0].measures[0]
+                .volta
+                .as_ref()
+                .map(|v| v.number),
+            Some(1)
+        );
+        app.set_navigation_mark(0, Some("Segno".to_string())).unwrap();
+        assert_eq!(
+            app.score().parts[0].staves[0].measures[0].navigation.as_deref(),
+            Some("Segno")
+        );
     }
 }

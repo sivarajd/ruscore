@@ -4,7 +4,7 @@ use ruscore_core::{
 };
 use std::fs::File;
 use std::io::BufReader;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -36,6 +36,9 @@ impl Default for ScorePlaybackConfig {
 pub struct AudioEngine {
     _stream: OutputStream,
     sink: Sink,
+    preview_sink: Sink,
+    soundfont: Mutex<Option<Arc<rustysynth::SoundFont>>>,
+    soundfont_path: Mutex<Option<PathBuf>>,
     state: Arc<Mutex<PlaybackState>>,
 }
 
@@ -52,10 +55,14 @@ impl AudioEngine {
     pub fn new() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let (stream, stream_handle) = OutputStream::try_default()?;
         let sink = Sink::try_new(&stream_handle)?;
+        let preview_sink = Sink::try_new(&stream_handle)?;
 
         Ok(Self {
             _stream: stream,
             sink,
+            preview_sink,
+            soundfont: Mutex::new(None),
+            soundfont_path: Mutex::new(None),
             state: Arc::new(Mutex::new(PlaybackState {
                 playing: false,
                 volume: 1.0,
@@ -105,6 +112,31 @@ impl AudioEngine {
         )
     }
 
+    /// Load or clear an optional SoundFont (`.sf2`) used for synthesis.
+    /// When `None`, playback falls back to the built-in 4-harmonic synthesizer.
+    pub fn set_soundfont(&self, path: Option<&Path>) -> Result<(), String> {
+        let Some(p) = path.filter(|p| !p.as_os_str().is_empty()) else {
+            *self.soundfont.lock().unwrap() = None;
+            *self.soundfont_path.lock().unwrap() = None;
+            return Ok(());
+        };
+        if self.soundfont_path.lock().unwrap().as_deref() == Some(p)
+            && self.soundfont.lock().unwrap().is_some()
+        {
+            return Ok(());
+        }
+        let mut file = File::open(p).map_err(|e| format!("Failed to open SoundFont: {e}"))?;
+        let sf = rustysynth::SoundFont::new(&mut file)
+            .map_err(|e| format!("Invalid SoundFont file: {e}"))?;
+        *self.soundfont.lock().unwrap() = Some(Arc::new(sf));
+        *self.soundfont_path.lock().unwrap() = Some(p.to_path_buf());
+        Ok(())
+    }
+
+    pub fn has_soundfont(&self) -> bool {
+        self.soundfont.lock().unwrap().is_some()
+    }
+
     /// Play a score with full options (tempo multiplier, metronome click track, start offset).
     pub fn play_score_with_config(
         &self,
@@ -137,10 +169,19 @@ impl AudioEngine {
             })
             .collect();
 
-        let source = PlaybackSource::new(shifted);
-        let remaining_secs = source.total_duration().map_or(0.0, |d| d.as_secs_f64());
+        let sf_opt = self.soundfont.lock().unwrap().clone();
         self.sink.set_volume(self.state.lock().unwrap().volume);
-        self.sink.append(source);
+        let remaining_secs = if let Some(sf) = sf_opt {
+            let source = SoundFontSource::new(sf, shifted);
+            let secs = source.total_duration().map_or(0.0, |d| d.as_secs_f64());
+            self.sink.append(source);
+            secs
+        } else {
+            let source = PlaybackSource::new(shifted);
+            let secs = source.total_duration().map_or(0.0, |d| d.as_secs_f64());
+            self.sink.append(source);
+            secs
+        };
         self.sink.play();
 
         let mut state = self.state.lock().unwrap();
@@ -224,6 +265,38 @@ impl AudioEngine {
 
     pub fn total_duration_secs(&self) -> f64 {
         self.state.lock().unwrap().total_duration_secs
+    }
+
+    /// Play a short warm preview tone for a single MIDI pitch without stopping score playback.
+    pub fn play_preview_midi(&self, midi: u8) {
+        self.play_preview_chord(&[midi]);
+    }
+
+    /// Play a short warm preview tone for a chord of MIDI pitches.
+    pub fn play_preview_chord(&self, midis: &[u8]) {
+        if midis.is_empty() {
+            return;
+        }
+        let events: Vec<PlaybackEvent> = midis
+            .iter()
+            .map(|&midi| {
+                let mut ev = PlaybackEvent::default();
+                ev.time_secs = 0.0;
+                ev.duration_secs = 0.24;
+                ev.pitch_midi = midi;
+                ev.velocity = 92;
+                ev
+            })
+            .collect();
+        let sf_opt = self.soundfont.lock().unwrap().clone();
+        self.preview_sink.stop();
+        self.preview_sink.set_volume(self.state.lock().unwrap().volume);
+        if let Some(sf) = sf_opt {
+            self.preview_sink.append(SoundFontSource::new(sf, events));
+        } else {
+            self.preview_sink.append(PlaybackSource::new(events));
+        }
+        self.preview_sink.play();
     }
 
     pub fn set_position_secs(&self, secs: f64) {
@@ -467,6 +540,150 @@ impl Source for PlaybackSource {
     fn total_duration(&self) -> Option<Duration> {
         Some(Duration::from_secs_f64(
             self.total_samples as f64 / self.sample_rate as f64,
+        ))
+    }
+}
+
+struct SfMidiEvent {
+    sample: u64,
+    is_on: bool,
+    channel: i32,
+    key: i32,
+    velocity: i32,
+}
+
+/// Optional SoundFont (`.sf2`) synthesizer `Source` backed by pure-Rust `rustysynth`.
+struct SoundFontSource {
+    synth: rustysynth::Synthesizer,
+    events: Vec<SfMidiEvent>,
+    next_event: usize,
+    left: Vec<f32>,
+    right: Vec<f32>,
+    buf_pos: usize,
+    buf_len: usize,
+    current_sample: u64,
+    total_samples: u64,
+}
+
+impl SoundFontSource {
+    const BLOCK_SIZE: usize = 256;
+
+    fn new(soundfont: Arc<rustysynth::SoundFont>, playback_events: Vec<PlaybackEvent>) -> Self {
+        let settings = rustysynth::SynthesizerSettings::new(SAMPLE_RATE as i32);
+        let synth = rustysynth::Synthesizer::new(&soundfont, &settings)
+            .expect("valid soundfont synthesizer settings");
+        let sr = SAMPLE_RATE as f64;
+        let mut events = Vec::with_capacity(playback_events.len() * 2);
+        let mut max_end = 0u64;
+
+        for e in playback_events {
+            let start = (e.time_secs.max(0.0) * sr).round() as u64;
+            let (end, channel, key, velocity) = if e.is_metronome {
+                // GM percussion channel 9: high/low woodblock (76 / 77)
+                let key = if e.pitch_midi <= 76 { 76 } else { 77 };
+                let end = start + (0.08 * sr).ceil() as u64;
+                (end, 9, key, i32::from(e.velocity))
+            } else {
+                let end = ((e.time_secs + e.duration_secs).max(0.0) * sr).ceil() as u64;
+                (end, 0, i32::from(e.pitch_midi), i32::from(e.velocity))
+            };
+            if end <= start {
+                continue;
+            }
+            max_end = max_end.max(end);
+            events.push(SfMidiEvent {
+                sample: start,
+                is_on: true,
+                channel,
+                key,
+                velocity,
+            });
+            events.push(SfMidiEvent {
+                sample: end,
+                is_on: false,
+                channel,
+                key,
+                velocity: 0,
+            });
+        }
+        events.sort_by_key(|e| (e.sample, e.is_on));
+        // Allow short natural release tail.
+        let tail = (0.35 * sr) as u64;
+        let total_samples = (max_end + tail).max(1);
+
+        Self {
+            synth,
+            events,
+            next_event: 0,
+            left: vec![0.0; Self::BLOCK_SIZE],
+            right: vec![0.0; Self::BLOCK_SIZE],
+            buf_pos: 0,
+            buf_len: 0,
+            current_sample: 0,
+            total_samples,
+        }
+    }
+
+    fn render_next_block(&mut self) {
+        let now = self.current_sample;
+        while let Some(ev) = self.events.get(self.next_event) {
+            if ev.sample > now {
+                break;
+            }
+            if ev.is_on {
+                self.synth.note_on(ev.channel, ev.key, ev.velocity);
+            } else {
+                self.synth.note_off(ev.channel, ev.key);
+            }
+            self.next_event += 1;
+        }
+        let next_ev_sample = self
+            .events
+            .get(self.next_event)
+            .map_or(self.total_samples, |e| e.sample);
+        let remaining = self.total_samples.saturating_sub(now) as usize;
+        let to_ev = next_ev_sample.saturating_sub(now) as usize;
+        let count = Self::BLOCK_SIZE.min(remaining).min(to_ev.max(1));
+        self.synth
+            .render(&mut self.left[..count], &mut self.right[..count]);
+        self.buf_pos = 0;
+        self.buf_len = count;
+    }
+}
+
+impl Iterator for SoundFontSource {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<f32> {
+        if self.current_sample >= self.total_samples {
+            return None;
+        }
+        if self.buf_pos >= self.buf_len {
+            self.render_next_block();
+        }
+        let sample = ((self.left[self.buf_pos] + self.right[self.buf_pos]) * 0.5).clamp(-1.0, 1.0);
+        self.buf_pos += 1;
+        self.current_sample += 1;
+        Some(sample)
+    }
+}
+
+impl Source for SoundFontSource {
+    fn current_frame_len(&self) -> Option<usize> {
+        Some((self.total_samples - self.current_sample) as usize)
+    }
+
+    fn channels(&self) -> u16 {
+        CHANNELS
+    }
+
+    fn sample_rate(&self) -> u32 {
+        SAMPLE_RATE
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        Some(Duration::from_secs_f64(
+            self.total_samples as f64 / SAMPLE_RATE as f64,
         ))
     }
 }

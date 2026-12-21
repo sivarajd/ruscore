@@ -5,10 +5,63 @@ use ruscore_core::{
     SetKeySignatureCmd, SetTempoCmd, SetTimeSignatureCmd, SetTransposeCmd,
 };
 use ruscore_io::{load_app_score, save_app_score};
-use ruscore_lilypond::{render_with_lilypond, to_ly};
+use ruscore_lilypond::{render_with_lilypond_at, to_ly};
 use std::path::{Path, PathBuf};
 
 pub use ruscore_lilypond::LilypondFormat as LilyPondFormat;
+
+/// Persisted application settings (`%APPDATA%/RuScore/settings.ini`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AppSettings {
+    pub lilypond_path: String,
+    pub soundfont_path: String,
+    pub theme_mode: crate::ThemeMode,
+}
+
+impl AppSettings {
+    pub fn config_path() -> PathBuf {
+        if let Some(dir) = std::env::var_os("APPDATA")
+            .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
+            .or_else(|| std::env::var_os("HOME"))
+        {
+            PathBuf::from(dir).join("RuScore").join("settings.ini")
+        } else {
+            std::env::temp_dir().join("ruscore_settings.ini")
+        }
+    }
+
+    pub fn load() -> Self {
+        let mut settings = Self::default();
+        let Ok(raw) = std::fs::read_to_string(Self::config_path()) else {
+            return settings;
+        };
+        for line in raw.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                match k.trim() {
+                    "lilypond_path" => settings.lilypond_path = v.trim().to_string(),
+                    "soundfont_path" => settings.soundfont_path = v.trim().to_string(),
+                    "theme_mode" => settings.theme_mode = crate::ThemeMode::from_key(v),
+                    _ => {}
+                }
+            }
+        }
+        settings
+    }
+
+    pub fn save(&self) {
+        let dest = Self::config_path();
+        if let Some(parent) = dest.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let body = format!(
+            "theme_mode={}\nlilypond_path={}\nsoundfont_path={}\n",
+            self.theme_mode.as_str(),
+            self.lilypond_path.trim(),
+            self.soundfont_path.trim()
+        );
+        let _ = std::fs::write(dest, body);
+    }
+}
 
 /// Backend owning the score state, audio engine, and command dispatch.
 ///
@@ -22,20 +75,32 @@ pub struct Backend {
     current_path: Option<PathBuf>,
     tempo_multiplier: f32,
     metronome_enabled: bool,
+    bars_per_line: usize,
     playback_events: Vec<PlaybackEvent>,
     status_message: Option<(String, bool)>,
     bg_tasks: Vec<std::sync::mpsc::Receiver<(String, bool)>>,
+    settings: AppSettings,
+    last_autosave: std::time::Instant,
 }
 
 impl Backend {
     pub fn new() -> Self {
-        let (audio, status_message) = match AudioEngine::new() {
+        let settings = AppSettings::load();
+        let (audio, mut status_message) = match AudioEngine::new() {
             Ok(engine) => (Some(engine), None),
             Err(e) => (
                 None,
                 Some((format!("Audio unavailable: {e}"), true)),
             ),
         };
+        if let Some(engine) = &audio {
+            let sf = settings.soundfont_path.trim();
+            if !sf.is_empty() {
+                if let Err(e) = engine.set_soundfont(Some(Path::new(sf))) {
+                    status_message = Some((format!("SoundFont warning: {e}"), true));
+                }
+            }
+        }
         Self {
             app: AppScore::default_score(),
             audio,
@@ -44,9 +109,98 @@ impl Backend {
             current_path: None,
             tempo_multiplier: 1.0,
             metronome_enabled: false,
+            bars_per_line: 4,
             playback_events: Vec::new(),
             status_message,
             bg_tasks: Vec::new(),
+            settings,
+            last_autosave: std::time::Instant::now(),
+        }
+    }
+
+    pub fn settings(&self) -> &AppSettings {
+        &self.settings
+    }
+
+    pub fn set_settings(&mut self, settings: AppSettings) {
+        let sf_changed = settings.soundfont_path.trim() != self.settings.soundfont_path.trim();
+        settings.save();
+        if sf_changed {
+            if let Some(engine) = &self.audio {
+                let sf = settings.soundfont_path.trim();
+                let res = if sf.is_empty() {
+                    engine.set_soundfont(None)
+                } else {
+                    engine.set_soundfont(Some(Path::new(sf)))
+                };
+                if let Err(e) = res {
+                    self.set_status(format!("SoundFont error: {e}"), true);
+                } else if sf.is_empty() {
+                    self.set_status("Using built-in synthesizer", false);
+                } else {
+                    self.set_status("Loaded SoundFont", false);
+                }
+            }
+        }
+        self.settings = settings;
+    }
+
+    /// Location of the periodic auto-save snapshot used for crash recovery.
+    pub fn recovery_path() -> PathBuf {
+        if let Some(dir) = std::env::var_os("APPDATA")
+            .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
+            .or_else(|| std::env::var_os("HOME"))
+        {
+            PathBuf::from(dir).join("RuScore").join("recovery.musicxml")
+        } else {
+            std::env::temp_dir().join("ruscore_recovery.musicxml")
+        }
+    }
+
+    pub fn has_recovery_file() -> bool {
+        Self::recovery_path().exists()
+    }
+
+    pub fn clear_recovery_file() {
+        let path = Self::recovery_path();
+        if path.exists() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// Periodically snapshot dirty scores (every 30s) for crash recovery.
+    pub fn maybe_autosave(&mut self) {
+        if !self.dirty || self.last_autosave.elapsed() < std::time::Duration::from_secs(30) {
+            return;
+        }
+        let dest = Self::recovery_path();
+        if let Some(parent) = dest.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if save_app_score(&self.app, &dest).is_ok() {
+            self.last_autosave = std::time::Instant::now();
+        }
+    }
+
+    /// Load the crash-recovery snapshot as the active dirty score.
+    pub fn recover_autosave(&mut self) -> bool {
+        let path = Self::recovery_path();
+        match load_app_score(&path) {
+            Ok(app) => {
+                self.stop_audio();
+                self.app = app;
+                self.current_path = None;
+                self.dirty = true;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                self.last_autosave = std::time::Instant::now();
+                Self::clear_recovery_file();
+                self.set_status("Recovered unsaved score snapshot", false);
+                true
+            }
+            Err(e) => {
+                self.set_status(format!("Recovery failed: {e}"), true);
+                false
+            }
         }
     }
 
@@ -106,6 +260,18 @@ impl Backend {
 
     pub fn set_metronome_enabled(&mut self, enabled: bool) {
         self.metronome_enabled = enabled;
+    }
+
+    pub fn bars_per_line(&self) -> usize {
+        self.bars_per_line
+    }
+
+    pub fn set_bars_per_line(&mut self, count: usize) {
+        let clamped = count.clamp(1, 16);
+        if self.bars_per_line != clamped {
+            self.bars_per_line = clamped;
+            self.score_revision = self.score_revision.wrapping_add(1);
+        }
     }
 
     pub fn active_playback_addrs(&self) -> Vec<NoteAddr> {
@@ -171,6 +337,7 @@ impl Backend {
         self.current_path = None;
         self.dirty = false;
         self.score_revision = self.score_revision.wrapping_add(1);
+        Self::clear_recovery_file();
         self.set_status("Created new score (Piano, 4/4, 8 measures)", false);
     }
 
@@ -826,6 +993,128 @@ impl Backend {
         }
     }
 
+    pub fn set_lyric(&mut self, addr: &NoteAddr, text: Option<String>) -> bool {
+        self.set_lyric_full(addr, text, "single", false, Some(1))
+    }
+
+    pub fn set_lyric_full(
+        &mut self,
+        addr: &NoteAddr,
+        text: Option<String>,
+        syllabic: &str,
+        extend: bool,
+        verse: Option<u8>,
+    ) -> bool {
+        match self.app.set_lyric_full(addr, text, syllabic, extend, verse) {
+            Ok(_) => {
+                self.dirty = true;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                self.set_status("Updated lyric", false);
+                true
+            }
+            Err(e) => {
+                self.set_status(format!("Lyric failed: {e}"), true);
+                false
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_hairpin(
+        &mut self,
+        part: usize,
+        staff: usize,
+        measure: usize,
+        voice: usize,
+        start_note: usize,
+        end_note: usize,
+        kind: ruscore_core::HairpinKind,
+    ) -> bool {
+        match self
+            .app
+            .add_hairpin(part, staff, measure, voice, start_note, end_note, kind)
+        {
+            Ok(_) => {
+                self.dirty = true;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                self.set_status("Added hairpin", false);
+                true
+            }
+            Err(e) => {
+                self.set_status(format!("Hairpin failed: {e}"), true);
+                false
+            }
+        }
+    }
+
+    pub fn set_grace(&mut self, addr: &NoteAddr, is_grace: bool, slash: bool) -> bool {
+        match self.app.set_grace(addr, is_grace, slash) {
+            Ok(_) => {
+                self.dirty = true;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                self.set_status("Updated grace note", false);
+                true
+            }
+            Err(e) => {
+                self.set_status(format!("Grace note failed: {e}"), true);
+                false
+            }
+        }
+    }
+
+    pub fn set_ottava(
+        &mut self,
+        start: &NoteAddr,
+        end: Option<&NoteAddr>,
+        kind: Option<ruscore_core::OttavaKind>,
+    ) -> bool {
+        match self.app.set_ottava(start, end, kind) {
+            Ok(_) => {
+                self.dirty = true;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                self.set_status("Updated ottava", false);
+                true
+            }
+            Err(e) => {
+                self.set_status(format!("Ottava failed: {e}"), true);
+                false
+            }
+        }
+    }
+
+    pub fn set_volta(&mut self, measure_index: usize, number: Option<u8>) -> bool {
+        match self.app.set_volta(measure_index, number) {
+            Ok(_) => {
+                self.dirty = true;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                self.set_status(format!("Updated ending on bar {}", measure_index + 1), false);
+                true
+            }
+            Err(e) => {
+                self.set_status(format!("Volta failed: {e}"), true);
+                false
+            }
+        }
+    }
+
+    pub fn set_navigation_mark(&mut self, measure_index: usize, mark: Option<String>) -> bool {
+        match self.app.set_navigation_mark(measure_index, mark) {
+            Ok(_) => {
+                self.dirty = true;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                self.set_status(
+                    format!("Updated navigation mark on bar {}", measure_index + 1),
+                    false,
+                );
+                true
+            }
+            Err(e) => {
+                self.set_status(format!("Navigation mark failed: {e}"), true);
+                false
+            }
+        }
+    }
+
     pub fn copy_measure_json(&self, part: usize, staff: usize, measure: usize) -> Option<String> {
         self.app.copy_measure_json(part, staff, measure)
     }
@@ -964,6 +1253,32 @@ impl Backend {
             .map_or(0.0, AudioEngine::total_duration_secs)
     }
 
+    pub fn preview_midi(&self, midi: u8) {
+        if let Some(audio) = &self.audio {
+            audio.play_preview_midi(midi);
+        }
+    }
+
+    pub fn preview_note(&self, note: &ruscore_core::Note) {
+        if note.is_rest || note.pitches.is_empty() {
+            return;
+        }
+        let midis: Vec<u8> = note
+            .pitches
+            .iter()
+            .map(|p| p.to_midi().clamp(0, 127) as u8)
+            .collect();
+        if let Some(audio) = &self.audio {
+            audio.play_preview_chord(&midis);
+        }
+    }
+
+    pub fn preview_addr(&self, addr: &NoteAddr) {
+        if let Some(note) = self.app.note_at(addr) {
+            self.preview_note(note);
+        }
+    }
+
     pub fn load_score(&mut self, path: &Path) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         self.stop_audio();
         match load_app_score(path) {
@@ -972,6 +1287,7 @@ impl Backend {
                 self.current_path = Some(path.to_path_buf());
                 self.dirty = false;
                 self.score_revision = self.score_revision.wrapping_add(1);
+                Self::clear_recovery_file();
                 crate::pages::start::record_recent_score(path);
                 self.set_status(
                     format!(
@@ -994,6 +1310,7 @@ impl Backend {
             Ok(()) => {
                 self.current_path = Some(path.to_path_buf());
                 self.dirty = false;
+                Self::clear_recovery_file();
                 crate::pages::start::record_recent_score(path);
                 self.set_status(
                     format!(
@@ -1006,6 +1323,26 @@ impl Backend {
             }
             Err(e) => {
                 self.set_status(format!("Failed to save score: {e}"), true);
+                Err(e)
+            }
+        }
+    }
+
+    pub fn export_pdf(
+        &mut self,
+        path: &Path,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        match crate::fonts::export_score_pdf_with_bars(
+            self.app.score(),
+            path,
+            self.bars_per_line,
+        ) {
+            Ok(()) => {
+                self.set_status(format!("Exported PDF to {}", path.display()), false);
+                Ok(())
+            }
+            Err(e) => {
+                self.set_status(format!("PDF export failed: {e}"), true);
                 Err(e)
             }
         }
@@ -1027,7 +1364,12 @@ impl Backend {
         format: LilyPondFormat,
     ) -> Result<PathBuf, Box<dyn std::error::Error + Send + Sync>> {
         let ly = to_ly(self.app.score());
-        match render_with_lilypond(&ly, output_path, format) {
+        let custom_bin = if self.settings.lilypond_path.trim().is_empty() {
+            None
+        } else {
+            Some(Path::new(self.settings.lilypond_path.trim()))
+        };
+        match render_with_lilypond_at(&ly, output_path, format, custom_bin) {
             Ok(out_path) => {
                 self.set_status(format!("Compiled LilyPond: {}", out_path.display()), false);
                 Ok(out_path)
@@ -1042,11 +1384,17 @@ impl Backend {
     /// Run LilyPond compilation on a background thread so the UI stays responsive.
     pub fn compile_lilypond_async(&mut self, output_path: PathBuf, format: LilyPondFormat) {
         let ly = to_ly(self.app.score());
+        let custom_bin = if self.settings.lilypond_path.trim().is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(self.settings.lilypond_path.trim()))
+        };
         let (tx, rx) = std::sync::mpsc::channel();
         self.bg_tasks.push(rx);
         self.set_status("Compiling LilyPond...", false);
         std::thread::spawn(move || {
-            let msg = match render_with_lilypond(&ly, &output_path, format) {
+            let msg = match render_with_lilypond_at(&ly, &output_path, format, custom_bin.as_deref())
+            {
                 Ok(out_path) => (format!("Compiled LilyPond: {}", out_path.display()), false),
                 Err(e) => (format!("LilyPond failed: {e}"), true),
             };

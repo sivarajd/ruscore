@@ -111,6 +111,46 @@ impl Theme {
         }
     }
 
+    /// Flatten the plain egui buttons in this scope: no resting fill, a soft fill on hover.
+    /// With `outline` the thin border stays, so buttons next to fields still read as controls.
+    pub fn flatten_buttons(ui: &mut egui::Ui, outline: bool) {
+        let hover = Self::ghost_hover(ui.visuals());
+        let v = ui.visuals_mut();
+        v.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+        for state in [&mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
+            state.weak_bg_fill = hover;
+        }
+        if outline {
+            let edge = Stroke::new(1.0, Self::border(v));
+            v.widgets.inactive.bg_stroke = edge;
+            v.widgets.hovered.bg_stroke = edge;
+            // Text fields look like the other fields, not greyed out.
+            v.text_edit_bg_color = Some(Color32::TRANSPARENT);
+        } else {
+            v.widgets.inactive.bg_stroke = Stroke::NONE;
+            v.widgets.hovered.bg_stroke = Stroke::NONE;
+            v.widgets.active.bg_stroke = Stroke::NONE;
+        }
+    }
+
+    /// Hover fill for flat controls: a light wash over the panel in either mode.
+    pub fn ghost_hover(visuals: &egui::Visuals) -> Color32 {
+        if visuals.dark_mode {
+            Color32::from_white_alpha(20)
+        } else {
+            Color32::from_black_alpha(13)
+        }
+    }
+
+    /// Text that acts as a link, readable on the panel background in either mode.
+    pub fn link(visuals: &egui::Visuals) -> Color32 {
+        if visuals.dark_mode {
+            visuals.hyperlink_color
+        } else {
+            Color32::from_rgb(18, 78, 160)
+        }
+    }
+
     pub fn accent_soft_fg(visuals: &egui::Visuals) -> Color32 {
         if visuals.dark_mode {
             Color32::WHITE

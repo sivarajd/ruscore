@@ -1,7 +1,8 @@
-use crate::fonts::smufl;
-use crate::icons::{icon_button, icon_text_button, inline_icon, smufl_button, Icon};
+use crate::icons::{icon_button, icon_text_button, Icon};
 use crate::{Backend, Theme};
-use ruscore_core::{Articulation, Clef, Duration, Dynamic, HairpinKind, NoteAddr, Step};
+use super::palette_catalog::{Action, Art, Item, Section, Target, SECTIONS};
+use super::sidebar::{fit_glyph, grid_cell, key_letter, section, stacked_numerals, TIME_SIZE};
+use ruscore_core::{tempo_in_force, Duration, NoteAddr, Step};
 
 /// Actions triggered from the MuseScore-style Note Input toolbar.
 #[derive(Default)]
@@ -35,8 +36,10 @@ pub struct Palette {
     duration: Duration,
     dot_count: u8,
     is_rest: bool,
-    target_part: usize,
-    target_staff: usize,
+    /// Sections showing their less common items.
+    more_open: std::collections::HashSet<&'static str>,
+    /// What is typed in the Text section.
+    text_entry: String,
 }
 
 impl Default for Palette {
@@ -51,8 +54,8 @@ impl Default for Palette {
             duration: Duration::Quarter,
             dot_count: 0,
             is_rest: false,
-            target_part: 0,
-            target_staff: 0,
+            more_open: std::collections::HashSet::new(),
+            text_entry: String::new(),
         }
     }
 }
@@ -194,14 +197,14 @@ impl Palette {
 
             ui.add_enabled_ui(has_selection, |ui| {
                 if ui
-                    .add(egui::Button::new("Slur").min_size(egui::vec2(38.0, 26.0)))
+                    .add(egui::Button::new("Slur").min_size(egui::vec2(38.0, 28.0)))
                     .on_hover_text("Toggle slur on selected range or next note (S)")
                     .clicked()
                 {
                     actions.toggle_slur = true;
                 }
                 if ui
-                    .add(egui::Button::new("3:2").min_size(egui::vec2(34.0, 26.0)))
+                    .add(egui::Button::new("3:2").min_size(egui::vec2(34.0, 28.0)))
                     .on_hover_text("Toggle triplet on selected note(s) (Ctrl+3)")
                     .clicked()
                 {
@@ -289,41 +292,58 @@ impl Palette {
             ui.separator();
 
             // Voice selector (V1–V4)
+            // The selected one opens a menu of what can be done with that voice.
             for v in 0..4 {
-                let selected = self.active_voice == v;
-                let tip = format!("Voice {} (Ctrl+Alt+{})", v + 1, v + 1);
-                let btn = egui::Button::new(format!("V{}", v + 1))
-                    .selected(selected)
-                    .min_size(egui::vec2(28.0, 26.0));
-                if ui.add(btn).on_hover_text(tip).clicked() {
-                    actions.set_voice = Some(v);
+                let v_num = v + 1;
+                if self.active_voice != v {
+                    let btn = egui::Button::new(format!("V{v_num}")).min_size(egui::vec2(28.0, 28.0));
+                    let tip = format!("Voice {v_num} (Ctrl+Alt+{v_num})");
+                    if ui.add(btn).on_hover_text(tip).clicked() {
+                        actions.set_voice = Some(v);
+                    }
+                    continue;
                 }
+                let arrow = egui::IdSalt::new("voice_menu_arrow");
+                let space = egui::Atom::custom(arrow, egui::vec2(8.0, 8.0));
+                let btn = egui::Button::new((format!("V{v_num}"), space))
+                    .selected(true)
+                    .min_size(egui::vec2(28.0, 28.0));
+                let drawn = btn.atom_ui(ui);
+                if let Some(rect) = drawn.rect(arrow) {
+                    let c = rect.center();
+                    let tip = [egui::vec2(-4.0, -2.0), egui::vec2(4.0, -2.0), egui::vec2(0.0, 3.0)];
+                    ui.painter().add(egui::Shape::convex_polygon(
+                        tip.map(|p| c + p).to_vec(),
+                        ui.visuals().selection.stroke.color,
+                        egui::Stroke::NONE,
+                    ));
+                }
+                let button = drawn.response.on_hover_text(format!("Voice {v_num}: more actions"));
+                egui::Popup::menu(&button).show(|ui| {
+                    if ui
+                        .button(format!("Clear V{v_num} in selected bar(s)"))
+                        .clicked()
+                    {
+                        actions.clear_voice_selection = true;
+                        ui.close();
+                    }
+                    if ui
+                        .button(format!("Clear V{v_num} in entire staff"))
+                        .clicked()
+                    {
+                        actions.clear_voice_all = true;
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui
+                        .button(format!("Hide unused rests in V{v_num}"))
+                        .clicked()
+                    {
+                        actions.hide_empty_rests = true;
+                        ui.close();
+                    }
+                });
             }
-            let v_num = self.active_voice + 1;
-            ui.menu_button(format!("V{v_num} Actions"), |ui| {
-                if ui
-                    .button(format!("Clear V{v_num} in selected bar(s)"))
-                    .clicked()
-                {
-                    actions.clear_voice_selection = true;
-                    ui.close();
-                }
-                if ui
-                    .button(format!("Clear V{v_num} in entire staff"))
-                    .clicked()
-                {
-                    actions.clear_voice_all = true;
-                    ui.close();
-                }
-                ui.separator();
-                if ui
-                    .button(format!("Hide unused rests in V{v_num}"))
-                    .clicked()
-                {
-                    actions.hide_empty_rests = true;
-                    ui.close();
-                }
-            });
 
             ui.separator();
 
@@ -337,7 +357,7 @@ impl Palette {
                 actions.toggle_filter = true;
             }
             if ui
-                .add(egui::Button::new("Piano").min_size(egui::vec2(42.0, 26.0)))
+                .add(egui::Button::new("Piano").min_size(egui::vec2(42.0, 28.0)))
                 .on_hover_text("Toggle on-screen virtual piano (P)")
                 .clicked()
             {
@@ -348,357 +368,67 @@ impl Palette {
         actions
     }
 
-    /// Left MuseScore-style Palettes panel (F9).
+    /// Left Palettes panel (F9): the sections of [`SECTIONS`] that are switched on.
     pub fn palettes_panel(
         &mut self,
         ui: &mut egui::Ui,
         backend: &mut Backend,
         selected: &[NoteAddr],
+        heads: Vec<(NoteAddr, Option<Vec<usize>>)>,
+        at: NoteAddr,
+        bar: usize,
     ) {
-        ui.heading("Palettes");
-        ui.add(
-            egui::Label::new(
-                egui::RichText::new("Click to apply to score or selection")
-                    .small()
-                    .color(Theme::muted_text(ui.visuals())),
-            )
-            .wrap(),
-        );
+        ui.horizontal(|ui| {
+            ui.heading("Palettes");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                Theme::flatten_buttons(ui, true);
+                section_menu(ui, backend);
+            });
+        });
         ui.add_space(4.0);
+        Theme::flatten_buttons(ui, true);
 
+        let mut target = Target { notes: selected, heads, at, bar, text: String::new() };
         egui::ScrollArea::vertical().show(ui, |ui| {
-            // Clefs
-            egui::CollapsingHeader::new("Clefs")
-                .default_open(true)
-                .show(ui, |ui| {
-                    let part_count = backend.score().parts.len().max(1);
-                    self.target_part = self.target_part.min(part_count - 1);
-                    let staff_count = backend
-                        .score()
-                        .parts
-                        .get(self.target_part)
-                        .map_or(1, |p| p.staves.len().max(1));
-                    self.target_staff = self.target_staff.min(staff_count - 1);
-
-                    if part_count > 1 || staff_count > 1 {
-                        ui.horizontal(|ui| {
-                            ui.label("Target:");
+            for palette in SECTIONS {
+                if backend.settings().hidden_palettes.iter().any(|t| t == palette.title) {
+                    continue;
+                }
+                section(ui, palette.title, palette.title, palette.open, |ui| {
+                    match palette.title {
+                        "Tempo" => tempo_field(ui, backend, bar),
+                        "Text" => {
                             ui.add(
-                                egui::DragValue::new(&mut self.target_part)
-                                    .range(0..=part_count - 1)
-                                    .prefix("P"),
+                                egui::TextEdit::singleline(&mut self.text_entry)
+                                    .hint_text("Text to add")
+                                    .desired_width(f32::INFINITY),
                             );
-                            ui.add(
-                                egui::DragValue::new(&mut self.target_staff)
-                                    .range(0..=staff_count - 1)
-                                    .prefix("S"),
-                            );
-                        });
+                            ui.add_space(4.0);
+                        }
+                        _ => {}
                     }
-
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        for (clef, glyph, tip) in [
-                            (Clef::Treble, smufl::G_CLEF, "Treble clef"),
-                            (Clef::Bass, smufl::F_CLEF, "Bass clef"),
-                            (Clef::Alto, smufl::C_CLEF, "Alto clef"),
-                            (Clef::Tenor, smufl::C_CLEF, "Tenor clef"),
-                            (Clef::Percussion, smufl::PERCUSSION_CLEF, "Percussion clef"),
-                        ] {
-                            let label_tip = tip;
-                            if smufl_button(
-                                ui,
-                                glyph,
-                                egui::vec2(30.0, 30.0),
-                                18.0,
-                                false,
-                                true,
-                                label_tip,
-                            )
-                            .clicked()
-                            {
-                                backend.set_clef(self.target_part, self.target_staff, clef);
+                    target.text.clone_from(&self.text_entry);
+                    let more = self.more_open.contains(palette.title);
+                    // A section that fits in one row has no need of a More button.
+                    let row: f32 = palette.items.iter().map(|i| cell_size(ui, i).x).sum();
+                    let one_row = row <= ui.available_width();
+                    item_grid(ui, backend, palette, &target, more || one_row);
+                    let hidden = palette.items.iter().filter(|i| !i.common).count();
+                    let extras = if one_row { 0 } else { hidden };
+                    if extras > 0 {
+                        ui.add_space(2.0);
+                        let label = if more { "Less".to_string() } else { format!("More ({extras})") };
+                        let text = egui::RichText::new(label).size(12.0).color(Theme::link(ui.visuals()));
+                        if ui.add(egui::Button::new(text).frame(false)).clicked() {
+                            if more {
+                                self.more_open.remove(palette.title);
+                            } else {
+                                self.more_open.insert(palette.title);
                             }
                         }
-                    });
+                    }
                 });
-
-            // Time signatures
-            egui::CollapsingHeader::new("Time Signatures")
-                .default_open(true)
-                .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        for (n, d) in [(4, 4), (3, 4), (2, 4), (6, 8), (2, 2), (5, 4), (7, 8)] {
-                            if ui.button(format!("{n}/{d}")).clicked() {
-                                backend.set_time_signature(n, d);
-                            }
-                        }
-                    });
-                });
-
-            // Key signatures (painted flat/sharp icons avoid missing-glyph tofu)
-            egui::CollapsingHeader::new("Key Signatures")
-                .default_open(true)
-                .show(ui, |ui| {
-                    let current_fifths = backend.score().settings.key_signature.fifths;
-                    ui.horizontal_wrapped(|ui| {
-                        for (fifths, letter, acc) in [
-                            (-4, "A", Some(Icon::Flat)),
-                            (-3, "E", Some(Icon::Flat)),
-                            (-2, "B", Some(Icon::Flat)),
-                            (-1, "F", None),
-                            (0, "C", None),
-                            (1, "G", None),
-                            (2, "D", None),
-                            (3, "A", None),
-                            (4, "E", None),
-                        ] {
-                            let tip = match fifths {
-                                0 => "C major (0 sharps/flats)".to_string(),
-                                n if n > 0 => format!("{letter} major ({n} sharp(s))"),
-                                n => format!("{letter}b major ({} flat(s))", -n),
-                            };
-                            if key_button(ui, letter, acc, current_fifths == fifths, &tip).clicked() {
-                                backend.set_key_signature(fifths);
-                            }
-                        }
-                    });
-                });
-
-            // Tempo (painted quarter-note icon avoids missing-glyph tofu)
-            egui::CollapsingHeader::new("Tempo")
-                .default_open(true)
-                .show(ui, |ui| {
-                    let mut bpm = backend.score().settings.tempo_bpm;
-                    ui.horizontal(|ui| {
-                        inline_icon(ui, Icon::NoteQuarter, 16.0, ui.visuals().text_color());
-                        ui.label("=");
-                        if ui
-                            .add(egui::DragValue::new(&mut bpm).range(20..=300).speed(1))
-                            .changed()
-                        {
-                            backend.set_tempo(bpm);
-                        }
-                        ui.label(egui::RichText::new("BPM").small().color(Theme::muted_text(ui.visuals())));
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-                        for (name, val) in [
-                            ("Largo", 60),
-                            ("Andante", 84),
-                            ("Moderato", 108),
-                            ("Allegro", 132),
-                            ("Presto", 168),
-                        ] {
-                            if ui
-                                .button(egui::RichText::new(name).small())
-                                .on_hover_text(format!("Set tempo to {val} BPM"))
-                                .clicked()
-                            {
-                                backend.set_tempo(val);
-                            }
-                        }
-                    });
-                });
-
-            // Dynamics
-            egui::CollapsingHeader::new("Dynamics")
-                .default_open(true)
-                .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        let enabled = !selected.is_empty();
-                        for (dyn_val, glyph, tip) in [
-                            (Dynamic::Pp, smufl::DYN_PP, "Pianissimo (pp)"),
-                            (Dynamic::P, smufl::DYN_P, "Piano (p)"),
-                            (Dynamic::Mp, smufl::DYN_MP, "Mezzo-piano (mp)"),
-                            (Dynamic::Mf, smufl::DYN_MF, "Mezzo-forte (mf)"),
-                            (Dynamic::F, smufl::DYN_F, "Forte (f)"),
-                            (Dynamic::Ff, smufl::DYN_FF, "Fortissimo (ff)"),
-                        ] {
-                            if smufl_button(
-                                ui,
-                                glyph,
-                                egui::vec2(32.0, 26.0),
-                                18.0,
-                                false,
-                                enabled,
-                                tip,
-                            )
-                            .clicked()
-                            {
-                                backend.set_notes_dynamic(selected, Some(dyn_val));
-                            }
-                        }
-                        if ui
-                            .add_enabled(enabled, egui::Button::new("Clear"))
-                            .on_hover_text("Remove dynamic from selected note(s)")
-                            .clicked()
-                        {
-                            backend.set_notes_dynamic(selected, None);
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        let enabled = !selected.is_empty();
-                        for (kind, label, tip) in [
-                            (
-                                HairpinKind::Crescendo,
-                                "Cresc. <",
-                                "Add crescendo hairpin across selection",
-                            ),
-                            (
-                                HairpinKind::Decrescendo,
-                                "Dim. >",
-                                "Add decrescendo hairpin across selection",
-                            ),
-                        ] {
-                            if ui
-                                .add_enabled(enabled, egui::Button::new(label))
-                                .on_hover_text(tip)
-                                .clicked()
-                            {
-                                let first = &selected[0];
-                                let last_in_meas = selected
-                                    .iter()
-                                    .filter(|a| {
-                                        a.part == first.part
-                                            && a.staff == first.staff
-                                            && a.measure == first.measure
-                                            && a.voice == first.voice
-                                    })
-                                    .map(|a| a.note)
-                                    .max()
-                                    .unwrap_or(first.note);
-                                let max_note = backend
-                                    .score()
-                                    .parts
-                                    .get(first.part)
-                                    .and_then(|p| p.staves.get(first.staff))
-                                    .and_then(|s| s.measures.get(first.measure))
-                                    .and_then(|m| m.voices.get(first.voice))
-                                    .map(|v| v.len().saturating_sub(1))
-                                    .unwrap_or(last_in_meas);
-                                let end_note = if last_in_meas == first.note && first.note < max_note
-                                {
-                                    first.note + 1
-                                } else {
-                                    last_in_meas
-                                };
-                                backend.add_hairpin(
-                                    first.part,
-                                    first.staff,
-                                    first.measure,
-                                    first.voice,
-                                    first.note,
-                                    end_note,
-                                    kind,
-                                );
-                            }
-                        }
-                    });
-                });
-
-            // Articulations
-            egui::CollapsingHeader::new("Articulations")
-                .default_open(true)
-                .show(ui, |ui| {
-                    let enabled = !selected.is_empty();
-                    ui.horizontal_wrapped(|ui| {
-                        for (art, glyph, tip) in [
-                            (Articulation::Staccato, smufl::STACCATO, "Staccato"),
-                            (Articulation::Accent, smufl::ACCENT, "Accent"),
-                            (Articulation::Tenuto, smufl::TENUTO, "Tenuto"),
-                            (Articulation::Marcato, smufl::MARCATO, "Marcato"),
-                            (Articulation::Fermata, smufl::FERMATA, "Fermata"),
-                        ] {
-                            if smufl_button(
-                                ui,
-                                glyph,
-                                egui::vec2(30.0, 28.0),
-                                20.0,
-                                false,
-                                enabled,
-                                tip,
-                            )
-                            .clicked()
-                            {
-                                backend.toggle_notes_articulation(selected, art);
-                            }
-                        }
-                    });
-                });
-
-            let target_measure = selected.first().map_or(0, |a| a.measure);
-
-            // Barlines
-            egui::CollapsingHeader::new("Barlines")
-                .default_open(false)
-                .show(ui, |ui| {
-                    use ruscore_core::Barline;
-                    ui.horizontal_wrapped(|ui| {
-                        for (label, side, barline, tip) in [
-                            ("Normal", "right", Barline::Normal, "Normal single barline"),
-                            ("Double", "right", Barline::Double, "Double barline"),
-                            ("Final", "right", Barline::Final, "Final barline"),
-                            ("|: Start", "left", Barline::RepeatStart, "Start repeat barline"),
-                            (":| End", "right", Barline::RepeatEnd, "End repeat barline"),
-                            (":|: Both", "right", Barline::RepeatBoth, "Double repeat barline"),
-                        ] {
-                            if ui
-                                .button(label)
-                                .on_hover_text(format!("{tip} (bar {})", target_measure + 1))
-                                .clicked()
-                            {
-                                backend.set_barline(target_measure, side, barline);
-                            }
-                        }
-                    });
-                });
-
-            // Layout & Breaks
-            egui::CollapsingHeader::new("Layout & Breaks")
-                .default_open(false)
-                .show(ui, |ui| {
-                    let (sys_break, page_break) = backend
-                        .score()
-                        .parts
-                        .first()
-                        .and_then(|p| p.staves.first())
-                        .and_then(|s| s.measures.get(target_measure))
-                        .map_or((false, false), |m| (m.system_break, m.page_break));
-                    ui.horizontal(|ui| {
-                        ui.label("Bars / Line:");
-                        let mut bpl = backend.bars_per_line();
-                        if ui
-                            .add(egui::DragValue::new(&mut bpl).range(1..=16))
-                            .on_hover_text("Number of measures per system row")
-                            .changed()
-                        {
-                            backend.set_bars_per_line(bpl);
-                        }
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .selectable_label(sys_break, "System Break")
-                            .on_hover_text(format!(
-                                "Toggle system break after bar {} (Enter)",
-                                target_measure + 1
-                            ))
-                            .clicked()
-                        {
-                            backend.set_system_break(target_measure, !sys_break);
-                        }
-                        if ui
-                            .selectable_label(page_break, "Page Break")
-                            .on_hover_text(format!(
-                                "Toggle page break after bar {} (Ctrl+Enter)",
-                                target_measure + 1
-                            ))
-                            .clicked()
-                        {
-                            backend.set_page_break(target_measure, !page_break);
-                        }
-                    });
-                });
+            }
         });
     }
 
@@ -743,76 +473,157 @@ impl Palette {
     }
 }
 
-/// Key signature button that paints a crisp vector accidental after the letter.
-fn key_button(
-    ui: &mut egui::Ui,
-    letter: &str,
-    acc: Option<Icon>,
-    selected: bool,
-    tooltip: &str,
-) -> egui::Response {
-    let w = if acc.is_some() { 38.0 } else { 28.0 };
-    let h = 26.0;
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::click());
-    let visuals = ui.style().interact_selectable(&response, selected);
-    let bg = if selected {
-        Theme::ACCENT
-    } else {
-        visuals.bg_fill
-    };
-    let fg = if selected {
-        egui::Color32::WHITE
-    } else {
-        visuals.fg_stroke.color
-    };
-    ui.painter().rect(
-        rect,
-        visuals.corner_radius,
-        bg,
-        visuals.bg_stroke,
-        egui::StrokeKind::Inside,
-    );
-
-    let font_id = egui::TextStyle::Button.resolve(ui.style());
-    let galley = ui
-        .painter()
-        .layout_no_wrap(letter.to_string(), font_id, fg);
-    if let Some(icon) = acc {
-        let glyph = match icon {
-            Icon::Flat => smufl::FLAT,
-            Icon::Sharp => smufl::SHARP,
-            _ => smufl::NATURAL,
-        };
-        let acc_w = 10.0;
-        let gap = 2.0;
-        let total_w = galley.size().x + gap + acc_w;
-        let x0 = rect.center().x - total_w * 0.5;
-        ui.painter().galley(
-            egui::pos2(x0, rect.center().y - galley.size().y * 0.5),
-            galley,
-            fg,
-        );
-        let acc_font = egui::FontId::new(
-            17.5,
-            egui::FontFamily::Name(crate::fonts::MUSIC_FONT_FAMILY.into()),
-        );
-        ui.painter().text(
-            egui::pos2(x0 + total_w - acc_w * 0.5, rect.center().y - 1.0),
-            egui::Align2::CENTER_CENTER,
-            glyph,
-            acc_font,
-            fg,
-        );
-    } else {
-        let pos = egui::pos2(
-            rect.center().x - galley.size().x * 0.5,
-            rect.center().y - galley.size().y * 0.5,
-        );
-        ui.painter().galley(pos, galley, fg);
-    }
-
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::Role::Button, true, selected, tooltip)
+/// The menu switching sections on and off. It stays open while boxes are ticked.
+fn section_menu(ui: &mut egui::Ui, backend: &mut Backend) {
+    use egui::containers::menu::{MenuButton, MenuConfig};
+    let config = MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    let (response, _) = MenuButton::new("Sections").config(config).ui(ui, |ui| {
+        let mut settings = backend.settings().clone();
+        for palette in SECTIONS {
+            let mut shown = !settings.hidden_palettes.iter().any(|t| t == palette.title);
+            if ui.checkbox(&mut shown, palette.title).changed() {
+                settings.hidden_palettes.retain(|t| t != palette.title);
+                if !shown {
+                    settings.hidden_palettes.push(palette.title.to_string());
+                }
+            }
+        }
+        ui.separator();
+        let any_hidden = !settings.hidden_palettes.is_empty();
+        if ui.add_enabled(any_hidden, egui::Button::new("Show all")).clicked() {
+            settings.hidden_palettes.clear();
+        }
+        if settings != *backend.settings() {
+            backend.set_settings(settings);
+        }
     });
-    response.on_hover_text(tooltip)
+    response.on_hover_text("Choose which sections are shown");
+}
+
+/// Notes a tempo can be counted in.
+const TEMPO_UNITS: [(Duration, u8, &str); 7] = [
+    (Duration::Whole, 0, "Whole note"),
+    (Duration::Half, 1, "Dotted half note"),
+    (Duration::Half, 0, "Half note"),
+    (Duration::Quarter, 1, "Dotted quarter note"),
+    (Duration::Quarter, 0, "Quarter note"),
+    (Duration::Eighth, 1, "Dotted eighth note"),
+    (Duration::Eighth, 0, "Eighth note"),
+];
+
+/// The note a tempo is counted in, as SMuFL metronome glyphs.
+fn tempo_note(unit: &Duration, dots: u8) -> String {
+    let note = match unit {
+        Duration::Whole => '\u{E1D2}',
+        Duration::Half => '\u{E1D3}',
+        Duration::Eighth => '\u{E1D7}',
+        Duration::Sixteenth => '\u{E1D9}',
+        _ => '\u{E1D5}',
+    };
+    let dots = "\u{E1E7}".repeat(usize::from(dots));
+    format!("{note}{}{dots}", if dots.is_empty() { "" } else { "\u{2009}" })
+}
+
+fn tempo_field(ui: &mut egui::Ui, backend: &mut Backend, bar: usize) {
+    let now = tempo_in_force(backend.score(), bar);
+    let mut new = now.clone();
+    ui.horizontal(|ui| {
+        let tip = "Count the tempo in another note";
+        let unit = grid_cell(ui, egui::vec2(48.0, 34.0), false, true, tip, |p, r, color| {
+            let (note, arrow) = r.split_left_right_at_x(r.right() - 16.0);
+            fit_glyph(p, note.shrink(3.0), &tempo_note(&now.unit, now.dots), 34.0, color);
+            let c = arrow.center() - egui::vec2(3.0, 0.0);
+            let tip = [egui::vec2(-4.0, -2.0), egui::vec2(4.0, -2.0), egui::vec2(0.0, 3.0)];
+            let tip = tip.map(|v| c + v).to_vec();
+            p.add(egui::Shape::convex_polygon(tip, color, egui::Stroke::NONE));
+        });
+        egui::Popup::menu(&unit).show(|ui| {
+            ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+            ui.horizontal(|ui| {
+                for (unit, dots, name) in &TEMPO_UNITS {
+                    let on = now.unit == *unit && now.dots == *dots;
+                    let size = egui::vec2(38.0, 38.0);
+                    let cell = grid_cell(ui, size, on, true, name, |p, r, color| {
+                        fit_glyph(p, r.shrink(3.0), &tempo_note(unit, *dots), 34.0, color);
+                    });
+                    if cell.clicked() {
+                        (new.unit, new.dots) = (unit.clone(), *dots);
+                    }
+                }
+            });
+        });
+        ui.label(egui::RichText::new("=").size(16.0));
+        let number = egui::DragValue::new(&mut new.per_minute).range(10..=400).speed(1);
+        ui.spacing_mut().interact_size = egui::vec2(48.0, 28.0);
+        ui.add(number).on_hover_text("Beats per minute");
+        ui.label(egui::RichText::new("BPM").size(14.0).color(Theme::muted_text(ui.visuals())));
+    });
+    if new != now {
+        backend.set_tempo(bar, new);
+    }
+    ui.add_space(4.0);
+}
+
+fn label_font() -> egui::FontId {
+    egui::FontId::proportional(15.0)
+}
+
+fn cell_size(ui: &egui::Ui, item: &Item) -> egui::Vec2 {
+    match item.art {
+        Art::Label(text) => {
+            let galley =
+                ui.painter().layout_no_wrap(text.to_string(), label_font(), egui::Color32::WHITE);
+            egui::vec2((galley.size().x + 16.0).max(38.0), 34.0)
+        }
+        _ if matches!(item.action, Action::Time(..) | Action::TimeSymbol(_)) => egui::vec2(38.0, 42.0),
+        _ => egui::vec2(38.0, 34.0),
+    }
+}
+
+/// The items of one section: the common ones, then the rest when `more` is set.
+fn item_grid(ui: &mut egui::Ui, backend: &mut Backend, palette: &Section, target: &Target, more: bool) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+        for item in palette.items.iter().filter(|i| more || i.common) {
+            let size = cell_size(ui, item);
+            let blocked = item.action.blocked(target);
+            let tip = match blocked {
+                Some(why) => format!("{}\n{why}", item.tip),
+                None => item.tip.to_string(),
+            };
+            let on = item.action.is_on(backend, target);
+            let cell = grid_cell(ui, size, on, blocked.is_none(), &tip, |p, r, color| match item.art {
+                Art::Glyph(glyph) => {
+                    let numeral = matches!(item.action, Action::TimeSymbol(_));
+                    fit_glyph(p, r, glyph, if numeral { TIME_SIZE } else { 60.0 }, color);
+                }
+                Art::Dynamic(letters) => fit_glyph(p, r, &dynamic_glyphs(letters), 30.0, color),
+                Art::Time(n, d) => stacked_numerals(p, r, n, d, color),
+                Art::Key(letter, alter) => key_letter(p, r, letter, alter, color),
+                Art::Label(text) => {
+                    p.text(r.center(), egui::Align2::CENTER_CENTER, text, label_font(), color);
+                }
+                Art::Paint(paint) => paint(p, r, color),
+            });
+            if cell.clicked() {
+                item.action.apply(backend, target, item.tip);
+            }
+        }
+    });
+}
+
+/// Dynamic letters as SMuFL glyphs.
+fn dynamic_glyphs(letters: &str) -> String {
+    letters
+        .chars()
+        .map(|c| match c {
+            'p' => '\u{E520}',
+            'm' => '\u{E521}',
+            'f' => '\u{E522}',
+            'r' => '\u{E523}',
+            's' => '\u{E524}',
+            'z' => '\u{E525}',
+            _ => '\u{E526}',
+        })
+        .collect()
 }

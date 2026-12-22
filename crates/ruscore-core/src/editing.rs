@@ -1,59 +1,142 @@
 use acorde_core::{
-    AddMeasureCmd, BatchCmd, Command, Duration, Note, NoteAddr, PasteVoiceCmd, Score, SetHiddenCmd,
+    AddMeasureCmd, Articulation, BatchCmd, Command, Duration, Note, NoteAddr, PasteVoiceCmd, Score, SetHiddenCmd,
 };
 
 const EPS: f64 = 1e-6;
 
-/// Filter controlling which score layers participate in selection and batch editing (F6).
+/// What takes part in selections, and which marks are copied with the notes (F6).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectionFilter {
+    // What can be selected.
     pub notes: bool,
+    pub grace_notes: bool,
     pub rests: bool,
-    pub dynamics: bool,
-    pub articulations: bool,
-    pub ties: bool,
     pub voices: [bool; 4],
+    // What notes take with them when copied.
+    pub dynamics: bool,
+    pub hairpins: bool,
+    pub articulations: bool,
+    pub ornaments: bool,
+    pub ties: bool,
+    pub slurs: bool,
+    pub lyrics: bool,
+    pub chord_symbols: bool,
+    pub fingering: bool,
+    pub lines: bool,
 }
 
 impl Default for SelectionFilter {
     fn default() -> Self {
-        Self {
-            notes: true,
-            rests: true,
-            dynamics: true,
-            articulations: true,
-            ties: true,
-            voices: [true; 4],
-        }
+        Self::all(true)
     }
 }
 
 impl SelectionFilter {
+    /// Everything on or everything off.
+    pub fn all(on: bool) -> Self {
+        Self {
+            notes: on,
+            grace_notes: on,
+            rests: on,
+            voices: [on; 4],
+            dynamics: on,
+            hairpins: on,
+            articulations: on,
+            ornaments: on,
+            ties: on,
+            slurs: on,
+            lyrics: on,
+            chord_symbols: on,
+            fingering: on,
+            lines: on,
+        }
+    }
+
     pub fn is_all_enabled(&self) -> bool {
-        self.notes
-            && self.rests
-            && self.dynamics
-            && self.articulations
-            && self.ties
-            && self.voices.iter().all(|&v| v)
+        *self == Self::default()
     }
 
     pub fn matches_note(&self, note: &Note, voice: usize) -> bool {
-        if let Some(&enabled) = self.voices.get(voice) {
-            if !enabled {
-                return false;
-            }
-        }
-        if note.is_rest {
+        let kind = if note.is_rest {
             self.rests
+        } else if note.is_grace {
+            self.grace_notes
         } else {
             self.notes
-        }
+        };
+        kind && self.voices.get(voice).copied().unwrap_or(true)
     }
 
-    pub fn reset(&mut self) {
-        *self = Self::default();
+    /// Take the marks that are switched off from a copied note.
+    pub fn strip(&self, note: &mut Note) {
+        if !self.dynamics {
+            note.dynamic = None;
+            note.dynamic_above = None;
+        }
+        if !self.hairpins {
+            note.hairpin_start = None;
+            note.hairpin_above = None;
+            note.hairpin_end = false;
+        }
+        if !self.articulations || !self.ornaments {
+            let hidden = std::mem::take(&mut note.hidden_articulations);
+            let marks = std::mem::take(&mut note.articulations);
+            for (index, mark) in marks.into_iter().enumerate() {
+                let keep = if is_ornament(&mark) { self.ornaments } else { self.articulations };
+                if keep {
+                    if hidden.contains(&index) {
+                        note.hidden_articulations.push(note.articulations.len());
+                    }
+                    note.articulations.push(mark);
+                }
+            }
+        }
+        if !self.ornaments {
+            note.tremolo_pair = None;
+            note.trill_interval_semitones = None;
+            note.trill_line_start = false;
+            note.trill_line_end = false;
+            note.arpeggiate = None;
+            note.arpeggio_number = None;
+            note.glissando_start = false;
+            note.glissando_end = false;
+        }
+        if !self.ties {
+            note.tie_start = false;
+            note.tie_end = false;
+            note.pitch_tie_starts.clear();
+            note.pitch_tie_ends.clear();
+            note.pitch_incoming_partial_ties.clear();
+            note.pitch_tie_sources.clear();
+        }
+        if !self.slurs {
+            note.slur_start = false;
+            note.slur_end = false;
+        }
+        if !self.lyrics {
+            note.lyric = None;
+            note.additional_lyrics.clear();
+        }
+        if !self.chord_symbols {
+            note.chord_symbol = None;
+        }
+        if !self.fingering {
+            note.fingering = None;
+            note.fingerings.clear();
+            note.pitch_fingerings.clear();
+        }
+        if !self.lines {
+            note.ottava_start = None;
+            note.ottava_end = false;
+            note.pedal_start = false;
+            note.pedal_end = false;
+        }
     }
+}
+
+fn is_ornament(mark: &Articulation) -> bool {
+    use Articulation::*;
+    matches!(mark, Trill | Mordent | InvertedMordent | Turn | InvertedTurn | Shake | Tremolo(_))
 }
 
 /// Decompose a positive beat duration into standard (possibly dotted) note values.
@@ -522,6 +605,26 @@ mod tests {
         f.voices[1] = false;
         assert!(f.matches_note(&n, 0));
         assert!(!f.matches_note(&n, 1));
+    }
+
+    #[test]
+    fn copies_leave_out_the_marks_switched_off() {
+        let mut note = pitched(Step::C, 4, Duration::Quarter);
+        note.articulations = vec![Articulation::Trill, Articulation::Staccato, Articulation::Accent];
+        note.hidden_articulations = vec![2];
+        note.slur_start = true;
+        note.fingering = Some(3);
+        let whole = note.clone();
+        SelectionFilter::default().strip(&mut note);
+        assert_eq!(note, whole);
+        SelectionFilter { ornaments: false, slurs: false, ..Default::default() }.strip(&mut note);
+        assert_eq!(note.articulations, [Articulation::Staccato, Articulation::Accent]);
+        assert_eq!(note.hidden_articulations, [1]);
+        assert!(!note.slur_start && note.fingering == Some(3));
+
+        note.is_grace = true;
+        let no_grace = SelectionFilter { grace_notes: false, ..Default::default() };
+        assert!(!no_grace.matches_note(&note, 0) && no_grace.matches_note(&whole, 0));
     }
 
     #[test]

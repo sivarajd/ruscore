@@ -47,6 +47,8 @@ impl<'a> Toolbar<'a> {
 
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 5.0;
+            ui.spacing_mut().interact_size.y = 28.0;
+            Theme::flatten_buttons(ui, false);
 
             if icon_text_button(
                 ui,
@@ -147,7 +149,7 @@ impl<'a> Toolbar<'a> {
             ui.separator();
 
             let can_undo = self.backend.app().can_undo();
-            if icon_button(ui, Icon::Undo, 26.0, false, can_undo, "Undo (Ctrl+Z)").clicked()
+            if icon_button(ui, Icon::Undo, 28.0, false, can_undo, "Undo (Ctrl+Z)").clicked()
                 && can_undo
             {
                 self.backend.undo();
@@ -157,7 +159,7 @@ impl<'a> Toolbar<'a> {
             if icon_button(
                 ui,
                 Icon::Redo,
-                26.0,
+                28.0,
                 false,
                 can_redo,
                 "Redo (Ctrl+Y / Ctrl+Shift+Z)",
@@ -186,7 +188,7 @@ impl<'a> Toolbar<'a> {
 
                 ui.separator();
 
-                if icon_button(ui, Icon::ZoomOut, 26.0, false, true, "Zoom out (Ctrl+-)")
+                if icon_button(ui, Icon::ZoomOut, 28.0, false, true, "Zoom out (Ctrl+-)")
                     .clicked()
                 {
                     actions.zoom_delta = -0.15;
@@ -198,7 +200,7 @@ impl<'a> Toolbar<'a> {
                 {
                     actions.zoom_reset = true;
                 }
-                if icon_button(ui, Icon::ZoomIn, 26.0, false, true, "Zoom in (Ctrl++)")
+                if icon_button(ui, Icon::ZoomIn, 28.0, false, true, "Zoom in (Ctrl++)")
                     .clicked()
                 {
                     actions.zoom_delta = 0.15;

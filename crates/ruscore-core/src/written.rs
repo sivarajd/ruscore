@@ -81,7 +81,7 @@ pub fn engraved_score(score: &Score) -> Cow<'_, Score> {
     let has_tempo = score.parts.iter().flat_map(|p| &p.staves).any(|s| {
         s.measures.first().is_some_and(|m| {
             m.metronome_mark.is_some()
-                || m.tempo_text.is_some()
+                || m.tempo_text.as_ref().is_some_and(|t| t.contains('='))
                 || m.texts.iter().any(|t| t.metronome.is_some())
         })
     });
@@ -97,6 +97,14 @@ pub fn engraved_score(score: &Score) -> Cow<'_, Score> {
                 Duration::Quarter,
                 score.settings.tempo_bpm,
             ));
+        }
+    }
+    // A new section starts a new line, which the layout does not do by itself.
+    let sections = |m: &Measure| m.section_break && !m.system_break && !m.page_break;
+    if score.parts.iter().flat_map(|p| &p.staves).any(|s| s.measures.iter().any(sections)) {
+        let staves = out.to_mut().parts.iter_mut().flat_map(|p| &mut p.staves);
+        for measure in staves.flat_map(|s| &mut s.measures).filter(|m| sections(m)) {
+            measure.system_break = true;
         }
     }
     if tab::has_tab(score) {
@@ -140,6 +148,7 @@ pub fn page_title(meta: &ScoreMetadata) -> &str {
 /// place, those copies would hide later changes to the concert key or tempo. A staff whose key
 /// disagrees with the rest (or is spelled differently) keeps its own.
 pub fn normalize_loaded_score(score: &mut Score) {
+    crate::signatures::normalize_opening(score);
     normalize_keys(score);
     normalize_tempo(score);
     tab::normalize_tablature(score);

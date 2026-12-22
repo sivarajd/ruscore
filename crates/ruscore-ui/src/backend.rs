@@ -7,9 +7,9 @@ use ruscore_core::tab::{
     TabOptions,
 };
 use ruscore_core::{
-    AddMeasureCmd, AddStaffCmd, AppScore, Articulation, Clef, Command, DeleteMeasureCmd,
-    DeleteStaffCmd, Duration, Dynamic, NoteAddr, PlaybackEvent, Score, SetClefCmd,
-    SetKeySignatureCmd, SetPartNameCmd, SetTempoCmd, SetTimeSignatureCmd, SetTransposeCmd,
+    AddMeasureCmd, AppScore, Articulation, Clef, Command, DeleteMeasureCmd,
+    DeleteStaffCmd, Duration, Dynamic, NoteAddr, PlaybackEvent, Score,     SetPartNameCmd, SetTransposeCmd,
+    SignatureAddr, SignatureKind, TimeSignature, TimeSymbol, WrittenTempo,
 };
 use ruscore_io::{load_app_score, save_app_score};
 use ruscore_lilypond::{render_with_lilypond_at, to_ly};
@@ -32,11 +32,30 @@ pub(crate) fn app_data_dir() -> PathBuf {
 }
 
 /// Persisted application settings (`%APPDATA%/RuScore/settings.ini`).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppSettings {
     pub lilypond_path: String,
     pub soundfont_path: String,
     pub theme_mode: crate::ThemeMode,
+    /// Titles of the palette sections switched off in the Palettes panel.
+    pub hidden_palettes: Vec<String>,
+    /// Lowest and highest key of the on-screen piano, as MIDI numbers of white keys.
+    pub piano_range: (u8, u8),
+    /// No sound when notes are typed, edited or selected.
+    pub mute_entry: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            lilypond_path: String::new(),
+            soundfont_path: String::new(),
+            theme_mode: Default::default(),
+            hidden_palettes: Vec::new(),
+            piano_range: (47, 84), // B2 to C6
+            mute_entry: false,
+        }
+    }
 }
 
 impl AppSettings {
@@ -45,16 +64,34 @@ impl AppSettings {
     }
 
     pub fn load() -> Self {
+        std::fs::read_to_string(Self::config_path()).map_or_else(|_| Self::default(), |raw| Self::parse(&raw))
+    }
+
+    fn parse(raw: &str) -> Self {
         let mut settings = Self::default();
-        let Ok(raw) = std::fs::read_to_string(Self::config_path()) else {
-            return settings;
-        };
         for line in raw.lines() {
             if let Some((k, v)) = line.split_once('=') {
                 match k.trim() {
                     "lilypond_path" => settings.lilypond_path = v.trim().to_string(),
                     "soundfont_path" => settings.soundfont_path = v.trim().to_string(),
                     "theme_mode" => settings.theme_mode = crate::ThemeMode::from_key(v),
+                    "mute_entry" => settings.mute_entry = v.trim() == "1",
+                    "piano_range" => {
+                        let ends = v.split_once('-').map(|(a, b)| (a.trim().parse(), b.trim().parse()));
+                        if let Some((Ok(low), Ok(high))) = ends {
+                            if (21..=108).contains(&low) && (21..=108).contains(&high) && low < high {
+                                settings.piano_range = (low, high);
+                            }
+                        }
+                    }
+                    "hidden_palettes" => {
+                        settings.hidden_palettes = v
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|t| !t.is_empty())
+                            .map(str::to_string)
+                            .collect();
+                    }
                     _ => {}
                 }
             }
@@ -67,13 +104,20 @@ impl AppSettings {
         if let Some(parent) = dest.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let body = format!(
-            "theme_mode={}\nlilypond_path={}\nsoundfont_path={}\n",
+        let _ = std::fs::write(dest, self.to_text());
+    }
+
+    fn to_text(&self) -> String {
+        format!(
+            "theme_mode={}\nlilypond_path={}\nsoundfont_path={}\nhidden_palettes={}\npiano_range={}-{}\nmute_entry={}\n",
             self.theme_mode.as_str(),
             self.lilypond_path.trim(),
-            self.soundfont_path.trim()
-        );
-        let _ = std::fs::write(dest, body);
+            self.soundfont_path.trim(),
+            self.hidden_palettes.join(","),
+            self.piano_range.0,
+            self.piano_range.1,
+            u8::from(self.mute_entry)
+        )
     }
 }
 
@@ -311,6 +355,26 @@ impl Backend {
             }
             Err(e) => {
                 self.set_status(format!("Command failed: {e}"), true);
+                false
+            }
+        }
+    }
+
+    /// Run one score edit, reporting `what` in the status bar and any error in its place.
+    pub fn edit(
+        &mut self,
+        what: &str,
+        edit: impl FnOnce(&mut AppScore) -> Result<ruscore_core::ChangeHint, ruscore_core::Error>,
+    ) -> bool {
+        match edit(&mut self.app) {
+            Ok(_) => {
+                self.dirty = true;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                self.set_status(what, false);
+                true
+            }
+            Err(e) => {
+                self.set_status(format!("{what}: {e}"), true);
                 false
             }
         }
@@ -842,6 +906,23 @@ impl Backend {
         }
     }
 
+    /// Clear every voice of the given bars on one staff (one undo step).
+    pub fn clear_measures_all_voices(&mut self, part: usize, staff: usize, measures: &[usize]) -> bool {
+        match self.app.clear_measures_all_voices(part, staff, measures) {
+            Ok(n) if n > 0 => {
+                self.dirty = true;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                self.set_status(format!("Cleared {n} bar(s)"), false);
+                true
+            }
+            Ok(_) => false,
+            Err(e) => {
+                self.set_status(format!("Clear bar failed: {e}"), true);
+                false
+            }
+        }
+    }
+
     pub fn clear_voice_all(&mut self, part: usize, staff: usize, voice: usize) -> bool {
         match self.app.clear_voice_all(part, staff, voice) {
             Ok(n) if n > 0 => {
@@ -1365,8 +1446,15 @@ impl Backend {
             .map_or(0.0, AudioEngine::total_duration_secs)
     }
 
-    /// Audition `note` as the instrument at `addr` plays it: its sound, transposition, or drum.
+    /// Sound a note that was typed, edited or selected, unless that is muted in Settings.
     pub fn preview_note(&self, addr: &NoteAddr, note: &ruscore_core::Note) {
+        if !self.settings.mute_entry {
+            self.audition(addr, note);
+        }
+    }
+
+    /// Play `note` as the instrument at `addr` does: its sound, transposition, or drum.
+    pub fn audition(&self, addr: &NoteAddr, note: &ruscore_core::Note) {
         let Some(audio) = &self.audio else {
             return;
         };
@@ -1537,19 +1625,42 @@ impl Backend {
         }
     }
 
-    pub fn set_time_signature(&mut self, numerator: u8, denominator: u8) -> bool {
-        self.apply_command(Command::SetTimeSignature(SetTimeSignatureCmd {
-            numerator,
-            denominator,
-        }))
+    /// Set the meter from bar `measure` to the next time signature.
+    pub fn set_time_signature(
+        &mut self,
+        measure: usize,
+        time: TimeSignature,
+        symbol: Option<TimeSymbol>,
+    ) -> bool {
+        let name = match symbol {
+            Some(TimeSymbol::Common) => "Common time".to_string(),
+            Some(TimeSymbol::Cut) => "Cut time".to_string(),
+            _ => format!("{}/{}", time.numerator, time.denominator),
+        };
+        let what = format!("{name} from bar {}", measure + 1);
+        self.edit(&what, |app| app.set_time_from(measure, time, symbol))
     }
 
-    pub fn set_key_signature(&mut self, fifths: i8) -> bool {
-        self.apply_command(Command::SetKeySignature(SetKeySignatureCmd { fifths }))
+    /// Set the concert key from bar `measure` to the next key change.
+    pub fn set_key_signature(&mut self, measure: usize, fifths: i8) -> bool {
+        let what = format!("Key changed from bar {}", measure + 1);
+        self.edit(&what, |app| app.set_key_from(measure, fifths))
     }
 
-    pub fn set_tempo(&mut self, bpm: u16) -> bool {
-        self.apply_command(Command::SetTempo(SetTempoCmd { bpm }))
+    /// Set the tempo from bar `measure` to the next tempo mark.
+    pub fn set_tempo(&mut self, measure: usize, tempo: WrittenTempo) -> bool {
+        let what = format!("Tempo changed from bar {}", measure + 1);
+        self.edit(&what, |app| app.set_tempo_from(measure, tempo))
+    }
+
+    /// Remove a clef or signature change; the one before it carries on.
+    pub fn remove_signature(&mut self, at: SignatureAddr) -> bool {
+        let what = match at.kind {
+            SignatureKind::Clef => "Clef removed",
+            SignatureKind::Key => "Key signature removed",
+            SignatureKind::Time => "Time signature removed",
+        };
+        self.edit(what, |app| app.remove_signature(at))
     }
 
     /// Append a built-in instrument with its clefs, transposition, sound, and drum map.
@@ -1589,7 +1700,7 @@ impl Backend {
     }
 
     pub fn add_staff(&mut self, part_index: usize, clef: Clef) -> bool {
-        self.apply_command(Command::AddStaff(AddStaffCmd { part_index, clef }))
+        self.edit("Staff added", |app| app.add_staff_below(part_index, clef))
     }
 
     /// Add a tab staff that shows the same notes as the part's last staff.
@@ -1636,12 +1747,15 @@ impl Backend {
         self.apply_command(Command::DeleteMeasure(DeleteMeasureCmd { measure_index }))
     }
 
-    pub fn set_clef(&mut self, part_index: usize, staff_index: usize, clef: Clef) -> bool {
-        self.apply_command(Command::SetClef(SetClefCmd {
-            part_index,
-            staff_index,
-            clef,
-        }))
+    /// Set the clef of a staff from bar `measure` to its next clef change.
+    pub fn set_clef(&mut self, part: usize, staff: usize, measure: usize, clef: Clef) -> bool {
+        let what = format!("Clef changed from bar {}", measure + 1);
+        self.edit(&what, |app| app.set_clef_from(part, staff, measure, clef))
+    }
+
+    /// Show a staff as tablature, in the usual tuning of its instrument.
+    pub fn set_tab_staff(&mut self, part: usize, staff: usize) -> bool {
+        self.edit("Staff shown as tablature", |app| app.set_tab_staff(part, staff))
     }
 
     pub fn set_transpose(&mut self, part_index: usize, staff_index: usize, semitones: i8) -> bool {
@@ -1667,5 +1781,19 @@ impl Backend {
 impl Default for Backend {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn piano_range_and_mute_are_remembered() {
+        assert_eq!(AppSettings::default().piano_range, (47, 84));
+        let text = AppSettings { piano_range: (36, 96), mute_entry: true, ..Default::default() };
+        assert_eq!(AppSettings::parse(&text.to_text()), text);
+        // Nonsense in the file is ignored.
+        assert_eq!(AppSettings::parse("piano_range=90-20\nmute_entry=x"), AppSettings::default());
     }
 }

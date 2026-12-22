@@ -5,7 +5,7 @@ use ruscore_core::{deserialize_clipboard_notes, serialize_clipboard_notes, Note}
 impl EditorPage {
     pub(crate) fn collect_clipboard_notes(&self, backend: &Backend) -> Vec<Note> {
         let mut addrs = self.filtered_selection(backend);
-        if addrs.is_empty() {
+        if addrs.is_empty() && self.score_view.selected_items.is_empty() {
             if let Some(a) = &self.score_view.selected {
                 addrs.push(a.clone());
             }
@@ -16,16 +16,7 @@ impl EditorPage {
             .iter()
             .filter_map(|addr| backend.app().note_at(addr).cloned())
             .map(|mut n| {
-                if !self.selection_filter.dynamics {
-                    n.dynamic = None;
-                }
-                if !self.selection_filter.articulations {
-                    n.articulations.clear();
-                }
-                if !self.selection_filter.ties {
-                    n.tie_start = false;
-                    n.tie_end = false;
-                }
+                self.selection_filter.strip(&mut n);
                 n
             })
             .collect()

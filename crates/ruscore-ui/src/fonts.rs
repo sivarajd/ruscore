@@ -9,6 +9,9 @@ pub const LELAND_TEXT_OTF: &[u8] = include_bytes!("../assets/fonts/LelandText.ot
 /// egui font family name for SMuFL music notation glyphs.
 pub const MUSIC_FONT_FAMILY: &str = "music";
 
+/// egui font family for symbols drawn as they look in the score (palettes).
+pub const SCORE_FONT_FAMILY: &str = "score";
+
 /// Install `LelandText` (falling back to `Leland`) into egui's font definitions.
 pub fn install_egui_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
@@ -26,6 +29,12 @@ pub fn install_egui_fonts(ctx: &egui::Context) {
     fonts.families.insert(
         egui::FontFamily::Name(MUSIC_FONT_FAMILY.into()),
         vec!["LelandText".to_owned(), "Leland".to_owned()],
+    );
+
+    // Leland itself, for symbols shown large: LelandText draws accidentals small, to sit in text.
+    fonts.families.insert(
+        egui::FontFamily::Name(SCORE_FONT_FAMILY.into()),
+        vec!["Leland".to_owned(), "LelandText".to_owned()],
     );
 
     // Also append LelandText as fallback on proportional UI text so inline glyphs work.
@@ -89,7 +98,8 @@ pub fn export_score_pdf_with_bars(
     use pdf_writer::{Content, Finish, Name, Pdf, Rect, Ref, Str, TextStr};
     use ruscore_layout::LayoutConfig;
     use ruscore_render::{
-        compute_layout_for_score, render_svg_with_layout_config, sheet_config_with_bars,
+        compute_layout_for_score, only_systems, render_svg_with_layout_config,
+        sheet_config_with_bars, systems,
     };
     use std::collections::HashMap;
 
@@ -187,22 +197,30 @@ pub fn export_score_pdf_with_bars(
         None
     };
 
-    // Compute vertical page slices (page 1 is shorter if header/copyright are present).
-    let mut slices: Vec<(f32, f32, f32, f32)> = Vec::new(); // (y0, slice_h, area_top_y, area_h)
-    let mut y0 = 0.0_f32;
-    let first_slice = (svg_h - y0).min(first_page_svg_h).max(1.0);
-    slices.push((y0, first_slice, A4_H - MARGIN_TOP - header_h, page1_print_h));
-    y0 += first_slice;
-    while y0 < svg_h - 0.5 {
-        let slice_h = (svg_h - y0).min(page_svg_h).max(1.0);
-        slices.push((y0, slice_h, A4_H - MARGIN_TOP, print_h));
-        y0 += slice_h;
+    // Whole systems on every page (page 1 is shorter if header/copyright are present).
+    let systems = systems(&svg, config.options().staff_size);
+    let breaks = |measure: usize| {
+        let staves = score.parts.iter().flat_map(|p| &p.staves);
+        staves.filter_map(|s| s.measures.get(measure)).any(|m| m.page_break)
+    };
+    let lines: Vec<(f32, f32, bool)> = systems
+        .iter()
+        .map(|s| (s.top, s.bottom, s.measures.iter().any(|m| breaks(*m))))
+        .collect();
+    let mut slices = page_slices(&lines, first_page_svg_h, page_svg_h);
+    if slices.is_empty() {
+        slices.push((0..0, 0.0, svg_h));
     }
     let page_count = slices.len();
 
     let mut page_ids = Vec::with_capacity(page_count);
-    for (page_idx, (slice_y0, slice_h, area_top_y, area_h)) in slices.into_iter().enumerate() {
-        let page_svg = slice_svg_viewbox(&svg, svg_w, slice_y0, slice_h);
+    for (page_idx, (keep, slice_y0, slice_h)) in slices.into_iter().enumerate() {
+        let (area_top_y, area_h) = if page_idx == 0 {
+            (A4_H - MARGIN_TOP - header_h, page1_print_h)
+        } else {
+            (A4_H - MARGIN_TOP, print_h)
+        };
+        let page_svg = slice_svg_viewbox(&only_systems(&svg, keep), svg_w, slice_y0, slice_h);
         let page_tree = svg2pdf::usvg::Tree::from_str(&page_svg, &opts)?;
         let (chunk, x_ref) = svg2pdf::to_chunk(&page_tree, svg2pdf::ConversionOptions::default())
             .map_err(|e| format!("PDF conversion failed: {e}"))?;
@@ -216,7 +234,9 @@ pub fn export_score_pdf_with_bars(
         let page_id = alloc.bump();
         page_ids.push(page_id);
 
-        let draw_h = slice_h * scale;
+        // A system taller than the paper is made smaller rather than cut.
+        let fit = (area_h / (slice_h * scale)).min(1.0);
+        let (draw_w, draw_h) = (print_w * fit, slice_h * scale * fit);
         let draw_y = area_top_y - draw_h;
 
         let mut content = Content::new();
@@ -239,7 +259,8 @@ pub fn export_score_pdf_with_bars(
         content.rect(MARGIN_X, area_top_y - area_h, print_w, area_h);
         content.clip_nonzero();
         content.end_path();
-        content.transform([print_w, 0.0, 0.0, draw_h, MARGIN_X, draw_y]);
+        let draw_x = MARGIN_X + (print_w - draw_w) / 2.0;
+        content.transform([draw_w, 0.0, 0.0, draw_h, draw_x, draw_y]);
         content.x_object(Name(b"S"));
         content.restore_state();
 
@@ -281,6 +302,33 @@ pub fn export_score_pdf_with_bars(
 
     std::fs::write(path, pdf.finish())?;
     Ok(())
+}
+
+/// Share systems out over pages without cutting any. Each is given as its top, its bottom, and
+/// whether a page break follows it. Returns the systems of every page with the top and height of
+/// the part of the drawing that holds them.
+fn page_slices(
+    systems: &[(f32, f32, bool)],
+    first_height: f32,
+    height: f32,
+) -> Vec<(std::ops::Range<usize>, f32, f32)> {
+    let mut pages: Vec<(std::ops::Range<usize>, f32, f32)> = Vec::new();
+    for (index, &(top, bottom, _)) in systems.iter().enumerate() {
+        let room = if pages.len() == 1 { first_height } else { height };
+        let after_break = index > 0 && systems[index - 1].2;
+        match pages.last_mut() {
+            Some((keep, start, tall)) if !after_break && bottom - *start <= room => {
+                keep.end = index + 1;
+                *tall = tall.max(bottom - *start);
+            }
+            // The first page keeps the space the drawing has above its first system.
+            last => {
+                let start = if last.is_none() { top.min(0.0) } else { top };
+                pages.push((index..index + 1, start, bottom - start));
+            }
+        }
+    }
+    pages
 }
 
 fn escape_xml_text(s: &str) -> String {
@@ -539,6 +587,19 @@ pub fn ui_text(text: &str) -> String {
 }
 
 /// Returns an `egui::FontId` for rendering SMuFL music glyphs at `size` pt.
+/// SMuFL time-signature digit text (`timeSig0`..`timeSig9`) for a number, e.g. `12`.
+pub fn time_sig_text(n: u32) -> String {
+    const DIGITS: [char; 10] = [
+        '\u{E080}', '\u{E081}', '\u{E082}', '\u{E083}', '\u{E084}',
+        '\u{E085}', '\u{E086}', '\u{E087}', '\u{E088}', '\u{E089}',
+    ];
+    n.to_string()
+        .chars()
+        .filter_map(|c| c.to_digit(10))
+        .map(|d| DIGITS[d as usize])
+        .collect()
+}
+
 pub fn music_font_id(size: f32) -> egui::FontId {
     egui::FontId::new(size, egui::FontFamily::Name(MUSIC_FONT_FAMILY.into()))
 }
@@ -778,6 +839,32 @@ mod tests {
             bytes.windows(6).any(|w| w == b"/Title"),
             "expected PDF /Title metadata entry"
         );
+    }
+
+    #[test]
+    fn pdf_pages_hold_whole_systems() {
+        let lines = |n: usize| -> Vec<(f32, f32, bool)> {
+            (0..n).map(|i| (i as f32 * 100.0 + 10.0, i as f32 * 100.0 + 90.0, false)).collect()
+        };
+        assert_eq!(page_slices(&lines(5), 200.0, 290.0), [(0..2, 0.0, 190.0), (2..5, 210.0, 280.0)]);
+        let mut broken = lines(3);
+        broken[0].2 = true;
+        assert_eq!(page_slices(&broken, 500.0, 500.0), [(0..1, 0.0, 90.0), (1..3, 110.0, 180.0)]);
+        // One too tall for the paper still gets its page.
+        assert_eq!(page_slices(&lines(2), 50.0, 50.0), [(0..1, 0.0, 90.0), (1..2, 110.0, 80.0)]);
+        assert!(page_slices(&[], 50.0, 50.0).is_empty());
+
+        let pages = |score: &Score| {
+            let path = std::env::temp_dir().join(format!("ruscore-pages-{}.pdf", std::process::id()));
+            export_score_pdf(score, &path).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            std::fs::remove_file(&path).ok();
+            String::from_utf8_lossy(&bytes).matches("/MediaBox").count()
+        };
+        let mut score = Score::new("Pages", 120, 4, 4, 0, 8);
+        assert_eq!(pages(&score), 1);
+        score.parts[0].staves[0].measures[3].page_break = true;
+        assert_eq!(pages(&score), 2);
     }
 
     #[test]

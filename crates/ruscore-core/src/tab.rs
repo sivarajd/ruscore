@@ -830,6 +830,18 @@ fn fallback_tuning(lines: u8) -> Option<&'static [i16]> {
     known.iter().map(|t| t.strings).find(|s| s.len() == count)
 }
 
+/// Turn a tab staff back into plain notation.
+pub(crate) fn to_notation(staff: &mut Staff) {
+    staff.tablature = None;
+    staff.presentation = Staff::new(staff.clef.clone()).presentation;
+    for measure in &mut staff.measures {
+        measure.tablature_change = None;
+        for note in measure.voices.iter_mut().flatten() {
+            set_positions(note, Vec::new());
+        }
+    }
+}
+
 /// Repair tablature read from a file: missing tunings, impossible positions, and frets that
 /// disagree with the note. Such positions would stop the whole page from being drawn.
 pub(crate) fn normalize_tablature(score: &mut Score) {

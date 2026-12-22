@@ -170,14 +170,14 @@ impl StartPage {
                 };
 
                 let render_shortcuts = |ui: &mut egui::Ui| {
+                    ui.label(egui::RichText::new("Keyboard Shortcuts (F1)").size(16.0).strong());
+                    ui.add_space(8.0);
                     egui::Frame::new()
                         .fill(ui.visuals().panel_fill)
                         .stroke(egui::Stroke::new(1.0, Theme::border(ui.visuals())))
                         .corner_radius(egui::CornerRadius::same(8))
                         .inner_margin(egui::Margin::same(16))
                         .show(ui, |ui| {
-                            ui.label(egui::RichText::new("Keyboard Shortcuts (F1)").strong());
-                            ui.add_space(8.0);
                             Self::shortcuts_grid(ui, "start_shortcuts_grid");
                         });
                 };
@@ -186,14 +186,20 @@ impl StartPage {
                     let pad = ((ui.available_width() - 1080.0) * 0.5).max(20.0);
                     ui.horizontal_top(|ui| {
                         ui.add_space(pad);
-                        ui.allocate_ui(egui::vec2(350.0, ui.available_height()), |ui| {
-                            render_left(self, ui, &mut action);
-                        });
+                        // allocate_ui would inherit the horizontal_top layout, so force top-down.
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(300.0, ui.available_height()),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| render_left(self, ui, &mut action),
+                        );
                         ui.add_space(24.0);
-                        let right_w = (ui.available_width() - pad).clamp(480.0, 700.0);
-                        ui.allocate_ui(egui::vec2(right_w, ui.available_height()), |ui| {
-                            render_shortcuts(ui);
-                        });
+                        // Wide enough for the two-column shortcut list inside the frame.
+                        let right_w = (ui.available_width() - pad).clamp(640.0, 980.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(right_w, ui.available_height()),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| render_shortcuts(ui),
+                        );
                     });
                 } else {
                     ui.vertical_centered(|ui| {
@@ -210,33 +216,46 @@ impl StartPage {
     }
 
     /// Reusable grouped keyboard shortcut reference (shared between StartPage and F1 modal).
-    pub fn shortcuts_grid(ui: &mut egui::Ui, id: &str) {
-        let render_group = |ui: &mut egui::Ui, group_id: &str, title: &str, items: &[(&str, &str)]| {
+    pub fn shortcuts_grid(ui: &mut egui::Ui, _id: &str) {
+        // One key column width for every group, so descriptions line up and wrap in the rest.
+        const KEY_COL_W: f32 = 124.0;
+        let render_group = |ui: &mut egui::Ui, title: &str, items: &[(&str, &str)]| {
             ui.label(
                 egui::RichText::new(title)
-                    .small()
+                    .size(11.0)
                     .strong()
                     .color(Theme::accent_soft_fg(ui.visuals())),
             );
-            ui.add_space(3.0);
-            egui::Grid::new(group_id)
-                .num_columns(2)
-                .min_col_width(114.0)
-                .spacing([12.0, 5.0])
-                .show(ui, |ui| {
-                    for (key, desc) in items {
-                        egui::Frame::new()
-                            .fill(ui.visuals().faint_bg_color)
-                            .stroke(egui::Stroke::new(1.0, Theme::border(ui.visuals())))
-                            .corner_radius(egui::CornerRadius::same(3))
-                            .inner_margin(egui::Margin::symmetric(6, 2))
-                            .show(ui, |ui| {
-                                ui.label(egui::RichText::new(*key).small().monospace().strong());
-                            });
-                        ui.label(egui::RichText::new(*desc).small().color(Theme::muted_text(ui.visuals())));
-                        ui.end_row();
-                    }
+            ui.add_space(4.0);
+            for (key, desc) in items {
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(KEY_COL_W, 0.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            egui::Frame::new()
+                                .fill(ui.visuals().faint_bg_color)
+                                .stroke(egui::Stroke::new(1.0, Theme::border(ui.visuals())))
+                                .corner_radius(egui::CornerRadius::same(3))
+                                .inner_margin(egui::Margin::symmetric(6, 2))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new(*key).size(11.0).monospace().strong(),
+                                    );
+                                });
+                        },
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(*desc)
+                                .size(12.0)
+                                .color(Theme::muted_text(ui.visuals())),
+                        )
+                        .wrap(),
+                    );
                 });
+                ui.add_space(3.0);
+            }
             ui.add_space(10.0);
         };
 
@@ -330,18 +349,26 @@ impl StartPage {
             ),
         ];
 
-        ui.columns(2, |cols| {
-            cols[0].vertical(|ui| {
-                for (idx, (title, items)) in left_groups.iter().enumerate() {
-                    render_group(ui, &format!("{id}_l_{idx}"), title, items);
+        if ui.available_width() >= 560.0 {
+            ui.columns(2, |cols| {
+                cols[0].vertical(|ui| {
+                    for (title, items) in left_groups {
+                        render_group(ui, title, items);
+                    }
+                });
+                cols[1].vertical(|ui| {
+                    for (title, items) in right_groups {
+                        render_group(ui, title, items);
+                    }
+                });
+            });
+        } else {
+            ui.vertical(|ui| {
+                for (title, items) in left_groups.iter().chain(right_groups.iter()) {
+                    render_group(ui, title, items);
                 }
             });
-            cols[1].vertical(|ui| {
-                for (idx, (title, items)) in right_groups.iter().enumerate() {
-                    render_group(ui, &format!("{id}_r_{idx}"), title, items);
-                }
-            });
-        });
+        }
     }
 
     /// Legacy wrapper returning `true` if a new score or file was opened directly.

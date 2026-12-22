@@ -4,11 +4,11 @@ use egui::{
     vec2, Color32, Modifiers, Pos2, Rect, ScrollArea, Sense, Stroke, TextureHandle, TextureOptions,
     Vec2,
 };
-use ruscore_core::{tab, NoteAddr};
+use ruscore_core::{clef_at_note, signature_source, tab, NoteAddr, SignatureAddr, SignatureKind};
 use ruscore_layout::LayoutConfig;
 use ruscore_render::{
-    compute_layout_for_score, render_svg_metadata_with_config, render_svg_with_layout_config,
-    sheet_config_with_bars, AddressBounds,
+    compute_layout_for_score, render_page, sheet_config_with_bars, signature_bounds, AddressBounds,
+    SignatureBounds,
 };
 
 /// Click event emitted when the user clicks inside the score sheet.
@@ -18,6 +18,8 @@ pub struct ScoreClick {
     pub hit: Option<NoteAddr>,
     pub nearest: Option<NoteAddr>,
     pub pitch_index: Option<usize>,
+    /// Clef or signature under the pointer, when there is no note.
+    pub signature: Option<SignatureAddr>,
     pub modifiers: Modifiers,
 }
 
@@ -61,6 +63,10 @@ pub struct ScoreView {
     svg_size: Vec2,
     /// Hit-test bounds for the current render.
     address_bounds: Vec<AddressBounds>,
+    /// Where clefs and signatures were drawn.
+    signatures: Vec<SignatureBounds>,
+    /// Selected clef or signature, at the bar where it takes effect.
+    selected_signature: Option<SignatureAddr>,
     /// Backend score revision reflected in the current texture.
     rendered_revision: u64,
     /// Manual dirty flag.
@@ -131,6 +137,8 @@ impl Default for ScoreView {
             svg_text: String::new(),
             svg_size: Vec2::ZERO,
             address_bounds: Vec::new(),
+            signatures: Vec::new(),
+            selected_signature: None,
             rendered_revision: 0,
             dirty: true,
             page_tiles: Vec::new(),
@@ -288,6 +296,21 @@ impl ScoreView {
                                                     );
                                                 }
                                             }
+                                        }
+
+                                        // Every place the selected clef or signature is drawn.
+                                        for b in self.drawn_selected_signature(backend.score()) {
+                                            let rect = Rect::from_min_max(
+                                                to_screen(b.x, b.y),
+                                                to_screen(b.x + b.width, b.y + b.height),
+                                            );
+                                            painter.rect(
+                                                rect,
+                                                3.0,
+                                                Theme::ACCENT.gamma_multiply(0.18),
+                                                Stroke::new(1.4, Theme::ACCENT),
+                                                egui::StrokeKind::Outside,
+                                            );
                                         }
 
                                         // Highlight every selected note/rest in `selected_items`.
@@ -692,8 +715,8 @@ impl ScoreView {
                 ..Default::default()
             },
         );
-        let svg = render_svg_with_layout_config(score, &layout, &config)?;
-        let mut metadata = render_svg_metadata_with_config(score, &layout, &config)?;
+        let (svg, mut metadata) = render_page(score, &layout, &config)?;
+        let mut signatures = signature_bounds(&svg, config.options().staff_size);
         // Names sit left of the music and titles above; hit-testing bounds move with it.
         let (svg, music_left) = fonts::add_part_names(&svg, score);
         metadata.width += music_left;
@@ -704,6 +727,11 @@ impl ScoreView {
             bound.x += music_left;
             bound.y += page.music_top;
         }
+        for bound in &mut signatures {
+            bound.x += music_left;
+            bound.y += page.music_top;
+        }
+        self.signatures = signatures;
 
         self.svg_text = svg.clone();
         self.svg_size = vec2(metadata.width.max(1.0), metadata.height.max(1.0));
@@ -811,13 +839,53 @@ impl ScoreView {
     fn emit_click(&mut self, svg_pos: Pos2, modifiers: Modifiers, score: &ruscore_core::Score) {
         let (hit, nearest, hit_pitch) = self.hit_test_at(svg_pos, score);
         self.click_addr = nearest.clone();
+        let signature = if hit.is_none() { self.signature_at(svg_pos, score) } else { None };
         self.pending_click = Some(ScoreClick {
             svg_pos,
             hit,
             nearest,
             pitch_index: hit_pitch,
+            signature,
             modifiers,
         });
+    }
+
+    /// The clef or signature drawn at `svg_pos`, at the bar where it takes effect.
+    fn signature_at(&self, svg_pos: Pos2, score: &ruscore_core::Score) -> Option<SignatureAddr> {
+        let inside = |b: &&SignatureBounds| {
+            Rect::from_min_size(Pos2::new(b.x, b.y), vec2(b.width, b.height)).contains(svg_pos)
+        };
+        let middle = |b: &&SignatureBounds| (b.x + b.width / 2.0 - svg_pos.x).abs();
+        let hit = self
+            .signatures
+            .iter()
+            .filter(inside)
+            .min_by(|a, b| middle(a).total_cmp(&middle(b)))?;
+        Some(signature_source(score, hit.addr))
+    }
+
+    fn drawn_selected_signature<'a>(
+        &'a self,
+        score: &'a ruscore_core::Score,
+    ) -> impl Iterator<Item = &'a SignatureBounds> {
+        self.signatures.iter().filter(move |b| {
+            self.selected_signature.is_some_and(|sel| {
+                let source = signature_source(score, b.addr);
+                // Keys and meters belong to every staff, a clef to its own.
+                let staff = sel.kind != SignatureKind::Clef
+                    || (source.part, source.staff) == (sel.part, sel.staff);
+                source.kind == sel.kind && source.measure == sel.measure && staff
+            })
+        })
+    }
+
+    pub fn selected_signature(&self) -> Option<SignatureAddr> {
+        self.selected_signature
+    }
+
+    pub fn select_signature(&mut self, at: SignatureAddr) {
+        self.clear_selection();
+        self.selected_signature = Some(at);
     }
 
     fn bounds_in_rect(&self, marquee: Rect) -> Vec<NoteAddr> {
@@ -872,6 +940,7 @@ impl ScoreView {
     }
 
     pub fn set_single_selection(&mut self, addr: Option<NoteAddr>) {
+        self.selected_signature = None;
         self.selected = addr.clone();
         self.selected_pitches.clear();
         self.selection_anchor = addr.clone();
@@ -879,6 +948,7 @@ impl ScoreView {
     }
 
     pub fn set_single_notehead_selection(&mut self, addr: NoteAddr, pitch_index: Option<usize>) {
+        self.selected_signature = None;
         self.selected = Some(addr.clone());
         self.selection_anchor = Some(addr.clone());
         self.selected_items = vec![addr.clone()];
@@ -895,6 +965,7 @@ impl ScoreView {
     /// Ctrl+Click: if `pitch_index` is `Some(pi)` on a chord, toggles that specific notehead
     /// within the chord (allowing multiple noteheads of the same chord to be selected).
     pub fn toggle_pitch_in_selection(&mut self, addr: NoteAddr, pitch_index: Option<usize>) {
+        self.selected_signature = None;
         if let Some(pi) = pitch_index {
             if self.selected_items.contains(&addr) {
                 if let Some(pos) = self.selected_pitches.iter().position(|(a, _)| a == &addr) {
@@ -949,6 +1020,7 @@ impl ScoreView {
     }
 
     pub fn set_multi_selection(&mut self, items: Vec<NoteAddr>, primary: Option<NoteAddr>) {
+        self.selected_signature = None;
         self.selected_pitches.clear();
         let mut deduped = Vec::with_capacity(items.len());
         for a in items {
@@ -961,6 +1033,7 @@ impl ScoreView {
     }
 
     pub fn clear_selection(&mut self) {
+        self.selected_signature = None;
         self.selected = None;
         self.selected_pitches.clear();
         self.selected_items.clear();
@@ -1037,7 +1110,7 @@ impl ScoreView {
         let space = (b.height / 1.2).max(1.0);
         let half_space = 0.5 * space;
         let anchor_y = b.y + b.height * 0.5;
-        let clef_bottom = clef_bottom_diatonic(&staff.clef);
+        let clef_bottom = clef_bottom_diatonic(&clef_at_note(staff, b.measure, b.voice, b.note));
 
         // Compute Y of the staff middle line (4 diatonic steps above bottom line).
         let mid_line_y = if note.is_rest || note.pitches.is_empty() {
@@ -1239,7 +1312,7 @@ fn chord_notehead_ys(b: &AddressBounds, score: &ruscore_core::Score) -> Vec<f32>
         return vec![anchor_y];
     }
 
-    let clef_bottom = clef_bottom_diatonic(&staff.clef);
+    let clef_bottom = clef_bottom_diatonic(&clef_at_note(staff, b.measure, b.voice, b.note));
     let positions: Vec<i32> = note
         .pitches
         .iter()
@@ -1345,6 +1418,33 @@ mod tests {
         assert!(is_undrawn_rest(&rest, score));
         assert!(!is_undrawn_rest(&note, score) && !is_undrawn_rest(&notation, score));
         assert!(view.snap_string_at(Pos2::new(notation.x, notation.y), score).is_none());
+    }
+
+    #[test]
+    fn clicking_a_signature_finds_the_bar_where_it_starts() {
+        use ruscore_core::{AppScore, Clef, Score};
+        let mut app = AppScore::new_with_score(Score::new("T", 120, 4, 4, 2, 8));
+        app.set_clef_from(0, 0, 2, Clef::Bass).unwrap();
+        let mut view = ScoreView::new();
+        let ctx = egui::Context::default();
+        view.render_score(app.score(), 4, &ctx).unwrap();
+        // The clef repeated at the start of the second line belongs to bar 3.
+        let repeated = view.signatures.iter().find(|b| {
+            b.addr.kind == SignatureKind::Clef && b.addr.measure == 4
+        });
+        let b = *repeated.unwrap();
+        let middle = Pos2::new(b.x + b.width / 2.0, b.y + b.height / 2.0);
+        view.emit_click(middle, Modifiers::NONE, app.score());
+        let sign = view.take_click().unwrap().signature.unwrap();
+        assert_eq!((sign.kind, sign.measure), (SignatureKind::Clef, 2));
+        view.select_signature(sign);
+        assert_eq!(view.drawn_selected_signature(app.score()).count(), 2);
+        // Clicking a note still selects the note.
+        let n = view.address_bounds[0].clone();
+        let head = Pos2::new(n.x + n.width / 2.0, n.y + n.height / 2.0);
+        view.emit_click(head, Modifiers::NONE, app.score());
+        let click = view.take_click().unwrap();
+        assert!(click.hit.is_some() && click.signature.is_none());
     }
 
     #[test]

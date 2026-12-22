@@ -1,3 +1,4 @@
+mod mscx_marks;
 mod mscx_tab;
 
 pub use acorde_io::*;
@@ -28,11 +29,14 @@ pub fn import_score(path: &Path) -> Result<Score, Box<dyn std::error::Error + Se
             let text = acorde_io::decode_xml_text(&bytes)?;
             let mut score = acorde_io::parse_mscx(&text)?;
             mscx_tab::restore(&mut score, &text);
+            mscx_marks::restore(&mut score, &text);
             score
         }
         "mscz" => {
             let mut score = acorde_io::parse_mscz(&bytes)?;
-            mscx_tab::restore(&mut score, &mscx_tab::mscx_text(&bytes)?);
+            let text = mscx_tab::mscx_text(&bytes)?;
+            mscx_tab::restore(&mut score, &text);
+            mscx_marks::restore(&mut score, &text);
             score
         }
         "mid" | "midi" => acorde_io::parse_midi(&bytes)?,
@@ -64,13 +68,17 @@ pub fn export_score(
             std::fs::write(path, xml)?;
         }
         "mscx" => {
-            let xml = mscx_tab::serialize(&with_opening_keys(score))?;
+            let score = with_opening_signatures(score);
+            let mut xml = mscx_tab::serialize(&score)?;
+            mscx_marks::write(&mut xml, &score);
             std::fs::write(path, xml)?;
         }
         "mscz" => {
-            let score = with_opening_keys(score);
-            let bytes = if mscx_tab::has_tab(&score) {
-                mscx_tab::pack_mscz(&mscx_tab::serialize(&score)?)?
+            let score = with_opening_signatures(score);
+            let bytes = if mscx_tab::has_tab(&score) || mscx_marks::needed(&score) {
+                let mut xml = mscx_tab::serialize(&score)?;
+                mscx_marks::write(&mut xml, &score);
+                mscx_tab::pack_mscz(&xml)?
             } else {
                 acorde_io::serialize_mscz(&score)?
             };
@@ -86,16 +94,22 @@ pub fn export_score(
     Ok(())
 }
 
-/// Copy of `score` with the opening key written on every staff.
+/// Copy of `score` with the opening key, and a meter written C or cut C, on every staff.
 ///
-/// The MuseScore writer only stores keys found on measures, so a score whose key lives in its
-/// settings would otherwise reopen in C major.
-fn with_opening_keys(score: &Score) -> Score {
+/// The MuseScore writer only stores those found on measures, so a score whose key lives in its
+/// settings would otherwise reopen in C major, and C as 4/4.
+fn with_opening_signatures(score: &Score) -> Score {
     let mut out = score.clone();
     let key = out.settings.key_signature.clone();
+    let time = out.settings.time_signature.clone();
+    let symbol = ruscore_core::time_in_force(&out, 0).1;
     for staff in out.parts.iter_mut().flat_map(|p| &mut p.staves) {
         if let Some(first) = staff.measures.first_mut() {
             first.key_sig.get_or_insert_with(|| key.clone());
+            if symbol.is_some() {
+                first.time_sig.get_or_insert_with(|| time.clone());
+                first.time_symbol = symbol;
+            }
         }
     }
     out
@@ -242,6 +256,55 @@ mod tests {
             assert!(first.key_sig.is_none(), "{ext}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn signature_and_tempo_changes_survive_saving() {
+        use ruscore_core::{
+            clef_in_force, key_in_force, tempo_in_force, time_in_force, Clef, TimeSignature,
+            TimeSymbol, WrittenTempo,
+        };
+        let mut app = AppScore::new_with_score(Score::new("T", 120, 3, 4, 0, 6));
+        let tempo = |unit, dots, per_minute| WrittenTempo { unit, dots, per_minute };
+        app.set_time_from(0, TimeSignature { numerator: 4, denominator: 4 }, Some(TimeSymbol::Common))
+            .unwrap();
+        app.set_tempo_from(0, tempo(Duration::Quarter, 1, 80)).unwrap();
+        app.set_clef_from(0, 0, 2, Clef::Bass).unwrap();
+        app.set_key_from(2, -3).unwrap();
+        app.set_tempo_from(2, tempo(Duration::Eighth, 0, 100)).unwrap();
+        app.set_time_from(3, TimeSignature { numerator: 2, denominator: 2 }, Some(TimeSymbol::Cut))
+            .unwrap();
+        app.set_tempo_from(3, tempo(Duration::Half, 0, 60)).unwrap();
+        app.set_tempo_from(4, tempo(Duration::Quarter, 0, 90)).unwrap();
+        let facts = |score: &Score| {
+            let bars = 0..score.measure_count();
+            let staff = &score.parts[0].staves[0];
+            let bar = |b| {
+                format!(
+                    "{b}: {:?} {} {:?} {:?}",
+                    clef_in_force(staff, b),
+                    key_in_force(score, 0, 0, b),
+                    time_in_force(score, b),
+                    tempo_in_force(score, b)
+                )
+            };
+            (score.settings.tempo_bpm, bars.map(bar).collect::<Vec<_>>())
+        };
+        assert_eq!(app.score().settings.tempo_bpm, 120); // Playback counts quarters.
+        for extension in ["mscz", "mscx", "musicxml", "mxl"] {
+            let name = format!("ruscore-signs-{}.{extension}", std::process::id());
+            let path = std::env::temp_dir().join(name);
+            if export_score(app.score(), &path).is_err() {
+                assert_eq!(extension, "mxl");
+                continue;
+            }
+            let mut read = load_app_score(&path).unwrap();
+            std::fs::remove_file(&path).ok();
+            assert_eq!(facts(read.score()), facts(app.score()), "{extension}");
+            // Nothing left in the file pins the opening tempo.
+            read.set_tempo_from(0, tempo(Duration::Quarter, 0, 72)).unwrap();
+            assert_eq!(tempo_in_force(read.score(), 1).per_minute, 72, "{extension}");
+        }
     }
 
     #[test]

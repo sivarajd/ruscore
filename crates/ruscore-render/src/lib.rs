@@ -1,6 +1,13 @@
+mod rows;
+mod signatures;
+mod svg;
 mod tab;
+mod texts;
+mod voices;
 
 pub use acorde_render_svg::*;
+pub use rows::{only_systems, systems, System};
+pub use signatures::{signature_bounds, SignatureBounds};
 
 use ruscore_core::Score;
 use ruscore_layout::{compute_layout, LayoutConfig, LayoutResult};
@@ -68,14 +75,46 @@ pub fn render_svg_with_layout_config(
     layout: &LayoutResult,
     config: &SvgRenderConfig,
 ) -> Result<String, acorde_render_svg::RenderError> {
+    Ok(engrave(&voices::align(score, layout, config), layout, config)?.0)
+}
+
+/// Render a page together with its size and hit-test bounds.
+pub fn render_page(
+    score: &Score,
+    layout: &LayoutResult,
+    config: &SvgRenderConfig,
+) -> Result<(String, RenderMetadata), RenderError> {
+    let score = &*voices::align(score, layout, config);
+    let (svg, shifts) = engrave(score, layout, config)?;
+    let mut metadata = acorde_render_svg::render_svg_metadata_with_config(score, layout, config)?;
+    let rows = rows::Rows::read(&svg);
+    let shift = |measure| rows.of_measure(measure).and_then(|r| shifts.get(r)).copied().unwrap_or(0.0);
+    for bound in &mut metadata.address_bounds {
+        bound.y += shift(bound.measure);
+    }
+    metadata.height += shifts.last().copied().unwrap_or(0.0);
+    Ok((svg, metadata))
+}
+
+/// The finished page and how far down each of its systems was moved to make room for marks.
+fn engrave(
+    score: &Score,
+    layout: &LayoutResult,
+    config: &SvgRenderConfig,
+) -> Result<(String, Vec<f32>), RenderError> {
     let svg = acorde_render_svg::render_svg_with_layout_config(score, layout, config)?;
+    let space = config.options().staff_size;
     let svg = enlarge_metronome_marks(&svg);
-    let svg = tab::engrave_tablature(&svg, score, config.options().staff_size);
+    let svg = tab::engrave_tablature(&svg, score, space);
+    let svg = texts::lower_lyrics(&svg, space);
+    let svg = texts::place_words(&svg, score, space);
+    let (svg, shifts) = rows::spread(&svg, space);
     if matches!(config.glyph_source(), SvgGlyphSource::Smufl { .. }) {
+        let svg = join_clef_octaves(&svg);
         let shifted = shift_smufl_clefs_left(&svg, config.options().staff_size);
-        Ok(apply_unicode_text_fonts(&shifted))
+        Ok((apply_unicode_text_fonts(&shifted), shifts))
     } else {
-        Ok(apply_unicode_text_fonts(&svg))
+        Ok((apply_unicode_text_fonts(&svg), shifts))
     }
 }
 
@@ -83,7 +122,7 @@ pub fn render_svg_with_layout_config(
 /// notehead; each group carries its printed box, so it can grow in place from the lower left.
 fn enlarge_metronome_marks(svg: &str) -> String {
     const MARKER: &str = r#"<g class="acorde-metronome""#;
-    const SCALE: f32 = 2.2;
+    const SCALE: f32 = 2.6;
     let mut out = String::with_capacity(svg.len());
     let mut rest = svg;
     while let Some(start) = rest.find(MARKER) {
@@ -131,12 +170,44 @@ pub fn render_svg_metadata_with_config(
     layout: &LayoutResult,
     config: &SvgRenderConfig,
 ) -> Result<acorde_render_svg::RenderMetadata, acorde_render_svg::RenderError> {
-    acorde_render_svg::render_svg_metadata_with_config(score, layout, config)
+    Ok(render_page(score, layout, config)?.1)
 }
 
 /// Compute layout for a score.
 pub fn compute_layout_for_score(score: &Score, config: &LayoutConfig) -> LayoutResult {
     compute_layout(score, config)
+}
+
+/// Use the music font's own clefs with an 8. The renderer sets a loose text 8 beside the plain
+/// clef, some way off.
+fn join_clef_octaves(svg: &str) -> String {
+    const EIGHT: &str = r#"<text class="acorde-clef-octave""#;
+    let mut out = String::with_capacity(svg.len());
+    let mut rest = svg;
+    while let Some(start) = rest.find(EIGHT) {
+        let end = rest[start..].find("</text>").map_or(rest.len(), |i| start + i + "</text>".len());
+        out.push_str(&rest[..start]);
+        let height = |tag: &str| find_attr_after(tag, "<text", " y=\"")?.parse::<f32>().ok();
+        let joined = out.rfind("<text").and_then(|clef| {
+            let above = height(&rest[start..end])? < height(&out[clef..])?;
+            let (plain, whole) = match (out[clef..].contains("&#xE050;"), above) {
+                (true, true) => ("&#xE050;", "&#xE053;"),
+                (true, false) => ("&#xE050;", "&#xE052;"),
+                (false, true) => ("&#xE062;", "&#xE065;"),
+                (false, false) => ("&#xE062;", "&#xE064;"),
+            };
+            let glyph = out[clef..].contains(plain).then(|| out[clef..].replace(plain, whole))?;
+            out.truncate(clef);
+            out.push_str(&glyph);
+            Some(())
+        });
+        if joined.is_none() {
+            out.push_str(&rest[start..end]);
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Shift SMuFL clefs, staff left endpoints, opening barlines, and system measure numbers
@@ -181,20 +252,26 @@ fn shift_smufl_clefs_left(svg: &str, staff_size: f32) -> String {
     // gets extra breathing room after the time signature without crowding the clef.
     let sig_shift = shift * 0.6;
     if sig_shift > 0.1 {
-        let tx = format!("translate(-{sig_shift:.2}, 0)");
-        out = out.replace(
-            "<g class=\"acorde-key-sig\">",
-            &format!("<g transform=\"{tx}\" class=\"acorde-key-sig\">"),
-        );
-        out = out.replace(
-            "<g class=\"acorde-time-sig\">",
-            &format!("<g transform=\"{tx}\" class=\"acorde-time-sig\">"),
-        );
-        out = out.replace(
-            "<g class=\"acorde-time-sig ",
-            &format!("<g transform=\"{tx}\" class=\"acorde-time-sig "),
-        );
+        out = shift_header_signatures(&out, sig_shift);
     }
+    out
+}
+
+/// Shift the key and time signatures that open each system. Changes within a line stay put:
+/// the renderer has already spaced them from their neighbours.
+fn shift_header_signatures(svg: &str, shift: f32) -> String {
+    let moved = format!("<g transform=\"translate(-{shift:.2}, 0)\" class=");
+    let mut out = String::with_capacity(svg.len() + 256);
+    let mut rest = svg;
+    while let Some(start) = rest.find("<g class=\"acorde-staff-group\"") {
+        let end = rows::group_end(rest, start);
+        out.push_str(&rest[..start]);
+        let header = &rest[start..end];
+        let header = header.replace("<g class=\"acorde-key-sig\">", &format!("{moved}\"acorde-key-sig\">"));
+        out.push_str(&header.replace("<g class=\"acorde-time-sig", &format!("{moved}\"acorde-time-sig")));
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
     out
 }
 
@@ -585,7 +662,7 @@ mod tests {
         let svg = r#"<svg><g class="acorde-metronome" data-print-left="100" data-print-right="120" data-print-top="38.8" data-print-bottom="53"><text/></g></svg>"#;
         let out = enlarge_metronome_marks(svg);
         assert!(
-            out.contains(r#"transform="translate(-120.00 -60.00) scale(2.2)""#),
+            out.contains(r#"transform="translate(-160.00 -80.00) scale(2.6)""#),
             "{out}"
         );
         assert!(out.ends_with("<text/></g></svg>"));

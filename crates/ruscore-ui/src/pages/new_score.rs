@@ -150,7 +150,7 @@ impl NewScoreWizard {
     }
 
     fn instruments_step(&mut self, ui: &mut egui::Ui) {
-        muted(ui, "Start from a template:");
+        ui.label(egui::RichText::new("Start from a template").size(14.0).strong());
         ui.horizontal_wrapped(|ui| {
             for template in TEMPLATES {
                 let layout = |c: &InstrumentChoice| (c.preset.id, c.tab.map(|t| t.layout));
@@ -174,7 +174,7 @@ impl NewScoreWizard {
     }
 
     fn instrument_picker(&mut self, ui: &mut egui::Ui, height: f32) {
-        ui.strong("Add instruments");
+        ui.label(egui::RichText::new("Add instruments").size(14.0).strong());
         let search = ui.add(
             egui::TextEdit::singleline(&mut self.search)
                 .hint_text("Search")
@@ -231,7 +231,7 @@ impl NewScoreWizard {
 
     fn chosen_instruments(&mut self, ui: &mut egui::Ui, height: f32) {
         let count = self.setup.instruments.len();
-        ui.strong(format!("In this score ({count})"));
+        ui.label(egui::RichText::new(format!("In this score ({count})")).size(14.0).strong());
         let names = self.setup.resolved_names();
         let mut swap = None;
         let mut remove = None;

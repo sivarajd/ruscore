@@ -3,12 +3,19 @@ pub use acorde_core::*;
 mod commands;
 pub mod editing;
 pub mod instruments;
+pub mod marks;
 pub mod percussion;
 pub mod setup;
+pub mod signatures;
 pub mod tab;
 pub mod written;
 use commands::*;
 pub use editing::SelectionFilter;
+pub use marks::LineMark;
+pub use signatures::{
+    clef_at_note, clef_in_force, key_in_force, signature_source, tempo_in_force, time_in_force,
+    SignatureAddr, SignatureKind, WrittenTempo,
+};
 pub use written::{
     engraved_score, normalize_loaded_score, page_title, written_key_fifths, written_score,
 };
@@ -660,6 +667,62 @@ impl AppScore {
         Ok(count)
     }
 
+    /// Clear every voice of the specified `measures` on one staff, as a single undo step.
+    /// Voice 1 is filled with whole-measure rests; the other voices are emptied.
+    /// Returns the number of bars cleared.
+    pub fn clear_measures_all_voices(
+        &mut self,
+        part: usize,
+        staff: usize,
+        measures: &[usize],
+    ) -> Result<usize, acorde_core::Error> {
+        let Some(staff_obj) = self
+            .engine
+            .score
+            .parts
+            .get(part)
+            .and_then(|p| p.staves.get(staff))
+        else {
+            return Ok(0);
+        };
+        let ts = self.engine.score.settings.time_signature.clone();
+
+        let mut unique: Vec<usize> = Vec::with_capacity(measures.len());
+        for &m in measures {
+            if m < staff_obj.measures.len() && !unique.contains(&m) {
+                unique.push(m);
+            }
+        }
+        unique.sort_unstable();
+        let bars = unique.len();
+
+        let mut commands = Vec::new();
+        for m_idx in unique {
+            let voice_count = staff_obj.measures[m_idx].voices.len().max(1);
+            let cap = staff_obj.measure_beats(m_idx, &ts);
+            let rest_fill: Vec<Note> = editing::decompose_beats(cap)
+                .into_iter()
+                .map(|(dur, dots)| {
+                    let mut r = Note::rest(dur);
+                    r.dot_count = dots;
+                    r
+                })
+                .collect();
+            for voice in 0..voice_count {
+                let notes = if voice == 0 { rest_fill.clone() } else { Vec::new() };
+                commands.push(editing::build_paste_voice_cmd(part, staff, m_idx, voice, notes)?);
+            }
+        }
+
+        if !commands.is_empty() {
+            self.apply(Command::Batch(BatchCmd {
+                commands,
+                label: Some("Clear Bar".to_string()),
+            }))?;
+        }
+        Ok(bars)
+    }
+
     /// Clear `voice` in the specified `measures` atomically (undoable).
     ///
     /// For secondary voices (`V2`–`V4`, index >= 1), sets the voice to completely empty
@@ -1161,46 +1224,9 @@ impl AppScore {
             return Err(acorde_core::Error::InvalidCommand("pitch already at range limit".into()));
         }
 
-        let mut commands = Vec::new();
-        commands.push(build_delete_note_cmd(
-            note.id,
-            addr.part,
-            addr.staff,
-            addr.measure,
-            addr.voice,
-        )?);
-
-        let mut add_cmd = AddNoteCmd::default();
-        add_cmd.part_index = addr.part;
-        add_cmd.staff_index = addr.staff;
-        add_cmd.measure_index = addr.measure;
-        add_cmd.voice = addr.voice;
-        add_cmd.position = addr.note;
-        add_cmd.pitch = Some(new_pitches[0].clone());
-        add_cmd.duration = note.duration;
-        add_cmd.dot_count = note.dot_count;
-        add_cmd.is_rest = false;
-        add_cmd.tuplet = note.tuplet;
-        commands.push(Command::AddNote(add_cmd));
-
-        for extra_pitch in new_pitches.into_iter().skip(1) {
-            commands.push(build_add_pitch_cmd(addr, extra_pitch)?);
-        }
-        if note.tie_start {
-            commands.push(build_toggle_tie_cmd(addr)?);
-        }
-        for art in note.articulations {
-            commands.push(build_toggle_articulation_cmd(addr, art)?);
-        }
-        if note.dynamic.is_some() {
-            commands.push(build_set_dynamic_cmd(addr, note.dynamic)?);
-        }
-        commands.extend(build_identity_cmds(addr, note.is_unpitched, note.instrument_id, note.note_head)?);
-
-        self.apply(Command::Batch(BatchCmd {
-            commands,
-            label: Some("Transpose Note".to_string()),
-        }))
+        self.edit_notes("Transpose Note", std::slice::from_ref(addr), |_, n| {
+            n.pitches = new_pitches.clone();
+        })
     }
 
     /// Shift only `pitch_indices` within a chord at `addr` by `semitones` as one undoable batch.
@@ -1247,46 +1273,9 @@ impl AppScore {
             ));
         }
 
-        let mut commands = Vec::new();
-        commands.push(build_delete_note_cmd(
-            note.id,
-            addr.part,
-            addr.staff,
-            addr.measure,
-            addr.voice,
-        )?);
-
-        let mut add_cmd = AddNoteCmd::default();
-        add_cmd.part_index = addr.part;
-        add_cmd.staff_index = addr.staff;
-        add_cmd.measure_index = addr.measure;
-        add_cmd.voice = addr.voice;
-        add_cmd.position = addr.note;
-        add_cmd.pitch = Some(new_pitches[0].clone());
-        add_cmd.duration = note.duration;
-        add_cmd.dot_count = note.dot_count;
-        add_cmd.is_rest = false;
-        add_cmd.tuplet = note.tuplet;
-        commands.push(Command::AddNote(add_cmd));
-
-        for extra_pitch in new_pitches.into_iter().skip(1) {
-            commands.push(build_add_pitch_cmd(addr, extra_pitch)?);
-        }
-        if note.tie_start {
-            commands.push(build_toggle_tie_cmd(addr)?);
-        }
-        for art in note.articulations {
-            commands.push(build_toggle_articulation_cmd(addr, art)?);
-        }
-        if note.dynamic.is_some() {
-            commands.push(build_set_dynamic_cmd(addr, note.dynamic)?);
-        }
-        commands.extend(build_identity_cmds(addr, note.is_unpitched, note.instrument_id, note.note_head)?);
-
-        self.apply(Command::Batch(BatchCmd {
-            commands,
-            label: Some("Transpose Chord Notehead".to_string()),
-        }))
+        self.edit_notes("Transpose Chord Notehead", std::slice::from_ref(addr), |_, n| {
+            n.pitches = new_pitches.clone();
+        })
     }
 
     pub fn transpose_pitch_in_note(
@@ -1309,6 +1298,7 @@ impl AppScore {
         }
         let sorted = dedup_sorted_desc(addrs);
         let mut commands = Vec::new();
+        let mut shifted: Vec<(NoteAddr, Vec<Pitch>)> = Vec::new();
 
         for addr in sorted {
             let Some(note) = self.note_at(&addr).cloned() else {
@@ -1332,41 +1322,15 @@ impl AppScore {
                 continue;
             }
 
-            commands.push(build_delete_note_cmd(
-                note.id,
-                addr.part,
-                addr.staff,
-                addr.measure,
-                addr.voice,
-            )?);
-
-            let mut add_cmd = AddNoteCmd::default();
-            add_cmd.part_index = addr.part;
-            add_cmd.staff_index = addr.staff;
-            add_cmd.measure_index = addr.measure;
-            add_cmd.voice = addr.voice;
-            add_cmd.position = addr.note;
-            add_cmd.pitch = Some(new_pitches[0].clone());
-            add_cmd.duration = note.duration;
-            add_cmd.dot_count = note.dot_count;
-            add_cmd.is_rest = false;
-            add_cmd.tuplet = note.tuplet;
-            commands.push(Command::AddNote(add_cmd));
-
-            for extra_pitch in new_pitches.into_iter().skip(1) {
-                commands.push(build_add_pitch_cmd(&addr, extra_pitch)?);
-            }
-            if note.tie_start {
-                commands.push(build_toggle_tie_cmd(&addr)?);
-            }
-            for art in note.articulations {
-                commands.push(build_toggle_articulation_cmd(&addr, art)?);
-            }
-            if note.dynamic.is_some() {
-                commands.push(build_set_dynamic_cmd(&addr, note.dynamic)?);
-            }
-            commands.extend(build_identity_cmds(&addr, note.is_unpitched, note.instrument_id, note.note_head)?);
+            shifted.push((addr, new_pitches));
         }
+
+        let addrs: Vec<NoteAddr> = shifted.iter().map(|(a, _)| a.clone()).collect();
+        commands.extend(self.edit_note_commands(&addrs, |addr, n| {
+            if let Some((_, pitches)) = shifted.iter().find(|(a, _)| a == addr) {
+                n.pitches = pitches.clone();
+            }
+        })?);
 
         if commands.is_empty() {
             return Err(acorde_core::Error::InvalidCommand("no transposable notes selected".into()));
@@ -2834,6 +2798,36 @@ mod tests {
         // Undo restores the previous state cleanly.
         app.undo().unwrap();
         assert!(app.score().parts[0].staves[0].measures[0].voices[0].len() >= 2);
+    }
+
+    #[test]
+    fn clear_measures_all_voices_clears_every_voice_in_one_undo_step() {
+        let mut app = AppScore::default();
+        app.apply(make_add_note(Step::C, 4, Duration::Quarter)).unwrap();
+        let mut second_voice = AddNoteCmd::default();
+        second_voice.part_index = 0;
+        second_voice.staff_index = 0;
+        second_voice.measure_index = 0;
+        second_voice.voice = 1;
+        second_voice.position = 0;
+        second_voice.pitch = Some(make_pitch(Step::E, 4));
+        second_voice.duration = Duration::Quarter;
+        second_voice.dot_count = 0;
+        second_voice.is_rest = false;
+        app.apply(Command::AddNote(second_voice)).unwrap();
+
+        let cleared = app.clear_measures_all_voices(0, 0, &[0]).unwrap();
+        assert_eq!(cleared, 1);
+        let m = &app.score().parts[0].staves[0].measures[0];
+        assert_eq!(m.voices[0].len(), 1);
+        assert!(m.voices[0][0].is_rest);
+        assert!(m.voices[1].is_empty());
+
+        // One undo restores both voices, so the clear was a single step.
+        app.undo().unwrap();
+        let m = &app.score().parts[0].staves[0].measures[0];
+        assert!(!m.voices[0][0].is_rest);
+        assert!(!m.voices[1].is_empty());
     }
 
     #[test]

@@ -1,6 +1,9 @@
 use ruscore_core::percussion::{is_kit_part, is_percussion_staff};
 use ruscore_core::tab::{config_at, is_doubled_tab, is_tab_staff, positions};
-use ruscore_core::{page_title, written_score, KeySignature, Part, Pitch, Score, Staff};
+use ruscore_core::{
+    page_title, tempo_in_force, time_in_force, written_score, KeySignature, Part, Pitch, Score,
+    Staff, TimeSignature, TimeSymbol, WrittenTempo,
+};
 
 /// Convert a score to LilyPond `.ly` text.
 ///
@@ -40,7 +43,6 @@ pub fn to_ly(score: &Score) -> String {
     out.push_str("\\score {\n  <<\n");
 
     let ts = &score.settings.time_signature;
-    let tempo_bpm = score.settings.tempo_bpm;
 
     for (i, part) in score.parts.iter().enumerate() {
         out.push_str(&format!("    %% Part {}: {}\n", i + 1, part.name));
@@ -97,25 +99,14 @@ pub fn to_ly(score: &Score) -> String {
             }
             if !is_percussion_staff(part, staff) {
                 let ks = opening_key(score, staff);
-                out.push_str(&format!(
-                    "{indent}  \\key {} \\{}\n",
-                    key_tonic_to_ly(ks.fifths, &ks.mode),
-                    if ks.mode.eq_ignore_ascii_case("minor") {
-                        "minor"
-                    } else {
-                        "major"
-                    }
-                ));
+                out.push_str(&format!("{indent}  {}\n", key_to_ly(ks)));
                 if let Some(pitch) = transposition_to_ly(staff.transpose_semitones) {
                     out.push_str(&format!("{indent}  \\transposition {pitch}\n"));
                 }
             }
-            out.push_str(&format!(
-                "{indent}  \\time {}/{}\n",
-                ts.numerator, ts.denominator
-            ));
+            out.push_str(&format!("{indent}  {}\n", time_to_ly(ts, time_in_force(score, 0).1)));
             if i == 0 && s_idx == 0 {
-                out.push_str(&format!("{indent}  \\tempo 4 = {tempo_bpm}\n"));
+                out.push_str(&format!("{indent}  {}\n", tempo_to_ly(&tempo_in_force(score, 0))));
             }
 
             if let Some(length) = pickup_to_ly(score, staff) {
@@ -123,6 +114,21 @@ pub fn to_ly(score: &Score) -> String {
             }
 
             for (m_idx, measure) in staff.measures.iter().enumerate() {
+                if m_idx > 0 {
+                    if let (Some(clef), false, false) = (&measure.clef, drums, tab) {
+                        out.push_str(&format!("{indent}  \\clef {}\n", clef_to_ly(clef)));
+                    }
+                    if let Some(key) = measure.key_sig.as_ref().filter(|_| !drums) {
+                        out.push_str(&format!("{indent}  {}\n", key_to_ly(key)));
+                    }
+                    if let Some(time) = &measure.time_sig {
+                        out.push_str(&format!("{indent}  {}\n", time_to_ly(time, measure.time_symbol)));
+                    }
+                    if i == 0 && s_idx == 0 && (measure.tempo.is_some() || measure.metronome_mark.is_some()) {
+                        let tempo = tempo_in_force(score, m_idx);
+                        out.push_str(&format!("{indent}  {}\n", tempo_to_ly(&tempo)));
+                    }
+                }
                 let lines = config_at(staff, m_idx).map(|c| c.lines);
                 let note_to_ly = |note: &ruscore_core::Note| {
                     if drums {
@@ -371,6 +377,22 @@ fn opening_key<'a>(score: &'a Score, staff: &'a Staff) -> &'a KeySignature {
         .first()
         .and_then(|m| m.key_sig.as_ref())
         .unwrap_or(&score.settings.key_signature)
+}
+
+fn key_to_ly(key: &KeySignature) -> String {
+    let mode = if key.mode.eq_ignore_ascii_case("minor") { "minor" } else { "major" };
+    format!("\\key {} \\{mode}", key_tonic_to_ly(key.fifths, &key.mode))
+}
+
+/// LilyPond writes 4/4 and 2/2 as C and cut C unless told to use numbers.
+fn time_to_ly(time: &TimeSignature, symbol: Option<TimeSymbol>) -> String {
+    let style = if symbol.is_some() { "\\defaultTimeSignature" } else { "\\numericTimeSignature" };
+    format!("{style} \\time {}/{}", time.numerator, time.denominator)
+}
+
+fn tempo_to_ly(tempo: &WrittenTempo) -> String {
+    let dots = ".".repeat(usize::from(tempo.dots));
+    format!("\\tempo {}{dots} = {}", duration_to_ly(&tempo.unit), tempo.per_minute)
 }
 
 /// Sounding pitch of a written middle C, as LilyPond's `\transposition` expects.
@@ -682,7 +704,7 @@ mod tests {
         }
         let out = std::env::temp_dir().join(format!("ruscore_ly_{}/band.pdf", std::process::id()));
         let bin = std::env::var_os("LILYPOND").map(std::path::PathBuf::from);
-        for score in [score, band_score()] {
+        for score in [score, band_score(), changing_score()] {
             let pdf =
                 render_with_lilypond_at(&to_ly(&score), &out, LilypondFormat::Pdf, bin.as_deref())
                     .unwrap();
@@ -697,6 +719,28 @@ mod tests {
         assert!(ly.contains("c'4"), "expected c'4 in:\n{ly}");
         assert!(ly.contains("Piano"));
         assert!(ly.contains("treble"));
+    }
+
+    fn changing_score() -> Score {
+        let mut app = ruscore_core::AppScore::new_with_score(Score::new("T", 120, 4, 4, 0, 6));
+        app.set_clef_from(0, 0, 2, ruscore_core::Clef::Bass).unwrap();
+        app.set_key_from(2, -3).unwrap();
+        let cut = TimeSignature { numerator: 2, denominator: 2 };
+        app.set_time_from(4, cut, Some(TimeSymbol::Cut)).unwrap();
+        let dotted = WrittenTempo { unit: Duration::Quarter, dots: 1, per_minute: 80 };
+        app.set_tempo_from(0, dotted).unwrap();
+        app.set_tempo_from(4, WrittenTempo { unit: Duration::Half, dots: 0, per_minute: 60 }).unwrap();
+        app.score().clone()
+    }
+
+    #[test]
+    fn changes_inside_the_score_are_written() {
+        let ly = to_ly(&changing_score());
+        assert!(ly.contains("\\numericTimeSignature \\time 4/4"), "{ly}");
+        assert!(ly.contains("\\tempo 4. = 80"), "{ly}");
+        assert!(ly.contains("\\clef bass\n") || ly.contains("\\clef \"bass\""), "{ly}");
+        assert!(ly.contains("\\key ees \\major") || ly.contains("\\key es \\major"), "{ly}");
+        assert!(ly.contains("\\defaultTimeSignature \\time 2/2"), "{ly}");
     }
 
     #[test]

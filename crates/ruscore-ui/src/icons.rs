@@ -417,6 +417,26 @@ fn oval_points(center: Pos2, rx: f32, ry: f32, angle: f32, segments: usize) -> V
         .collect()
 }
 
+/// Flat control chrome: no resting background, a soft fill on hover, a soft blue fill when
+/// `selected`, and an accent outline only while the control has keyboard focus.
+fn flat_chrome(ui: &Ui, response: &Response, selected: bool, enabled: bool) -> (Color32, Stroke) {
+    if !enabled {
+        return (Color32::TRANSPARENT, Stroke::NONE);
+    }
+    let focus = if response.has_focus() {
+        Stroke::new(1.5, crate::Theme::ACCENT)
+    } else {
+        Stroke::NONE
+    };
+    if selected {
+        return (crate::Theme::accent_soft(ui.visuals()), Stroke::new(1.0, crate::Theme::ACCENT));
+    }
+    if response.hovered() || response.is_pointer_button_down_on() {
+        return (crate::Theme::ghost_hover(ui.visuals()), focus);
+    }
+    (Color32::TRANSPARENT, focus)
+}
+
 /// Icon-only button with optional selected highlight and tooltip.
 pub fn icon_button(
     ui: &mut Ui,
@@ -433,16 +453,7 @@ pub fn icon_button(
         ui.visuals().widgets.noninteractive
     };
 
-    let bg = if selected && enabled {
-        crate::Theme::ACCENT
-    } else {
-        visuals.bg_fill
-    };
-    let border = if selected && enabled {
-        Stroke::new(1.0, crate::Theme::ACCENT_HOVER)
-    } else {
-        visuals.bg_stroke
-    };
+    let (bg, border) = flat_chrome(ui, &response, selected, enabled);
     let fg = if !enabled {
         Color32::from_rgba_unmultiplied(
             ui.visuals().text_color().r(),
@@ -451,7 +462,7 @@ pub fn icon_button(
             135,
         )
     } else if selected {
-        Color32::WHITE
+        crate::Theme::accent_soft_fg(ui.visuals())
     } else {
         visuals.fg_stroke.color
     };
@@ -476,61 +487,6 @@ pub fn icon_button(
     response.on_hover_text(tooltip)
 }
 
-/// Button rendering an optically centered Leland SMuFL music glyph.
-pub fn smufl_button(
-    ui: &mut Ui,
-    glyph: &str,
-    size: egui::Vec2,
-    font_size: f32,
-    selected: bool,
-    enabled: bool,
-    tooltip: &str,
-) -> Response {
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    let visuals = if enabled {
-        ui.style().interact_selectable(&response, selected)
-    } else {
-        ui.visuals().widgets.noninteractive
-    };
-    let bg = if selected && enabled {
-        crate::Theme::ACCENT
-    } else if enabled {
-        visuals.bg_fill
-    } else {
-        ui.visuals().faint_bg_color
-    };
-    let border = if selected && enabled {
-        Stroke::new(1.0, crate::Theme::ACCENT_HOVER)
-    } else {
-        visuals.bg_stroke
-    };
-    let fg = if !enabled {
-        Color32::from_rgba_unmultiplied(
-            ui.visuals().text_color().r(),
-            ui.visuals().text_color().g(),
-            ui.visuals().text_color().b(),
-            135,
-        )
-    } else if selected {
-        Color32::WHITE
-    } else {
-        visuals.fg_stroke.color
-    };
-
-    ui.painter().rect(
-        rect,
-        visuals.corner_radius,
-        bg,
-        border,
-        egui::StrokeKind::Inside,
-    );
-    paint_smufl_centered(ui.painter(), rect.shrink(2.0), glyph, font_size, fg);
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::Role::Button, enabled, selected, tooltip)
-    });
-    response.on_hover_text(tooltip)
-}
-
 /// Compact toolbar button with painted left icon + text label.
 pub fn icon_text_button(
     ui: &mut Ui,
@@ -547,7 +503,7 @@ pub fn icon_text_button(
     let icon_size = 16.0;
     let pad_x = 8.0;
     let gap = 5.0;
-    let height = 26.0;
+    let height = 28.0;
     let width = pad_x * 2.0 + icon_size + gap + galley.size().x;
 
     let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
@@ -557,18 +513,7 @@ pub fn icon_text_button(
         ui.visuals().widgets.noninteractive
     };
 
-    let bg = if selected && enabled {
-        crate::Theme::ACCENT
-    } else if enabled {
-        visuals.bg_fill
-    } else {
-        ui.visuals().faint_bg_color
-    };
-    let border = if selected && enabled {
-        Stroke::new(1.0, crate::Theme::ACCENT_HOVER)
-    } else {
-        visuals.bg_stroke
-    };
+    let (bg, border) = flat_chrome(ui, &response, selected, enabled);
     let fg = if !enabled {
         Color32::from_rgba_unmultiplied(
             ui.visuals().text_color().r(),
@@ -577,7 +522,7 @@ pub fn icon_text_button(
             135,
         )
     } else if selected {
-        Color32::WHITE
+        crate::Theme::accent_soft_fg(ui.visuals())
     } else {
         visuals.fg_stroke.color
     };
@@ -627,21 +572,12 @@ pub fn icon_text_toggle_subtle(
     let icon_size = 16.0;
     let pad_x = 8.0;
     let gap = 5.0;
-    let height = 26.0;
+    let height = 28.0;
     let width = pad_x * 2.0 + icon_size + gap + galley.size().x;
 
     let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
     let visuals = ui.style().interact_selectable(&response, selected);
-    let bg = if selected {
-        crate::Theme::accent_soft(ui.visuals())
-    } else {
-        visuals.bg_fill
-    };
-    let border = if selected {
-        Stroke::new(1.0, crate::Theme::ACCENT)
-    } else {
-        visuals.bg_stroke
-    };
+    let (bg, border) = flat_chrome(ui, &response, selected, true);
     let fg = if selected {
         crate::Theme::accent_soft_fg(ui.visuals())
     } else {
@@ -677,10 +613,4 @@ pub fn icon_text_toggle_subtle(
         egui::WidgetInfo::selected(egui::Role::Button, true, selected, tooltip)
     });
     response.on_hover_text(tooltip)
-}
-
-/// Inline painted icon (non-interactive) for labels such as Tempo (`[♩] = 120`).
-pub fn inline_icon(ui: &mut Ui, icon: Icon, size: f32, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
-    paint_icon(ui.painter(), rect, icon, color);
 }

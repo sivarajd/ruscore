@@ -1,4 +1,5 @@
 use crate::{Backend, Theme};
+use super::sidebar::section;
 use super::tab_options::{tab_options, tuning_and_capo};
 use ruscore_core::instruments::INSTRUMENTS;
 use ruscore_core::tab::{
@@ -6,37 +7,42 @@ use ruscore_core::tab::{
     tunings_for_part, TabOptions,
 };
 use ruscore_core::{
-    format_chord_symbol, parse_chord_symbol, Articulation, Barline, Clef, Duration, Dynamic,
-    NoteAddr, OttavaKind,
+    format_chord_symbol, parse_chord_symbol, Barline, Clef, NoteAddr, OttavaKind, TimeSignature,
 };
+
+/// Width of the label column in Properties rows, so every control lines up.
+const LABEL_W: f32 = 108.0;
+
+/// A fixed-width label cell at the start of a Properties row.
+fn prop_label(ui: &mut egui::Ui, text: &str) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(LABEL_W, 24.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            // Without this the cell shrinks to its text and the controls stop lining up.
+            ui.set_min_width(LABEL_W);
+            ui.label(text);
+        },
+    );
+}
 
 /// Right MuseScore-style Properties / Inspector panel (F8).
 ///
 /// Holds persistent UI state for structure controls (no per-frame reset bugs).
 #[derive(Default)]
 pub struct Inspector {
+    /// Instrument and staff the staff controls act on, and the selection they last followed.
+    staff_target: (usize, usize),
+    followed: Option<(usize, usize)>,
     selected: Option<NoteAddr>,
     selected_count: usize,
     new_part_name: String,
     new_instrument_idx: usize,
     /// Tablature choice for the instrument with this id.
     new_tab: Option<(&'static str, TabOptions)>,
-    del_part_idx: usize,
-    staff_part_idx: usize,
-    ds_part_idx: usize,
-    ds_staff_idx: usize,
-    add_meas_after: usize,
-    del_meas_idx: usize,
-    clef_part_idx: usize,
-    clef_staff_idx: usize,
-    clef_idx: usize,
-    transpose_part_idx: usize,
-    transpose_staff_idx: usize,
     transpose_semitones: i8,
     chord_input: String,
     chord_addr: Option<NoteAddr>,
-    lyric_input: String,
-    lyric_addr: Option<NoteAddr>,
     rehearsal_input: String,
     rehearsal_meas: Option<usize>,
     meta_title: String,
@@ -46,7 +52,6 @@ pub struct Inspector {
     meta_copyright: String,
     meta_revision: u64,
     meta_dirty: bool,
-    copied_measure: Option<String>,
 }
 
 impl Inspector {
@@ -62,6 +67,101 @@ impl Inspector {
     pub fn set_selection_count(&mut self, count: usize, primary: Option<NoteAddr>) {
         self.selected_count = count;
         self.selected = primary;
+    }
+
+    /// Point the staff controls at a newly selected note, clef or signature.
+    pub fn follow_staff(&mut self, place: Option<(usize, usize)>) {
+        if place != self.followed {
+            self.followed = place;
+            self.staff_target = place.unwrap_or(self.staff_target);
+        }
+    }
+
+    /// Adding, deleting and transposing staves of any instrument.
+    fn staff_controls(&mut self, ui: &mut egui::Ui, backend: &mut Backend) {
+        let parts = &backend.score().parts;
+        let names: Vec<(String, usize)> = parts
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let name = Some(p.name.trim()).filter(|n| !n.is_empty());
+                let name = name.map_or_else(|| format!("Instrument {}", i + 1), crate::fonts::ui_text);
+                (name, p.staves.len())
+            })
+            .collect();
+        let (part, staff) = &mut self.staff_target;
+        *part = (*part).min(names.len().saturating_sub(1));
+        let Some((name, staves)) = names.get(*part) else { return };
+        *staff = (*staff).min(staves.saturating_sub(1));
+
+        ui.horizontal(|ui| {
+            prop_label(ui, "Instrument");
+            egui::ComboBox::from_id_salt("staff_part")
+                .selected_text(name)
+                .width(ui.available_width() - 16.0)
+                .truncate()
+                .show_ui(ui, |ui| {
+                    for (i, (name, _)) in names.iter().enumerate() {
+                        ui.selectable_value(part, i, name);
+                    }
+                });
+        });
+        let part = *part;
+        ui.horizontal(|ui| {
+            prop_label(ui, "New staff");
+            ui.menu_button("Add Staff...", |ui| {
+                for (label, clef) in [
+                    ("Treble clef", Clef::Treble),
+                    ("Bass clef", Clef::Bass),
+                    ("Alto clef", Clef::Alto),
+                    ("Tenor clef", Clef::Tenor),
+                    ("Percussion clef", Clef::Percussion),
+                ] {
+                    if ui.button(label).clicked() {
+                        if backend.add_staff(part, clef) {
+                            *staff = *staves;
+                        }
+                        ui.close();
+                    }
+                }
+            })
+            .response
+            .on_hover_text("Add an empty staff below this instrument's others");
+        });
+        ui.horizontal(|ui| {
+            prop_label(ui, "Staff");
+            egui::ComboBox::from_id_salt("staff_index")
+                .selected_text(format!("{} of {staves}", *staff + 1))
+                .show_ui(ui, |ui| {
+                    for i in 0..*staves {
+                        ui.selectable_value(staff, i, (i + 1).to_string());
+                    }
+                });
+            if ui
+                .add_enabled(*staves > 1, egui::Button::new("Delete"))
+                .on_hover_text("Delete this staff")
+                .on_disabled_hover_text("An instrument needs at least one staff")
+                .clicked()
+            {
+                backend.delete_staff(part, *staff);
+            }
+        });
+        ui.horizontal(|ui| {
+            prop_label(ui, "Transpose");
+            ui.add(
+                egui::DragValue::new(&mut self.transpose_semitones).range(-24..=24).suffix(" st"),
+            );
+            if ui.button("Apply").on_hover_text("Transpose this staff by this amount").clicked() {
+                backend.set_transpose(part, *staff, self.transpose_semitones);
+            }
+        });
+        if ui
+            .add_enabled(names.len() > 1, egui::Button::new("Delete Instrument"))
+            .on_hover_text("Delete this instrument and all its staves")
+            .clicked()
+        {
+            backend.delete_part(part);
+        }
     }
 
     /// Tuning and capo of the selected part, or a way to add tablature to it.
@@ -82,9 +182,7 @@ impl Inspector {
             return;
         }
         let name = crate::fonts::ui_text(&part.name);
-        egui::CollapsingHeader::new("Tablature")
-            .default_open(true)
-            .show(ui, |ui| {
+        section(ui, "Tablature", "Tablature", true, |ui| {
                 ui.label(egui::RichText::new(name).small().color(Theme::muted_text(ui.visuals())));
                 if let (Some(staff), Some(config)) = (tab_staff, config) {
                     let mut strings = config.tuning_midi;
@@ -106,17 +204,15 @@ impl Inspector {
         ui.add_space(6.0);
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui, backend: &mut Backend) -> bool {
-        let mut deleted_selected = false;
+    pub fn ui(&mut self, ui: &mut egui::Ui, backend: &mut Backend) {
 
         ui.heading("Properties");
+        Theme::flatten_buttons(ui, true);
         ui.add_space(4.0);
 
         egui::ScrollArea::vertical().show(ui, |ui| {
             // Selected Element Properties
-            egui::CollapsingHeader::new("Selection")
-                .default_open(true)
-                .show(ui, |ui| {
+            section(ui, "Selection", "Selection", true, |ui| {
                     if self.selected_count > 1 {
                         ui.strong(format!("{} notes selected", self.selected_count));
                         ui.add(
@@ -129,20 +225,13 @@ impl Inspector {
                             )
                             .wrap(),
                         );
-                        ui.add_space(4.0);
-                        if ui.button("Delete Selected").clicked() {
-                            deleted_selected = true;
-                        }
                     } else if let Some(addr) = self.selected.clone() {
                         if let Some(note) = backend.app().note_at(&addr).cloned() {
                             ui.label(
                                 egui::RichText::new(format!(
-                                    "P{} · S{} · M{} · V{} · #{}",
-                                    addr.part + 1,
-                                    addr.staff + 1,
+                                    "Bar {}, voice {}",
                                     addr.measure + 1,
-                                    addr.voice + 1,
-                                    addr.note + 1
+                                    addr.voice + 1
                                 ))
                                 .small()
                                 .color(Theme::muted_text(ui.visuals())),
@@ -168,73 +257,6 @@ impl Inspector {
                             };
                             ui.strong(desc);
 
-                            // Duration selector
-                            ui.horizontal(|ui| {
-                                ui.label("Duration:");
-                                let mut dur = note.duration.clone();
-                                let mut dots = note.dot_count;
-                                egui::ComboBox::from_id_salt("insp_dur")
-                                    .selected_text(duration_label(&dur))
-                                    .show_ui(ui, |ui| {
-                                        for d in [
-                                            Duration::Whole,
-                                            Duration::Half,
-                                            Duration::Quarter,
-                                            Duration::Eighth,
-                                            Duration::Sixteenth,
-                                            Duration::ThirtySecond,
-                                            Duration::SixtyFourth,
-                                        ] {
-                                            ui.selectable_value(
-                                                &mut dur,
-                                                d.clone(),
-                                                duration_label(&d),
-                                            );
-                                        }
-                                    });
-                                let mut dotted = dots > 0;
-                                if ui.checkbox(&mut dotted, ".").changed() {
-                                    dots = if dotted { 1 } else { 0 };
-                                }
-                                if dur != note.duration || dots != note.dot_count {
-                                    backend.set_note_duration(&addr, dur, dots);
-                                }
-                            });
-
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .selectable_label(note.tie_start, "Tie")
-                                    .clicked()
-                                {
-                                    backend.toggle_tie(&addr);
-                                }
-                                if ui
-                                    .selectable_label(note.tuplet.is_some(), "3:2")
-                                    .on_hover_text("Toggle triplet (Ctrl+3)")
-                                    .clicked()
-                                {
-                                    backend.toggle_triplet(std::slice::from_ref(&addr));
-                                }
-                                if ui
-                                    .selectable_label(
-                                        note.articulations.contains(&Articulation::Staccato),
-                                        "Staccato",
-                                    )
-                                    .clicked()
-                                {
-                                    backend.toggle_articulation(&addr, Articulation::Staccato);
-                                }
-                                if ui
-                                    .selectable_label(
-                                        note.articulations.contains(&Articulation::Accent),
-                                        "Accent",
-                                    )
-                                    .clicked()
-                                {
-                                    backend.toggle_articulation(&addr, Articulation::Accent);
-                                }
-                            });
-
                             // Chord symbol input
                             if self.chord_addr.as_ref() != Some(&addr) {
                                 self.chord_addr = Some(addr.clone());
@@ -245,7 +267,7 @@ impl Inspector {
                                     .unwrap_or_default();
                             }
                             ui.horizontal(|ui| {
-                                ui.label("Chord:");
+                                prop_label(ui, "Chord");
                                 let resp = ui.add(
                                     egui::TextEdit::singleline(&mut self.chord_input)
                                         .desired_width(90.0)
@@ -268,46 +290,9 @@ impl Inspector {
                                 }
                             });
 
-                            // Lyric input (verse 1)
-                            if self.lyric_addr.as_ref() != Some(&addr) {
-                                self.lyric_addr = Some(addr.clone());
-                                self.lyric_input = note
-                                    .lyric
-                                    .as_ref()
-                                    .map(|l| l.text.clone())
-                                    .unwrap_or_default();
-                            }
-                            ui.horizontal(|ui| {
-                                ui.label("Lyric:");
-                                let resp = ui.add(
-                                    egui::TextEdit::singleline(&mut self.lyric_input)
-                                        .desired_width(90.0)
-                                        .hint_text("syllable"),
-                                );
-                                let enter =
-                                    resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                if enter || ui.button("Set").clicked() {
-                                    let val = if self.lyric_input.trim().is_empty() {
-                                        None
-                                    } else {
-                                        Some(self.lyric_input.clone())
-                                    };
-                                    backend.set_lyric(&addr, val);
-                                }
-                                if note.lyric.is_some()
-                                    && ui
-                                        .button("×")
-                                        .on_hover_text("Clear lyric")
-                                        .clicked()
-                                {
-                                    self.lyric_input.clear();
-                                    backend.set_lyric(&addr, None);
-                                }
-                            });
-
                             // Grace note & Ottava
                             ui.horizontal(|ui| {
-                                ui.label("Grace:");
+                                prop_label(ui, "Grace");
                                 let cur_grace = if !note.is_grace {
                                     "Off"
                                 } else if note.grace_slash {
@@ -345,7 +330,9 @@ impl Inspector {
                                         }
                                     });
 
-                                ui.label("8va:");
+                            });
+                            ui.horizontal(|ui| {
+                                prop_label(ui, "Octave line");
                                 let cur_ott = note.ottava_start;
                                 let ott_label = match cur_ott {
                                     None => "None",
@@ -378,57 +365,6 @@ impl Inspector {
                                     });
                             });
 
-                            ui.horizontal(|ui| {
-                                ui.label("Dynamic:");
-                                let cur_dyn = note.dynamic;
-                                let label = cur_dyn
-                                    .as_ref()
-                                    .map_or("None", dynamic_label);
-                                egui::ComboBox::from_id_salt("insp_dyn")
-                                    .selected_text(label)
-                                    .show_ui(ui, |ui| {
-                                        if ui
-                                            .selectable_label(cur_dyn.is_none(), "None")
-                                            .clicked()
-                                        {
-                                            backend.set_dynamic(&addr, None);
-                                        }
-                                        for d in [
-                                            Dynamic::Pp,
-                                            Dynamic::P,
-                                            Dynamic::Mp,
-                                            Dynamic::Mf,
-                                            Dynamic::F,
-                                            Dynamic::Ff,
-                                        ] {
-                                            if ui
-                                                .selectable_label(
-                                                    cur_dyn.as_ref() == Some(&d),
-                                                    dynamic_label(&d),
-                                                )
-                                                .clicked()
-                                            {
-                                                backend.set_dynamic(&addr, Some(d));
-                                            }
-                                        }
-                                    });
-                            });
-
-                            ui.add_space(4.0);
-                            if ui
-                                .button("Delete Note")
-                                .on_hover_text("Delete selected note (Del)")
-                                .clicked()
-                                && backend.delete_note(
-                                    addr.part,
-                                    addr.staff,
-                                    addr.measure,
-                                    addr.voice,
-                                    addr.note,
-                                )
-                            {
-                                deleted_selected = true;
-                            }
                         } else {
                             ui.label(
                                 egui::RichText::new("Selection no longer exists.")
@@ -450,61 +386,58 @@ impl Inspector {
             ui.add_space(6.0);
 
             // Score settings
-            let (ts_num, ts_den, key_fifths, tempo_bpm, part_count, measure_count) = {
+            let (ts_num, ts_den, key_fifths, part_count, measure_count) = {
                 let s = backend.score();
                 (
                     s.settings.time_signature.numerator,
                     s.settings.time_signature.denominator,
                     s.settings.key_signature.fifths,
-                    s.settings.tempo_bpm,
                     s.parts.len(),
                     s.measure_count(),
                 )
             };
 
-            egui::CollapsingHeader::new("Score Settings")
-                .default_open(true)
-                .show(ui, |ui| {
+            section(ui, "Score Settings", "Score Settings", true, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label("Time:");
-                        let mut num = ts_num;
-                        let mut den = ts_den;
-                        if ui
-                            .add(egui::DragValue::new(&mut num).range(1..=32))
-                            .changed()
+                        prop_label(ui, "Time");
+                        let (mut num, mut den) = (ts_num, ts_den);
+                        let numbers: &[u8] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15, 16];
+                        for (id, value, choices) in
+                            [("insp_num", &mut num, numbers), ("insp_den", &mut den, &[1, 2, 4, 8, 16, 32])]
                         {
-                            backend.set_time_signature(num, den);
+                            if id == "insp_den" {
+                                ui.label("/");
+                            }
+                            egui::ComboBox::from_id_salt(id)
+                                .width(46.0)
+                                .selected_text(value.to_string())
+                                .show_ui(ui, |ui| {
+                                    for n in choices {
+                                        ui.selectable_value(value, *n, n.to_string());
+                                    }
+                                });
                         }
-                        ui.label("/");
-                        if ui
-                            .add(egui::DragValue::new(&mut den).range(1..=32))
-                            .changed()
-                        {
-                            backend.set_time_signature(num, den);
+                        if (num, den) != (ts_num, ts_den) {
+                            let time = TimeSignature { numerator: num, denominator: den };
+                            backend.set_time_signature(0, time, None);
                         }
                     });
                     ui.horizontal(|ui| {
-                        ui.label("Key (fifths):");
+                        prop_label(ui, "Key");
                         let mut fifths = key_fifths;
-                        if ui
-                            .add(egui::DragValue::new(&mut fifths).range(-7..=7))
-                            .changed()
-                        {
-                            backend.set_key_signature(fifths);
-                        }
+                        egui::ComboBox::from_id_salt("insp_key")
+                            .width(110.0)
+                            .selected_text(key_name(fifths))
+                            .show_ui(ui, |ui| {
+                                for f in -7i8..=7 {
+                                    if ui.selectable_value(&mut fifths, f, key_name(f)).clicked() {
+                                        backend.set_key_signature(0, f);
+                                    }
+                                }
+                            });
                     });
                     ui.horizontal(|ui| {
-                        ui.label("Tempo (BPM):");
-                        let mut bpm = tempo_bpm;
-                        if ui
-                            .add(egui::DragValue::new(&mut bpm).range(20..=300))
-                            .changed()
-                        {
-                            backend.set_tempo(bpm);
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Bars / Line:");
+                        prop_label(ui, "Bars / Line");
                         let mut bpl = backend.bars_per_line();
                         if ui
                             .add(egui::DragValue::new(&mut bpl).range(1..=16))
@@ -528,19 +461,7 @@ impl Inspector {
             self.tablature_section(ui, backend);
 
             // Structure controls (all state persisted in Inspector struct!)
-            egui::CollapsingHeader::new("Instruments & Measures")
-                .default_open(false)
-                .show(ui, |ui| {
-                    let max_part = part_count.saturating_sub(1);
-                    let max_meas = measure_count.saturating_sub(1);
-                    self.del_part_idx = self.del_part_idx.min(max_part);
-                    self.staff_part_idx = self.staff_part_idx.min(max_part);
-                    self.ds_part_idx = self.ds_part_idx.min(max_part);
-                    self.add_meas_after = self.add_meas_after.min(max_meas);
-                    self.del_meas_idx = self.del_meas_idx.min(max_meas);
-                    self.clef_part_idx = self.clef_part_idx.min(max_part);
-                    self.transpose_part_idx = self.transpose_part_idx.min(max_part);
-
+            section(ui, "Instruments & Staves", "Instruments & Staves", false, |ui| {
                     ui.label("Add Instrument:");
                     let chosen = &INSTRUMENTS[self.new_instrument_idx.min(INSTRUMENTS.len() - 1)];
                     egui::ComboBox::from_id_salt("add_instrument")
@@ -588,136 +509,8 @@ impl Inspector {
                         }
                     });
 
-                    ui.horizontal(|ui| {
-                        ui.label("Delete Part:");
-                        ui.add(
-                            egui::DragValue::new(&mut self.del_part_idx)
-                                .range(0..=max_part),
-                        );
-                        if ui
-                            .add_enabled(part_count > 1, egui::Button::new("Del"))
-                            .clicked()
-                        {
-                            backend.delete_part(self.del_part_idx);
-                        }
-                    });
-
-                    ui.separator();
-
-                    ui.horizontal(|ui| {
-                        ui.label("Add Staff to Part:");
-                        ui.add(
-                            egui::DragValue::new(&mut self.staff_part_idx)
-                                .range(0..=max_part),
-                        );
-                        if ui.button("Add").clicked() {
-                            backend.add_staff(self.staff_part_idx, Clef::Treble);
-                        }
-                    });
-
-                    ui.horizontal(|ui| {
-                        ui.label("Del Staff:");
-                        ui.add(
-                            egui::DragValue::new(&mut self.ds_part_idx)
-                                .range(0..=max_part)
-                                .prefix("P"),
-                        );
-                        ui.add(
-                            egui::DragValue::new(&mut self.ds_staff_idx)
-                                .range(0..=16)
-                                .prefix("S"),
-                        );
-                        if ui.button("Del").clicked() {
-                            backend.delete_staff(self.ds_part_idx, self.ds_staff_idx);
-                        }
-                    });
-
-                    ui.separator();
-
-                    ui.horizontal(|ui| {
-                        ui.label("Add Bar After:");
-                        ui.add(
-                            egui::DragValue::new(&mut self.add_meas_after)
-                                .range(0..=max_meas),
-                        );
-                        if ui.button("Add").clicked() {
-                            backend.add_measure(self.add_meas_after);
-                        }
-                    });
-
-                    ui.horizontal(|ui| {
-                        ui.label("Delete Bar:");
-                        ui.add(
-                            egui::DragValue::new(&mut self.del_meas_idx)
-                                .range(0..=max_meas),
-                        );
-                        if ui
-                            .add_enabled(measure_count > 1, egui::Button::new("Del"))
-                            .clicked()
-                        {
-                            backend.delete_measure_by_index(self.del_meas_idx);
-                        }
-                    });
-
-                    ui.separator();
-
-                    let clef_names = ["Treble", "Bass", "Alto", "Tenor", "Percussion"];
-                    ui.label("Set Staff Clef:");
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::DragValue::new(&mut self.clef_part_idx)
-                                .range(0..=max_part)
-                                .prefix("P"),
-                        );
-                        ui.add(
-                            egui::DragValue::new(&mut self.clef_staff_idx)
-                                .range(0..=16)
-                                .prefix("S"),
-                        );
-                        egui::ComboBox::from_id_salt("insp_clef_select")
-                            .width(86.0)
-                            .selected_text(clef_names[self.clef_idx.min(clef_names.len() - 1)])
-                            .show_ui(ui, |ui| {
-                                for (i, name) in clef_names.iter().enumerate() {
-                                    ui.selectable_value(&mut self.clef_idx, i, *name);
-                                }
-                            });
-                        if ui.button("Set").clicked() {
-                            let clef = match self.clef_idx {
-                                1 => Clef::Bass,
-                                2 => Clef::Alto,
-                                3 => Clef::Tenor,
-                                4 => Clef::Percussion,
-                                _ => Clef::Treble,
-                            };
-                            backend.set_clef(self.clef_part_idx, self.clef_staff_idx, clef);
-                        }
-                    });
-
-                    ui.label("Transpose (semitones):");
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::DragValue::new(&mut self.transpose_part_idx)
-                                .range(0..=max_part)
-                                .prefix("P"),
-                        );
-                        ui.add(
-                            egui::DragValue::new(&mut self.transpose_staff_idx)
-                                .range(0..=16)
-                                .prefix("S"),
-                        );
-                        ui.add(
-                            egui::DragValue::new(&mut self.transpose_semitones)
-                                .range(-24..=24),
-                        );
-                        if ui.button("Set").clicked() {
-                            backend.set_transpose(
-                                self.transpose_part_idx,
-                                self.transpose_staff_idx,
-                                self.transpose_semitones,
-                            );
-                        }
-                    });
+                    ui.add_space(8.0);
+                    self.staff_controls(ui, backend);
                 });
 
             ui.add_space(6.0);
@@ -726,9 +519,7 @@ impl Inspector {
             let active_meas = self.selected.as_ref().map_or(0, |a| a.measure);
             let active_part = self.selected.as_ref().map_or(0, |a| a.part);
             let active_staff = self.selected.as_ref().map_or(0, |a| a.staff);
-            egui::CollapsingHeader::new(format!("Measure {}", active_meas + 1))
-                .default_open(false)
-                .show(ui, |ui| {
+            section(ui, "measure", &format!("Measure {}", active_meas + 1), false, |ui| {
                     let meas_info = backend
                         .score()
                         .parts
@@ -739,18 +530,16 @@ impl Inspector {
                             (
                                 m.barline_left.clone(),
                                 m.barline_right.clone(),
-                                m.system_break,
-                                m.page_break,
                                 m.rehearsal.clone(),
                                 m.volta.as_ref().map(|v| v.number),
                                 m.navigation.clone(),
                             )
                         });
-                    if let Some((bl_left, bl_right, sys_brk, page_brk, reh, volta_num, nav_mark)) =
+                    if let Some((bl_left, bl_right, reh, volta_num, nav_mark)) =
                         meas_info
                     {
                         ui.horizontal(|ui| {
-                            ui.label("Right Barline:");
+                            prop_label(ui, "Right Barline");
                             egui::ComboBox::from_id_salt("insp_barline_right")
                                 .selected_text(barline_label(&bl_right))
                                 .show_ui(ui, |ui| {
@@ -774,7 +563,7 @@ impl Inspector {
                                 });
                         });
                         ui.horizontal(|ui| {
-                            ui.label("Left Barline:");
+                            prop_label(ui, "Left Barline");
                             egui::ComboBox::from_id_salt("insp_barline_left")
                                 .selected_text(barline_label(&bl_left))
                                 .show_ui(ui, |ui| {
@@ -793,23 +582,12 @@ impl Inspector {
                                 });
                         });
 
-                        ui.horizontal(|ui| {
-                            let mut sb = sys_brk;
-                            if ui.checkbox(&mut sb, "System Break").changed() {
-                                backend.set_system_break(active_meas, sb);
-                            }
-                            let mut pb = page_brk;
-                            if ui.checkbox(&mut pb, "Page Break").changed() {
-                                backend.set_page_break(active_meas, pb);
-                            }
-                        });
-
                         if self.rehearsal_meas != Some(active_meas) {
                             self.rehearsal_meas = Some(active_meas);
                             self.rehearsal_input = reh.clone().unwrap_or_default();
                         }
                         ui.horizontal(|ui| {
-                            ui.label("Rehearsal:");
+                            prop_label(ui, "Rehearsal");
                             let resp = ui.add(
                                 egui::TextEdit::singleline(&mut self.rehearsal_input)
                                     .desired_width(60.0)
@@ -835,7 +613,7 @@ impl Inspector {
                         });
 
                         ui.horizontal(|ui| {
-                            ui.label("Ending:");
+                            prop_label(ui, "Ending");
                             let volta_lbl = match volta_num {
                                 Some(n) => format!("{n}."),
                                 None => "None".to_string(),
@@ -860,7 +638,9 @@ impl Inspector {
                                     }
                                 });
 
-                            ui.label("Nav:");
+                        });
+                        ui.horizontal(|ui| {
+                            prop_label(ui, "Jump");
                             let nav_lbl = nav_mark.as_deref().unwrap_or("None");
                             egui::ComboBox::from_id_salt("insp_nav")
                                 .width(76.0)
@@ -894,92 +674,6 @@ impl Inspector {
                                     }
                                 });
                         });
-
-                        ui.horizontal(|ui| {
-                            if ui
-                                .button("Copy Measure")
-                                .on_hover_text("Copy all voices in this measure")
-                                .clicked()
-                            {
-                                if let Some(json) =
-                                    backend.copy_measure_json(active_part, active_staff, active_meas)
-                                {
-                                    self.copied_measure = Some(json);
-                                    backend.set_status(
-                                        format!("Copied measure {}", active_meas + 1),
-                                        false,
-                                    );
-                                }
-                            }
-                            ui.add_enabled_ui(self.copied_measure.is_some(), |ui| {
-                                if ui
-                                    .button("Paste Measure")
-                                    .on_hover_text("Replace this measure with the copied measure")
-                                    .clicked()
-                                {
-                                    if let Some(json) = self.copied_measure.as_deref() {
-                                        backend.paste_measure_json(
-                                            active_part,
-                                            active_staff,
-                                            active_meas,
-                                            json,
-                                        );
-                                    }
-                                }
-                            });
-                        });
-
-                        ui.add_space(4.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-                            if ui
-                                .add(
-                                    egui::Button::new("+ Bar After")
-                                        .wrap_mode(egui::TextWrapMode::Extend),
-                                )
-                                .on_hover_text(format!(
-                                    "Insert a new empty measure after bar {}",
-                                    active_meas + 1
-                                ))
-                                .clicked()
-                            {
-                                backend.add_measure(active_meas);
-                            }
-                            if ui
-                                .add(
-                                    egui::Button::new("Clear Bar")
-                                        .wrap_mode(egui::TextWrapMode::Extend),
-                                )
-                                .on_hover_text(format!(
-                                    "Reset bar {} contents to whole rest",
-                                    active_meas + 1
-                                ))
-                                .clicked()
-                            {
-                                backend.clear_voice_in_measures(
-                                    active_part,
-                                    active_staff,
-                                    0,
-                                    &[active_meas],
-                                );
-                            }
-                            let can_delete = measure_count > 1;
-                            ui.add_enabled_ui(can_delete, |ui| {
-                                if ui
-                                    .add(
-                                        egui::Button::new("Delete Bar")
-                                            .wrap_mode(egui::TextWrapMode::Extend),
-                                    )
-                                    .on_hover_text(format!(
-                                        "Remove bar {} from all parts/staves (undoable with Ctrl+Z)",
-                                        active_meas + 1
-                                    ))
-                                    .clicked()
-                                {
-                                    backend.delete_measure_by_index(active_meas);
-                                }
-                            });
-                        });
                     }
                 });
 
@@ -998,12 +692,10 @@ impl Inspector {
                 self.meta_copyright = m.copyright.clone();
                 self.meta_revision = rev;
             }
-            egui::CollapsingHeader::new("Score Metadata")
-                .default_open(false)
-                .show(ui, |ui| {
+            section(ui, "Score Metadata", "Score Metadata", false, |ui| {
                     let mut submit = false;
                     ui.horizontal(|ui| {
-                        ui.label("Title:");
+                        prop_label(ui, "Title");
                         let r = ui.text_edit_singleline(&mut self.meta_title);
                         if r.changed() {
                             self.meta_dirty = true;
@@ -1013,7 +705,7 @@ impl Inspector {
                         }
                     });
                     ui.horizontal(|ui| {
-                        ui.label("Subtitle:");
+                        prop_label(ui, "Subtitle");
                         let r = ui.text_edit_singleline(&mut self.meta_subtitle);
                         if r.changed() {
                             self.meta_dirty = true;
@@ -1023,7 +715,7 @@ impl Inspector {
                         }
                     });
                     ui.horizontal(|ui| {
-                        ui.label("Composer:");
+                        prop_label(ui, "Composer");
                         let r = ui.text_edit_singleline(&mut self.meta_composer);
                         if r.changed() {
                             self.meta_dirty = true;
@@ -1033,7 +725,7 @@ impl Inspector {
                         }
                     });
                     ui.horizontal(|ui| {
-                        ui.label("Lyricist:");
+                        prop_label(ui, "Lyricist");
                         let r = ui.text_edit_singleline(&mut self.meta_lyricist);
                         if r.changed() {
                             self.meta_dirty = true;
@@ -1043,7 +735,7 @@ impl Inspector {
                         }
                     });
                     ui.horizontal(|ui| {
-                        ui.label("Copyright:");
+                        prop_label(ui, "Copyright");
                         let r = ui.text_edit_singleline(&mut self.meta_copyright);
                         if r.changed() {
                             self.meta_dirty = true;
@@ -1072,36 +764,26 @@ impl Inspector {
                 });
         });
 
-        deleted_selected
     }
 }
 
-fn duration_label(dur: &Duration) -> &'static str {
-    match dur {
-        Duration::Whole => "Whole",
-        Duration::Half => "Half",
-        Duration::Quarter => "Quarter",
-        Duration::Eighth => "Eighth",
-        Duration::Sixteenth => "16th",
-        Duration::ThirtySecond => "32nd",
-        Duration::SixtyFourth => "64th",
-        _ => "Quarter",
-    }
-}
-
-fn dynamic_label(dyn_val: &Dynamic) -> &'static str {
-    match dyn_val {
-        Dynamic::Ppp => "ppp",
-        Dynamic::Pp => "pp",
-        Dynamic::P => "p",
-        Dynamic::Mp => "mp",
-        Dynamic::Mf => "mf",
-        Dynamic::F => "f",
-        Dynamic::Ff => "ff",
-        Dynamic::Fff => "fff",
-        Dynamic::Fp => "fp",
-        Dynamic::Sfz => "sfz",
-        _ => "?",
+fn key_name(fifths: i8) -> &'static str {
+    match fifths {
+        -7 => "Cb major",
+        -6 => "Gb major",
+        -5 => "Db major",
+        -4 => "Ab major",
+        -3 => "Eb major",
+        -2 => "Bb major",
+        -1 => "F major",
+        1 => "G major",
+        2 => "D major",
+        3 => "A major",
+        4 => "E major",
+        5 => "B major",
+        6 => "F# major",
+        7 => "C# major",
+        _ => "C major",
     }
 }
 

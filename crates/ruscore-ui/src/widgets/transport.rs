@@ -30,7 +30,7 @@ impl Transport {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
 
-            if icon_button(ui, Icon::Rewind, 26.0, false, true, "Rewind to start (Home)")
+            if icon_button(ui, Icon::Rewind, 28.0, false, true, "Rewind to start (Home)")
                 .clicked()
             {
                 backend.stop_audio();

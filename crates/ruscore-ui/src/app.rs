@@ -59,6 +59,16 @@ impl RuScoreApp {
         }
     }
 
+    /// Open a score named on the command line and leave the start page.
+    /// On failure the start page stays up and the error text is returned.
+    pub fn open_at_startup(&mut self, path: &std::path::Path) -> Result<(), String> {
+        self.backend.load_score(path).map_err(|e| e.to_string())?;
+        self.editor_page.reset_selection();
+        self.start_page.refresh_recent();
+        self.show_start = false;
+        Ok(())
+    }
+
     pub fn score_view(&self) -> &ScoreView {
         self.editor_page.score_view()
     }
@@ -420,14 +430,11 @@ impl eframe::App for RuScoreApp {
         if self.show_settings {
             let mut close_settings = ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
             let modal = egui::Modal::new(egui::Id::unique("settings_modal")).show(ui.ctx(), |ui| {
-                ui.set_min_width(ui.ctx().content_rect().width().min(460.0));
-                ui.heading("Settings");
-                ui.separator();
-                ui.add_space(6.0);
+                ui.set_min_width(ui.ctx().content_rect().width().min(520.0));
+                ui.label(egui::RichText::new("Settings").size(18.0).strong());
+                ui.add_space(12.0);
 
-                // Theme mode (Dark / Light / System)
-                ui.label(egui::RichText::new("Appearance").strong());
-                ui.add_space(4.0);
+                settings_heading(ui, "Appearance", "Dark, light, or follow Windows.");
                 let cur_mode = self.backend.settings().theme_mode;
                 ui.horizontal(|ui| {
                     for (mode, label) in [
@@ -444,108 +451,160 @@ impl eframe::App for RuScoreApp {
                     }
                 });
 
-                ui.add_space(12.0);
-                ui.separator();
-                ui.add_space(8.0);
+                ui.add_space(16.0);
+                settings_heading(ui, "Note sounds", "Playback and the on-screen piano are not affected.");
+                let mut next = self.backend.settings().clone();
+                ui.checkbox(&mut next.mute_entry, "Mute notes while typing, editing or selecting");
 
-                // LilyPond executable path
-                ui.label(egui::RichText::new("LilyPond Executable").strong());
-                ui.label(
-                    egui::RichText::new("Leave blank to use `lilypond` from PATH.")
-                        .small()
-                        .color(Theme::muted_text(ui.visuals())),
-                );
-                ui.add_space(4.0);
+                ui.add_space(16.0);
+                settings_heading(ui, "On-screen piano", "The lowest and highest keys shown.");
                 ui.horizontal(|ui| {
-                    let edit = ui.add(
-                        egui::TextEdit::singleline(&mut self.settings_draft_lilypond)
-                            .desired_width(270.0)
-                            .hint_text("lilypond"),
-                    );
-                    if self.settings_needs_focus {
-                        edit.request_focus();
-                        self.settings_needs_focus = false;
+                    let (low, high) = next.piano_range;
+                    let white = |m: &u8| !matches!(m % 12, 1 | 3 | 6 | 8 | 10);
+                    // At least an octave.
+                    let lows: Vec<u8> = (21..=high - 12).filter(white).collect();
+                    let highs: Vec<u8> = (low + 12..=108).filter(white).collect();
+                    for (label, value, choices) in [
+                        ("From", &mut next.piano_range.0, lows),
+                        ("To", &mut next.piano_range.1, highs),
+                    ] {
+                        ui.label(label);
+                        egui::ComboBox::from_id_salt(label)
+                            .width(64.0)
+                            .selected_text(crate::pages::editor::key_label(*value))
+                            .show_ui(ui, |ui| {
+                                for key in choices {
+                                    let name = crate::pages::editor::key_label(key);
+                                    ui.selectable_value(value, key, name);
+                                }
+                            });
                     }
-                    if ui
-                        .button("Browse...")
-                        .on_hover_text("Locate the lilypond executable")
-                        .clicked()
-                    {
-                        if let Some(path) = rfd::FileDialog::new().pick_file() {
-                            self.settings_draft_lilypond = path.to_string_lossy().to_string();
-                        }
+                    if ui.button("Reset").on_hover_text("B2 to C6").clicked() {
+                        next.piano_range = crate::backend::AppSettings::default().piano_range;
                     }
                 });
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if ui
-                        .button("Auto-detect")
-                        .on_hover_text("Search PATH and common install locations")
-                        .clicked()
-                    {
-                        match ruscore_lilypond::detect_lilypond_path() {
-                            Some(found) => {
-                                self.settings_draft_lilypond = found.to_string_lossy().to_string();
-                                self.backend.set_status(
-                                    format!("Found LilyPond at {}", found.display()),
-                                    false,
-                                );
-                            }
-                            None => {
-                                self.backend.set_status(
-                                    "LilyPond not found on PATH or standard install folders",
-                                    true,
-                                );
-                            }
-                        }
-                    }
-                    if !self.settings_draft_lilypond.is_empty() && ui.button("Clear").clicked() {
-                        self.settings_draft_lilypond.clear();
-                    }
-                });
-
-                ui.add_space(12.0);
-                ui.separator();
-                ui.add_space(8.0);
-
-                // Optional SoundFont (.sf2)
-                ui.label(egui::RichText::new("SoundFont (.sf2)").strong());
-                ui.label(
-                    egui::RichText::new("Leave blank to use the built-in synthesizer.")
-                        .small()
-                        .color(Theme::muted_text(ui.visuals())),
-                );
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.settings_draft_soundfont)
-                            .desired_width(270.0)
-                            .hint_text("Built-in synth"),
-                    );
-                    if ui
-                        .button("Browse...")
-                        .on_hover_text("Select a SoundFont (.sf2) file for richer playback")
-                        .clicked()
-                    {
-                        if let Some(path) = rfd::FileDialog::new()
-                            .add_filter("SoundFont", &["sf2"])
-                            .pick_file()
-                        {
-                            self.settings_draft_soundfont = path.to_string_lossy().to_string();
-                        }
-                    }
-                });
-                if !self.settings_draft_soundfont.is_empty() && ui.button("Clear").clicked() {
-                    self.settings_draft_soundfont.clear();
+                if next != *self.backend.settings() {
+                    self.backend.set_settings(next);
                 }
 
-                ui.add_space(12.0);
+                ui.add_space(16.0);
+                settings_heading(
+                    ui,
+                    "LilyPond executable",
+                    "Leave blank to use `lilypond` from PATH.",
+                );
+                egui::Grid::new("settings_lilypond_grid")
+                    .num_columns(2)
+                    .spacing([12.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label("Path");
+                        ui.horizontal(|ui| {
+                            let edit = ui.add(
+                                egui::TextEdit::singleline(&mut self.settings_draft_lilypond)
+                                    .desired_width(300.0)
+                                    .hint_text("lilypond"),
+                            );
+                            if self.settings_needs_focus {
+                                edit.request_focus();
+                                self.settings_needs_focus = false;
+                            }
+                            if ui
+                                .button("Browse...")
+                                .on_hover_text("Locate the lilypond executable")
+                                .clicked()
+                            {
+                                if let Some(path) = rfd::FileDialog::new().pick_file() {
+                                    self.settings_draft_lilypond = path.to_string_lossy().to_string();
+                                }
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label("");
+                        ui.horizontal(|ui| {
+                            if ui
+                                .button("Auto-detect")
+                                .on_hover_text("Search PATH and common install locations")
+                                .clicked()
+                            {
+                                match ruscore_lilypond::detect_lilypond_path() {
+                                    Some(found) => {
+                                        self.settings_draft_lilypond =
+                                            found.to_string_lossy().to_string();
+                                        self.backend.set_status(
+                                            format!("Found LilyPond at {}", found.display()),
+                                            false,
+                                        );
+                                    }
+                                    None => {
+                                        self.backend.set_status(
+                                            "LilyPond not found on PATH or standard install folders",
+                                            true,
+                                        );
+                                    }
+                                }
+                            }
+                            if !self.settings_draft_lilypond.is_empty()
+                                && ui.button("Clear").clicked()
+                            {
+                                self.settings_draft_lilypond.clear();
+                            }
+                        });
+                        ui.end_row();
+                    });
+
+                ui.add_space(16.0);
+                settings_heading(
+                    ui,
+                    "SoundFont (.sf2)",
+                    "Leave blank to use the built-in synthesizer.",
+                );
+                egui::Grid::new("settings_soundfont_grid")
+                    .num_columns(2)
+                    .spacing([12.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label("Path");
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.settings_draft_soundfont)
+                                    .desired_width(300.0)
+                                    .hint_text("Built-in synth"),
+                            );
+                            if ui
+                                .button("Browse...")
+                                .on_hover_text("Select a SoundFont (.sf2) file for richer playback")
+                                .clicked()
+                            {
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .add_filter("SoundFont", &["sf2"])
+                                    .pick_file()
+                                {
+                                    self.settings_draft_soundfont =
+                                        path.to_string_lossy().to_string();
+                                }
+                            }
+                        });
+                        ui.end_row();
+
+                        if !self.settings_draft_soundfont.is_empty() {
+                            ui.label("");
+                            if ui.button("Clear").clicked() {
+                                self.settings_draft_soundfont.clear();
+                            }
+                            ui.end_row();
+                        }
+                    });
+
+                ui.add_space(18.0);
                 ui.separator();
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // Right to left: Save is the primary action at the right edge.
                     if ui
-                        .add(egui::Button::new(egui::RichText::new("Save").color(egui::Color32::WHITE))
-                    .fill(Theme::ACCENT))
+                        .add(
+                            egui::Button::new(egui::RichText::new("Save").color(egui::Color32::WHITE))
+                                .fill(Theme::ACCENT),
+                        )
                         .clicked()
                     {
                         let mut next = self.backend.settings().clone();
@@ -608,4 +667,15 @@ impl eframe::App for RuScoreApp {
         self.show_new_score_wizard(ui.ctx());
         self.show_unsaved_dialog(ui.ctx());
     }
+}
+
+/// Heading and muted hint for one group of the settings dialog.
+fn settings_heading(ui: &mut egui::Ui, title: &str, hint: &str) {
+    ui.label(egui::RichText::new(title).size(14.0).strong());
+    ui.label(
+        egui::RichText::new(hint)
+            .size(12.0)
+            .color(Theme::muted_text(ui.visuals())),
+    );
+    ui.add_space(6.0);
 }

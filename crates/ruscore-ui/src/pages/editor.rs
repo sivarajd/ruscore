@@ -8,7 +8,9 @@ use ruscore_core::percussion::{
     drum_shortcut, is_kit_part, kit_note, kit_piece_for_letter, nearest_kit_piece,
 };
 use ruscore_core::tab::is_doubled_tab;
-use ruscore_core::{written_key_fifths, Duration, Note, NoteAddr, Pitch, SelectionFilter, Step};
+use ruscore_core::{
+    written_key_fifths, Duration, Note, NoteAddr, Pitch, SelectionFilter, SignatureKind, Step,
+};
 
 /// Inline lyric editor state anchored directly beneath the active note on the score canvas.
 struct LyricEditorState {
@@ -29,10 +31,14 @@ struct LyricEditorState {
 pub struct EditorPage {
     pub(crate) palette: Palette,
     inspector: Inspector,
+    /// Bar copied from the right-click menu (Copy Bar / Paste Bar).
+    copied_bar: Option<String>,
     pub(crate) score_view: ScoreView,
     /// Next insertion position used during sequential note input.
     entry_cursor: NoteAddr,
     pub selection_filter: SelectionFilter,
+    /// The selection before the filter, what it left, and the score it was made in.
+    before_filter: Option<(Vec<NoteAddr>, Vec<NoteAddr>, u64)>,
     pub show_filter: bool,
     pub show_piano: bool,
     pub show_palettes: bool,
@@ -51,9 +57,11 @@ impl EditorPage {
         Self {
             palette: Palette::new(),
             inspector: Inspector::new(),
+            copied_bar: None,
             score_view: ScoreView::new(),
             entry_cursor: default_addr(),
             selection_filter: SelectionFilter::default(),
+            before_filter: None,
             show_filter: false,
             show_piano: false,
             show_palettes: true,
@@ -105,20 +113,39 @@ impl EditorPage {
     }
 
     pub(crate) fn filtered_selection(&self, backend: &Backend) -> Vec<NoteAddr> {
-        if self.selection_filter.is_all_enabled() {
-            return self.score_view.selected_items.clone();
+        let items = &self.score_view.selected_items;
+        // One clicked note was meant, whatever the filter says.
+        if items.len() <= 1 {
+            return items.clone();
         }
-        self.score_view
-            .selected_items
-            .iter()
-            .filter(|addr| {
-                backend
-                    .app()
-                    .note_at(addr)
-                    .is_some_and(|n| self.selection_filter.matches_note(n, addr.voice))
-            })
-            .cloned()
-            .collect()
+        self.passing(backend, items)
+    }
+
+    /// Those of `items` the filter lets through.
+    fn passing(&self, backend: &Backend, items: &[NoteAddr]) -> Vec<NoteAddr> {
+        let app = backend.app();
+        let passes = |a: &&NoteAddr| {
+            app.note_at(a).is_some_and(|n| self.selection_filter.matches_note(n, a.voice))
+        };
+        items.iter().filter(passes).cloned().collect()
+    }
+
+    /// Bring the selection in line with a filter that was just changed. What an earlier filter
+    /// took out comes back when it is let through again.
+    fn refilter_selection(&mut self, backend: &Backend) {
+        let now = &self.score_view.selected_items;
+        let whole = match self.before_filter.take() {
+            Some((whole, left, revision)) if left == *now && revision == backend.score_revision() => whole,
+            _ => now.clone(),
+        };
+        if whole.is_empty() {
+            return;
+        }
+        let left = self.passing(backend, &whole);
+        let primary = self.score_view.selected.clone().filter(|p| left.contains(p));
+        let primary = primary.or_else(|| left.last().cloned());
+        self.score_view.set_multi_selection(left.clone(), primary);
+        self.before_filter = Some((whole, left, backend.score_revision()));
     }
 
     /// Render the MuseScore-style editor workspace.
@@ -230,7 +257,31 @@ impl EditorPage {
                 .size_range(170.0..=320.0)
                 .show(ui, |ui| {
                     let selected = self.filtered_selection(backend);
-                    self.palette.palettes_panel(ui, backend, &selected);
+                    let heads = selected
+                        .iter()
+                        .map(|a| {
+                            let some = self.score_view.selected_pitches_for(a);
+                            (a.clone(), some.map(<[usize]>::to_vec))
+                        })
+                        .collect();
+                    let mut at = selected.first().unwrap_or(&self.entry_cursor).clone();
+                    let mut bar = selected.iter().map(|a| a.measure).min().unwrap_or(0);
+                    if let Some(sign) = self.score_view.selected_signature() {
+                        bar = sign.measure;
+                        at = NoteAddr {
+                            part: sign.part,
+                            staff: sign.staff,
+                            measure: bar,
+                            voice: 0,
+                            note: 0,
+                        };
+                    }
+                    let place = self.note_ids(backend);
+                    let bars = backend.score().measure_count();
+                    self.palette.palettes_panel(ui, backend, &selected, heads, at, bar);
+                    if backend.score().measure_count() != bars {
+                        self.follow_notes(backend, &place);
+                    }
                 });
         }
 
@@ -242,10 +293,13 @@ impl EditorPage {
                 .show(ui, |ui| {
                     let count = self.score_view.selected_items.len();
                     let primary = self.score_view.selected.clone();
+                    let place = match (self.score_view.selected_signature(), &primary) {
+                        (Some(sign), _) => Some((sign.part, sign.staff)),
+                        (None, note) => note.as_ref().map(|a| (a.part, a.staff)),
+                    };
                     self.inspector.set_selection_count(count, primary);
-                    if self.inspector.ui(ui, backend) {
-                        self.delete_selected(backend);
-                    }
+                    self.inspector.follow_staff(place);
+                    self.inspector.ui(ui, backend);
                 });
         }
 
@@ -287,41 +341,79 @@ impl EditorPage {
             });
 
         // Floating Selection Filter dialog (F6).
+        let filter_before = self.selection_filter.clone();
         if self.show_filter {
             let mut open = self.show_filter;
             egui::Window::new("Selection Filter (F6)")
                 .open(&mut open)
                 .resizable(false)
-                .default_width(220.0)
+                .default_width(300.0)
                 .show(ui.ctx(), |ui| {
-                    ui.label(
-                        egui::RichText::new("Include in selection & batch edits:")
-                            .small()
-                            .color(Theme::MUTED_TEXT),
-                    );
-                    ui.add_space(4.0);
-                    ui.checkbox(&mut self.selection_filter.notes, "Pitched Notes");
-                    ui.checkbox(&mut self.selection_filter.rests, "Rests");
-                    ui.checkbox(&mut self.selection_filter.dynamics, "Dynamics");
-                    ui.checkbox(&mut self.selection_filter.articulations, "Articulations");
-                    ui.checkbox(&mut self.selection_filter.ties, "Ties");
-                    ui.separator();
-                    ui.label("Voices:");
-                    ui.horizontal(|ui| {
-                        for v in 0..4 {
-                            ui.checkbox(&mut self.selection_filter.voices[v], format!("V{}", v + 1));
+                    let filter = &mut self.selection_filter;
+                    let hint = |ui: &mut egui::Ui, title: &str, text: &str| {
+                        ui.label(egui::RichText::new(title).strong());
+                        let muted = Theme::muted_text(ui.visuals());
+                        ui.label(egui::RichText::new(text).size(12.0).color(muted));
+                    };
+                    hint(ui, "Select", "What a range, a dragged box and Ctrl+A pick up");
+                    egui::Grid::new("filter_select").num_columns(2).spacing([24.0, 6.0]).show(ui, |ui| {
+                        ui.checkbox(&mut filter.notes, "Notes");
+                        ui.checkbox(&mut filter.voices[0], "Voice 1");
+                        ui.end_row();
+                        ui.checkbox(&mut filter.rests, "Rests");
+                        ui.checkbox(&mut filter.voices[1], "Voice 2");
+                        ui.end_row();
+                        ui.checkbox(&mut filter.grace_notes, "Grace notes");
+                        ui.checkbox(&mut filter.voices[2], "Voice 3");
+                        ui.end_row();
+                        ui.label("");
+                        ui.checkbox(&mut filter.voices[3], "Voice 4");
+                        ui.end_row();
+                    });
+                    ui.add_space(8.0);
+                    hint(ui, "Copy with the notes", "What Cut and Copy take along");
+                    egui::Grid::new("filter_copy").num_columns(2).spacing([24.0, 6.0]).show(ui, |ui| {
+                        let marks = [
+                            (&mut filter.dynamics, "Dynamics"),
+                            (&mut filter.hairpins, "Hairpins"),
+                            (&mut filter.articulations, "Articulations"),
+                            (&mut filter.ornaments, "Ornaments"),
+                            (&mut filter.ties, "Ties"),
+                            (&mut filter.slurs, "Slurs"),
+                            (&mut filter.lyrics, "Lyrics"),
+                            (&mut filter.chord_symbols, "Chord symbols"),
+                            (&mut filter.fingering, "Fingering"),
+                            (&mut filter.lines, "Octave & pedal lines"),
+                        ];
+                        for (index, (on, label)) in marks.into_iter().enumerate() {
+                            ui.checkbox(on, label);
+                            if index % 2 == 1 {
+                                ui.end_row();
+                            }
                         }
                     });
-                    ui.add_space(4.0);
-                    if ui.button("Reset All").clicked() {
-                        self.selection_filter.reset();
-                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("All").clicked() {
+                            *filter = SelectionFilter::all(true);
+                        }
+                        if ui.button("None").clicked() {
+                            *filter = SelectionFilter::all(false);
+                        }
+                        let count = self.score_view.selected_items.len();
+                        let muted = Theme::muted_text(ui.visuals());
+                        ui.label(egui::RichText::new(format!("{count} selected")).color(muted));
+                    });
                 });
             self.show_filter = open;
         }
+        if self.selection_filter != filter_before {
+            self.refilter_selection(backend);
+        }
 
         // Process Shift+Drag rectangular marquee selection.
-        if let Some(marquee) = self.score_view.take_marquee() {
+        if let Some(mut marquee) = self.score_view.take_marquee() {
+            marquee.addrs = self.passing(backend, &marquee.addrs);
             if marquee.additive {
                 let mut items = self.score_view.selected_items.clone();
                 for a in marquee.addrs {
@@ -380,6 +472,19 @@ impl EditorPage {
                 self.follow_selected_string(backend, &hit, click.pitch_index);
                 backend.preview_addr(&hit);
                 self.entry_cursor = hit;
+            } else if let Some(sign) = click.signature {
+                self.score_view.select_signature(sign);
+                let name = match sign.kind {
+                    SignatureKind::Clef => "Clef",
+                    SignatureKind::Key => "Key signature",
+                    SignatureKind::Time => "Time signature",
+                };
+                let remove = if sign.measure > 0 { ", or press Delete to remove it" } else { "" };
+                let bar = sign.measure + 1;
+                backend.set_status(
+                    format!("{name} from bar {bar}: pick another in the palette{remove}"),
+                    false,
+                );
             } else {
                 self.score_view.clear_selection();
                 self.entry_cursor = target;
@@ -608,21 +713,24 @@ impl EditorPage {
         let area_resp = egui::Area::new(egui::Id::unique("score_context_menu"))
             .order(egui::Order::Foreground)
             .fixed_pos(pos)
+            .constrain(true)
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.set_min_width(180.0);
+                    ui.set_width(236.0);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    Theme::flatten_buttons(ui, false);
 
                     if multi || is_pitched {
-                        if ui.button("Cut  (Ctrl+X)").clicked() {
+                        if menu_item(ui, "Cut  (Ctrl+X)", false).clicked() {
                             self.cut_selected(backend);
                             close_menu = true;
                         }
-                        if ui.button("Copy  (Ctrl+C)").clicked() {
+                        if menu_item(ui, "Copy  (Ctrl+C)", false).clicked() {
                             self.copy_selected(backend);
                             close_menu = true;
                         }
                     }
-                    if ui.button("Paste  (Ctrl+V)").clicked() {
+                    if menu_item(ui, "Paste  (Ctrl+V)", false).clicked() {
                         self.paste_selected(backend);
                         close_menu = true;
                     }
@@ -632,25 +740,25 @@ impl EditorPage {
                     }
 
                     if multi || is_pitched {
-                        if has_head_sel && ui.button("Remove Selected Head(s)  (Del)").clicked() {
+                        if has_head_sel && menu_item(ui, "Remove Selected Head(s)  (Del)", false).clicked() {
                             self.delete_selected(backend);
                             close_menu = true;
                         }
-                        if ui.button("Toggle Tie  (T)").clicked() {
+                        if menu_item(ui, "Toggle Tie  (T)", false).clicked() {
                             let items = self.filtered_selection(backend);
                             backend.toggle_notes_tie(&items);
                             close_menu = true;
                         }
-                        if ui.button("Toggle Slur  (S)").clicked() {
+                        if menu_item(ui, "Toggle Slur  (S)", false).clicked() {
                             self.toggle_slur_on_selection(backend);
                             close_menu = true;
                         }
-                        if ui.button("Enharmonic Respell  (J)").clicked() {
+                        if menu_item(ui, "Enharmonic Respell  (J)", false).clicked() {
                             let items = self.filtered_selection(backend);
                             backend.cycle_enharmonic_notes(&items);
                             close_menu = true;
                         }
-                        if is_pitched && !multi && ui.button("Edit Lyric  (Ctrl+L)").clicked() {
+                        if is_pitched && !multi && menu_item(ui, "Edit Lyric  (Ctrl+L)", false).clicked() {
                             if let Some(addr) = self.score_view.selected.clone() {
                                 self.open_lyric_editor(backend, addr);
                             }
@@ -666,31 +774,32 @@ impl EditorPage {
                         } else {
                             "Split into Triplet  (Ctrl+3)"
                         };
-                        if ui.button(triplet_label).clicked() {
+                        if menu_item(ui, triplet_label, false).clicked() {
                             self.apply_triplet(backend);
                             close_menu = true;
                         }
                     }
                     if multi {
                         ui.menu_button("Beam", |ui| {
-                            if ui.button("Join Selected").clicked() {
+                            ui.set_width(180.0);
+                            if menu_item(ui, "Join Selected", false).clicked() {
                                 let items = self.filtered_selection(backend);
                                 backend.beam_notes_together(&items);
                                 close_menu = true;
                             }
-                            if ui.button("Start New Beam Here").clicked() {
+                            if menu_item(ui, "Start New Beam Here", false).clicked() {
                                 let items = self.filtered_selection(backend);
                                 backend.set_notes_beam(&items, ruscore_core::BeamState::Begin);
                                 close_menu = true;
                             }
-                            if ui.button("Reset to Auto").clicked() {
+                            if menu_item(ui, "Reset to Auto", false).clicked() {
                                 let items = self.filtered_selection(backend);
                                 backend.set_notes_beam(&items, ruscore_core::BeamState::None);
                                 close_menu = true;
                             }
                         });
                     }
-                    if (multi || is_pitched) && ui.button("Delete  (Del)").clicked() {
+                    if (multi || is_pitched) && menu_item(ui, "Delete  (Del)", false).clicked() {
                         self.delete_selected(backend);
                         close_menu = true;
                     }
@@ -701,21 +810,47 @@ impl EditorPage {
                             .small()
                             .color(Theme::muted_text(ui.visuals())),
                     );
-                    if ui.button("+ Bar After").clicked() {
+                    if menu_item(ui, "Copy Bar", false)
+                        .on_hover_text("Copy every voice of this bar")
+                        .clicked()
+                    {
+                        if let Some(json) =
+                            backend.copy_measure_json(active_part, active_staff, active_meas)
+                        {
+                            self.copied_bar = Some(json);
+                            backend.set_status(format!("Copied bar {}", active_meas + 1), false);
+                        }
+                        close_menu = true;
+                    }
+                    ui.add_enabled_ui(self.copied_bar.is_some(), |ui| {
+                        if menu_item(ui, "Paste Bar", false)
+                            .on_hover_text("Replace this bar with the copied bar")
+                            .clicked()
+                        {
+                            if let Some(json) = self.copied_bar.clone() {
+                                backend.paste_measure_json(
+                                    active_part,
+                                    active_staff,
+                                    active_meas,
+                                    &json,
+                                );
+                            }
+                            close_menu = true;
+                        }
+                    });
+                    if menu_item(ui, "+ Bar After", false).clicked() {
                         backend.add_measure(active_meas);
                         close_menu = true;
                     }
-                    if ui.button("Clear Bar").clicked() {
-                        backend.clear_voice_in_measures(
-                            active_part,
-                            active_staff,
-                            0,
-                            &[active_meas],
-                        );
+                    if menu_item(ui, "Clear Bar", false)
+                        .on_hover_text("Clear every voice of this bar on this staff")
+                        .clicked()
+                    {
+                        backend.clear_measures_all_voices(active_part, active_staff, &[active_meas]);
                         close_menu = true;
                     }
                     ui.add_enabled_ui(measure_count > 1, |ui| {
-                        if ui.button("Delete Bar").clicked() {
+                        if menu_item(ui, "Delete Bar", false).clicked() {
                             backend.delete_measure_by_index(active_meas);
                             close_menu = true;
                         }
@@ -727,17 +862,43 @@ impl EditorPage {
                         .and_then(|p| p.staves.get(active_staff))
                         .and_then(|s| s.measures.get(active_meas))
                         .map_or((false, false), |m| (m.system_break, m.page_break));
-                    if ui.selectable_label(sys_brk, "System Break  (Enter)").clicked() {
+                    if menu_item(ui, "System Break  (Enter)", sys_brk).clicked() {
                         backend.set_system_break(active_meas, !sys_brk);
                         close_menu = true;
                     }
-                    if ui
-                        .selectable_label(page_brk, "Page Break  (Ctrl+Enter)")
-                        .clicked()
-                    {
+                    if menu_item(ui, "Page Break  (Ctrl+Enter)", page_brk).clicked() {
                         backend.set_page_break(active_meas, !page_brk);
                         close_menu = true;
                     }
+
+                    let Some(part) = backend.score().parts.get(active_part) else { return };
+                    let (staves, kit) = (part.staves.len(), is_kit_part(part));
+                    let name = Some(part.name.trim()).filter(|n| !n.is_empty()).unwrap_or("Staff");
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new(crate::fonts::ui_text(name))
+                            .small()
+                            .color(Theme::muted_text(ui.visuals())),
+                    );
+                    if menu_item(ui, "Add Staff", false)
+                        .on_hover_text("Add an empty staff below this instrument's others")
+                        .clicked()
+                    {
+                        use ruscore_core::Clef;
+                        backend.add_staff(active_part, if kit { Clef::Percussion } else { Clef::Treble });
+                        close_menu = true;
+                    }
+                    ui.add_enabled_ui(staves > 1, |ui| {
+                        if menu_item(ui, "Delete Staff", false)
+                            .on_hover_text("Delete the staff that was clicked")
+                            .clicked()
+                        {
+                            if backend.delete_staff(active_part, active_staff) {
+                                self.reset_selection();
+                            }
+                            close_menu = true;
+                        }
+                    });
                 });
             });
 
@@ -922,7 +1083,47 @@ impl EditorPage {
         }
     }
 
+    /// Ids of the selected notes and of the one at the entry cursor.
+    fn note_ids(&self, backend: &Backend) -> Vec<String> {
+        let addrs = self.score_view.selected_items.iter().chain([&self.entry_cursor]);
+        addrs.map(|a| backend.app().note_at(a).map_or(String::new(), |n| n.id.clone())).collect()
+    }
+
+    /// Point the selection and cursor at the same notes again after bars were rebuilt.
+    fn follow_notes(&mut self, backend: &Backend, ids: &[String]) {
+        let mut found: Vec<Option<NoteAddr>> = vec![None; ids.len()];
+        for (part, p) in backend.score().parts.iter().enumerate() {
+            for (staff, s) in p.staves.iter().enumerate() {
+                for (measure, m) in s.measures.iter().enumerate() {
+                    for (voice, v) in m.voices.iter().enumerate() {
+                        for (note, n) in v.iter().enumerate() {
+                            for (id, slot) in ids.iter().zip(&mut found) {
+                                if *id == n.id && slot.is_none() {
+                                    *slot = Some(NoteAddr { part, staff, measure, voice, note });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.entry_cursor = found.pop().flatten().unwrap_or_else(default_addr);
+        let sign = self.score_view.selected_signature();
+        let items: Vec<NoteAddr> = found.into_iter().flatten().collect();
+        match (items.first().cloned(), sign) {
+            (_, Some(sign)) => self.score_view.select_signature(sign),
+            (Some(first), None) => self.score_view.set_multi_selection(items, Some(first)),
+            (None, None) => self.score_view.clear_selection(),
+        }
+    }
+
     pub(crate) fn delete_selected(&mut self, backend: &mut Backend) {
+        if let Some(sign) = self.score_view.selected_signature() {
+            if backend.remove_signature(sign) {
+                self.score_view.clear_selection();
+            }
+            return;
+        }
         if self.score_view.has_notehead_selection() {
             let entries = self.score_view.selected_pitches.clone();
             let mut whole_notes = Vec::new();
@@ -988,7 +1189,8 @@ impl EditorPage {
     /// - Single / caret in Note Input mode: deletes the slot immediately before `entry_cursor`.
     /// - Single in Normal mode: deletes the slot immediately before `selected` (crossing bars).
     fn backspace_note(&mut self, backend: &mut Backend) {
-        if self.score_view.selected_items.len() > 1 {
+        let sign = self.score_view.selected_signature().is_some();
+        if sign || self.score_view.selected_items.len() > 1 {
             self.delete_selected(backend);
             return;
         }
@@ -1081,17 +1283,7 @@ impl EditorPage {
             return;
         };
         let (lo, hi) = if ia <= ib { (ia, ib) } else { (ib, ia) };
-        let range: Vec<NoteAddr> = all[lo..=hi]
-            .iter()
-            .filter(|a| {
-                self.selection_filter.is_all_enabled()
-                    || backend
-                        .app()
-                        .note_at(a)
-                        .is_some_and(|n| self.selection_filter.matches_note(n, a.voice))
-            })
-            .cloned()
-            .collect();
+        let range = self.passing(backend, &all[lo..=hi]);
         self.score_view.selection_anchor = Some(anchor.clone());
         self.score_view
             .set_multi_selection(range, Some(target.clone()));
@@ -1099,16 +1291,7 @@ impl EditorPage {
 
     /// Select every note/rest in the score matching the active `SelectionFilter` (Ctrl+A).
     fn select_all(&mut self, backend: &Backend) {
-        let all: Vec<NoteAddr> = collect_all_note_addrs(backend.score())
-            .into_iter()
-            .filter(|a| {
-                self.selection_filter.is_all_enabled()
-                    || backend
-                        .app()
-                        .note_at(a)
-                        .is_some_and(|n| self.selection_filter.matches_note(n, a.voice))
-            })
-            .collect();
+        let all = self.passing(backend, &collect_all_note_addrs(backend.score()));
         if let Some(first) = all.first().cloned() {
             let last = all.last().cloned();
             self.score_view.selection_anchor = Some(first);
@@ -1748,104 +1931,71 @@ impl EditorPage {
                 note.dot_count = dot_count;
                 self.enter_note(backend, target, note);
             } else {
-                backend.preview_note(&target, &note);
+                backend.audition(&target, &note);
             }
         }
     }
 
     fn show_piano_keyboard(&mut self, ui: &mut egui::Ui, backend: &mut Backend) {
-        const WHITE_PCS: [u8; 7] = [0, 2, 4, 5, 7, 9, 11];
-        const BLACK_PCS: [(usize, u8); 5] = [(0, 1), (1, 3), (3, 6), (4, 8), (5, 10)];
-        let base_midi = 60u8; // C4..B5 (2 octaves)
-        let num_white = 14usize;
-        let key_w = (ui.available_width() / num_white as f32).clamp(24.0, 44.0);
+        let black = |midi: u8| matches!(midi % 12, 1 | 3 | 6 | 8 | 10);
+        let (low, high) = backend.settings().piano_range;
+        let whites = (low..=high).filter(|m| !black(*m)).count();
+        let key_w = (ui.available_width() / whites as f32).clamp(18.0, 44.0);
         let key_h = 74.0;
-        let total_size = egui::vec2(key_w * num_white as f32, key_h);
 
         ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new("Piano (P) — C4–B5")
-                    .small()
-                    .color(Theme::muted_text(ui.visuals())),
-            );
-            ui.label(
-                egui::RichText::new(if self.palette.note_input_active {
-                    "Click key to enter note"
-                } else {
-                    "Click key to audition (press N to enter notes)"
-                })
-                .small()
-                .color(Theme::muted_text(ui.visuals())),
-            );
+            let range = format!("Piano (P): {} to {}", key_label(low), key_label(high));
+            let muted = Theme::muted_text(ui.visuals());
+            ui.label(egui::RichText::new(range).small().color(muted))
+                .on_hover_text("The range can be changed in Settings");
+            let hint = if self.palette.note_input_active {
+                "Click key to enter note"
+            } else {
+                "Click key to audition (press N to enter notes)"
+            };
+            ui.label(egui::RichText::new(hint).small().color(muted));
         });
 
-        let (rect, response) = ui.allocate_exact_size(total_size, egui::Sense::click());
-        let painter = ui.painter();
         let mut clicked_midi: Option<u8> = None;
-        let click_pos = if response.clicked() {
-            response.interact_pointer_pos()
-        } else {
-            None
-        };
-
-        // Check black keys first (they sit on top of white keys).
-        let bk_w = key_w * 0.6;
-        let bk_h = key_h * 0.6;
-        let mut black_rects = Vec::new();
-        for oct in 0..2u8 {
-            for &(w_idx, pc) in &BLACK_PCS {
-                let x = rect.min.x + (oct as usize * 7 + w_idx + 1) as f32 * key_w - bk_w * 0.5;
-                let r = egui::Rect::from_min_size(egui::pos2(x, rect.min.y), egui::vec2(bk_w, bk_h));
-                let midi = base_midi + oct * 12 + pc;
-                if let Some(p) = click_pos {
-                    if clicked_midi.is_none() && r.contains(p) {
-                        clicked_midi = Some(midi);
-                    }
-                }
-                black_rects.push(r);
+        egui::ScrollArea::horizontal().id_salt("piano_keys").show(ui, |ui| {
+            let size = egui::vec2(key_w * whites as f32, key_h);
+            let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+            // Every key from the left, black ones over the line between their neighbours.
+            let mut keys: Vec<(u8, egui::Rect)> = Vec::new();
+            let mut x = rect.min.x;
+            for midi in low..=high {
+                let (left, size) = if black(midi) {
+                    (x - key_w * 0.3, egui::vec2(key_w * 0.6, key_h * 0.6))
+                } else {
+                    x += key_w;
+                    (x - key_w, egui::vec2(key_w, key_h))
+                };
+                keys.push((midi, egui::Rect::from_min_size(egui::pos2(left, rect.min.y), size)));
             }
-        }
-
-        // Draw white keys.
-        for oct in 0..2u8 {
-            for (w_idx, &pc) in WHITE_PCS.iter().enumerate() {
-                let x = rect.min.x + (oct as usize * 7 + w_idx) as f32 * key_w;
-                let r = egui::Rect::from_min_size(egui::pos2(x, rect.min.y), egui::vec2(key_w, key_h));
-                let midi = base_midi + oct * 12 + pc;
-                if let Some(p) = click_pos {
-                    if clicked_midi.is_none() && r.contains(p) {
-                        clicked_midi = Some(midi);
-                    }
-                }
-                painter.rect(
-                    r,
-                    2.0,
-                    egui::Color32::WHITE,
-                    egui::Stroke::new(1.0, egui::Color32::from_gray(120)),
-                    egui::StrokeKind::Inside,
-                );
-                if pc == 0 {
-                    painter.text(
+            // White keys first; black ones lie on top.
+            keys.sort_by_key(|(midi, _)| black(*midi));
+            if let Some(p) = response.interact_pointer_pos().filter(|_| response.clicked()) {
+                clicked_midi = keys.iter().rev().find(|(_, r)| r.contains(p)).map(|(m, _)| *m);
+            }
+            for (midi, r) in keys {
+                let (fill, edge) = if black(midi) {
+                    (egui::Color32::from_rgb(32, 34, 38), egui::Color32::BLACK)
+                } else {
+                    (egui::Color32::WHITE, egui::Color32::from_gray(120))
+                };
+                let stroke = egui::Stroke::new(1.0, edge);
+                ui.painter().rect(r, 2.0, fill, stroke, egui::StrokeKind::Inside);
+                if midi % 12 == 0 {
+                    ui.painter().text(
                         egui::pos2(r.center().x, r.max.y - 10.0),
                         egui::Align2::CENTER_CENTER,
-                        format!("C{}", 4 + oct),
+                        key_label(midi),
                         egui::FontId::proportional(10.0),
                         egui::Color32::from_gray(90),
                     );
                 }
             }
-        }
-
-        // Draw black keys on top.
-        for r in black_rects {
-            painter.rect(
-                r,
-                2.0,
-                egui::Color32::from_rgb(32, 34, 38),
-                egui::Stroke::new(1.0, egui::Color32::BLACK),
-                egui::StrokeKind::Inside,
-            );
-        }
+        });
 
         if let Some(midi) = clicked_midi {
             let target = self.target_addr_for_insert();
@@ -1860,7 +2010,7 @@ impl EditorPage {
             if self.palette.note_input_active {
                 self.insert_note_and_advance(backend, target, Some(pitch), duration, dot_count, false);
             } else {
-                backend.preview_note(&target, &Note::new(pitch, duration));
+                backend.audition(&target, &Note::new(pitch, duration));
             }
         }
     }
@@ -1939,6 +2089,41 @@ impl Default for EditorPage {
     }
 }
 
+/// A line of the right-click menu, as wide as the menu. Keys named in brackets after the label
+/// are set at the right; `checked` marks something that is switched on.
+fn menu_item(ui: &mut egui::Ui, text: &str, checked: bool) -> egui::Response {
+    let (label, keys) = text.split_once("  (").unwrap_or((text, ""));
+    let size = egui::vec2(ui.available_width(), 26.0);
+    let sense = if ui.is_enabled() { egui::Sense::click() } else { egui::Sense::hover() };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    let enabled = ui.is_enabled();
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, checked, label));
+    let visuals = ui.visuals();
+    if enabled && (response.hovered() || response.has_focus()) {
+        ui.painter().rect_filled(rect, 4.0, Theme::ghost_hover(visuals));
+    }
+    let (text, muted) = (visuals.strong_text_color(), Theme::muted_text(visuals));
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let left = rect.left_center() + egui::vec2(8.0, 0.0);
+    ui.painter().text(left, egui::Align2::LEFT_CENTER, label, font.clone(), text);
+    let right = rect.right_center() - egui::vec2(8.0, 0.0);
+    let keys = keys.trim_end_matches(')');
+    let keys = ui.painter().text(right, egui::Align2::RIGHT_CENTER, keys, font, muted);
+    if checked {
+        let c = keys.left_center() - egui::vec2(14.0, 0.0);
+        let tick = [egui::vec2(-5.0, 0.0), egui::vec2(-1.5, 3.5), egui::vec2(5.0, -4.0)];
+        let stroke = egui::Stroke::new(2.0, Theme::ACCENT);
+        ui.painter().add(egui::Shape::line(tick.map(|p| c + p).to_vec(), stroke));
+    }
+    response
+}
+
+/// Name of a white piano key, such as B2 (middle C is C4).
+pub(crate) fn key_label(midi: u8) -> String {
+    let letter = ["C", "", "D", "", "E", "F", "", "G", "", "A", "", "B"][usize::from(midi % 12)];
+    format!("{letter}{}", i16::from(midi / 12) - 1)
+}
+
 fn default_addr() -> NoteAddr {
     NoteAddr {
         part: 0,
@@ -2003,7 +2188,7 @@ fn system_bounds_for_measure(
 
 /// Return the slot immediately after `addr` in the same `(part, staff, voice)`,
 /// crossing forward across measure boundaries.
-fn next_slot_addr(score: &ruscore_core::Score, addr: &NoteAddr) -> Option<NoteAddr> {
+pub(crate) fn next_slot_addr(score: &ruscore_core::Score, addr: &NoteAddr) -> Option<NoteAddr> {
     let staff = score.parts.get(addr.part)?.staves.get(addr.staff)?;
     let cur_len = staff
         .measures
@@ -2135,6 +2320,28 @@ mod tests {
             ruscore_audio::AudioEngine::compute_events(backend.score(), 1.0, false);
         let played: Vec<(u8, u8)> = events.iter().map(|e| (e.channel, e.pitch_midi)).collect();
         assert_eq!(played, [(9, 36), (9, 42), (9, 38), (9, 46)]);
+    }
+
+    #[test]
+    fn selection_staff_actions_and_clear_bar_work_on_one_staff() {
+        let mut backend = Backend::new();
+        backend.new_score();
+        assert_eq!(backend.score().parts[0].staves.len(), 1);
+
+        // Add Staff / Delete Staff / Transpose act on the part and staff given (the selected note's).
+        assert!(backend.add_staff(0, ruscore_core::Clef::Treble));
+        assert_eq!(backend.score().parts[0].staves.len(), 2);
+        assert!(backend.set_transpose(0, 1, 2));
+        assert_eq!(backend.score().parts[0].staves[1].transpose_semitones, 2);
+        assert_eq!(backend.score().parts[0].staves[0].transpose_semitones, 0);
+        assert!(backend.delete_staff(0, 1));
+        assert_eq!(backend.score().parts[0].staves.len(), 1);
+
+        // Clear Bar goes through the one-undo-step clear of every voice in that bar.
+        let rev = backend.score_revision();
+        assert!(backend.clear_measures_all_voices(0, 0, &[0]));
+        assert!(backend.score_revision() > rev);
+        assert!(backend.undo());
     }
 
     #[test]
@@ -2454,6 +2661,35 @@ mod tests {
     }
 
     #[test]
+    fn changing_the_filter_changes_the_selection_at_once() {
+        let mut backend = Backend::new();
+        let mut editor = EditorPage::new();
+        editor.palette.set_duration(Duration::Quarter);
+        enter_pitch(&mut editor, &mut backend, Step::C);
+        enter_pitch(&mut editor, &mut backend, Step::D);
+        editor.select_all(&backend);
+        let everything = editor.score_view.selected_items.clone();
+        let is_rest = |a: &NoteAddr| backend.app().note_at(a).unwrap().is_rest;
+        assert!(everything.iter().any(is_rest));
+
+        editor.selection_filter.rests = false;
+        editor.refilter_selection(&backend);
+        assert_eq!(editor.score_view.selected_items.len(), 2);
+        editor.selection_filter.notes = false;
+        editor.refilter_selection(&backend);
+        assert!(editor.score_view.selected_items.is_empty());
+        // Letting them through again brings them back.
+        editor.selection_filter = SelectionFilter::default();
+        editor.refilter_selection(&backend);
+        assert_eq!(editor.score_view.selected_items, everything);
+
+        // A clicked note stays selected and editable whatever the filter says.
+        editor.selection_filter.notes = false;
+        editor.score_view.set_single_selection(Some(everything[0].clone()));
+        assert_eq!(editor.filtered_selection(&backend).len(), 1);
+    }
+
+    #[test]
     fn multi_note_json_clipboard_respects_filter_and_pastes_in_both_modes() {
         let mut backend = Backend::new();
         let mut editor = EditorPage::new();
@@ -2574,6 +2810,60 @@ mod tests {
         let pasted = backend.app().note_at(&a1).unwrap();
         assert!(!pasted.is_rest);
         assert_eq!(pasted.pitches[0].step, Step::G);
+    }
+
+    #[test]
+    fn a_selected_signature_can_be_changed_and_deleted() {
+        use crate::widgets::palette_catalog::{Action, Target};
+        use ruscore_core::{key_in_force, SignatureAddr};
+        let mut backend = Backend::new();
+        let mut editor = EditorPage::new();
+        backend.set_key_signature(2, 3);
+        let sign = SignatureAddr { kind: SignatureKind::Key, part: 0, staff: 0, measure: 2 };
+        editor.score_view.select_signature(sign);
+        let target = Target {
+            notes: &[],
+            heads: Vec::new(),
+            at: NoteAddr { part: 0, staff: 0, measure: 2, voice: 0, note: 0 },
+            bar: 2,
+            text: String::new(),
+        };
+        assert!(Action::Key(3).is_on(&backend, &target));
+        assert!(Action::Key(-2).apply(&mut backend, &target, ""));
+        let key = |backend: &Backend, bar| key_in_force(backend.score(), 0, 0, bar);
+        assert_eq!((key(&backend, 1), key(&backend, 2)), (0, -2));
+        editor.delete_selected(&mut backend);
+        assert_eq!(key(&backend, 2), 0);
+        assert!(editor.score_view.selected_signature().is_none());
+        // The opening one stays, with a reason.
+        editor.score_view.select_signature(SignatureAddr { measure: 0, ..sign });
+        editor.delete_selected(&mut backend);
+        assert!(backend.status_message().is_some());
+        assert!(editor.score_view.selected_signature().is_some());
+    }
+
+    #[test]
+    fn the_selection_follows_its_note_into_other_bars() {
+        let mut score = ruscore_core::Score::new("T", 120, 4, 4, 0, 3);
+        for m in &mut score.parts[0].staves[0].measures {
+            m.voices[0] =
+                (0..4).map(|_| Note::new(Pitch::new(Step::C, 4), Duration::Quarter)).collect();
+        }
+        let mut backend = Backend::new();
+        backend.edit("load", |app| {
+            app.engine_mut().replace_score(score);
+            app.set_key_from(0, 0)
+        });
+        let mut editor = EditorPage::new();
+        let at = NoteAddr { part: 0, staff: 0, measure: 1, voice: 0, note: 1 };
+        editor.score_view.set_single_selection(Some(at.clone()));
+        let ids = editor.note_ids(&backend);
+        let time = ruscore_core::TimeSignature { numerator: 3, denominator: 4 };
+        assert!(backend.set_time_signature(0, time, None));
+        editor.follow_notes(&backend, &ids);
+        // The sixth note of the piece: bar 2, third beat.
+        let expected = NoteAddr { measure: 1, note: 2, ..at };
+        assert_eq!(editor.score_view.selected_items, [expected]);
     }
 
     #[test]

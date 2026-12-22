@@ -2,6 +2,7 @@ use super::tab_input::{KeyPress, TabCursor};
 use crate::widgets::controls::key_for_app;
 use crate::widgets::score_view::ZOOM_STEP;
 use crate::widgets::inspector::Inspector;
+use crate::widgets::mixer::mixer_panel;
 use crate::widgets::palette::{Palette, PanelToggles};
 use crate::widgets::score_view::ScoreView;
 use crate::widgets::toolbar::Toolbar;
@@ -47,6 +48,7 @@ pub struct EditorPage {
     /// Where the toolbar's Filter button is.
     filter_button: Option<egui::Rect>,
     pub show_piano: bool,
+    pub show_mixer: bool,
     pub show_palettes: bool,
     pub show_inspector: bool,
     /// In-app clipboard fallback if OS clipboard is unavailable or empty.
@@ -72,6 +74,7 @@ impl EditorPage {
             filter_was_open: false,
             filter_button: None,
             show_piano: false,
+            show_mixer: false,
             show_palettes: true,
             show_inspector: true,
             internal_clipboard: None,
@@ -165,6 +168,7 @@ impl EditorPage {
                 filter_open: self.show_filter,
                 filter_active: !self.selection_filter.is_all_enabled(),
                 piano_open: self.show_piano,
+                mixer_open: self.show_mixer,
             };
             let actions = self.palette.note_input_bar(ui, has_selection, panels);
             self.filter_button = actions.filter_button;
@@ -225,6 +229,9 @@ impl EditorPage {
             if actions.toggle_piano {
                 self.show_piano = !self.show_piano;
             }
+            if actions.toggle_mixer {
+                self.show_mixer = !self.show_mixer;
+            }
             if actions.add_note {
                 self.add_note_from_palette(backend, self.target_addr_for_insert());
             }
@@ -260,6 +267,13 @@ impl EditorPage {
                 }
             }
         });
+
+        // Mixer (F10), under everything else so that it has the whole width.
+        if self.show_mixer {
+            egui::Panel::bottom("mixer_panel")
+                .resizable(false)
+                .show(ui, |ui| mixer_panel(ui, backend));
+        }
 
         // Left Palettes sidebar (F9).
         if self.show_palettes {
@@ -1695,6 +1709,7 @@ impl EditorPage {
                 egui::Key::F6 => self.show_filter = !self.show_filter,
                 egui::Key::F9 => self.show_palettes = !self.show_palettes,
                 egui::Key::F8 => self.show_inspector = !self.show_inspector,
+                egui::Key::F10 => self.show_mixer = !self.show_mixer,
                 egui::Key::P => self.show_piano = !self.show_piano,
                 egui::Key::I => {
                     self.palette.insert_mode = !self.palette.insert_mode;

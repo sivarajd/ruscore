@@ -4,6 +4,7 @@ mod commands;
 pub mod editing;
 pub mod instruments;
 pub mod marks;
+pub mod mixer;
 pub mod passage;
 pub mod percussion;
 pub mod setup;

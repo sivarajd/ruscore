@@ -29,6 +29,17 @@ pub fn has_tab(score: &Score) -> bool {
     score.parts.iter().flat_map(|p| &p.staves).any(is_tab_staff)
 }
 
+const AUDIO_SETTINGS: &str = "audiosettings.json";
+
+/// The mixer settings MuseScore 4 puts in an `.mscz` archive.
+pub fn audio_settings(archive: &[u8]) -> Option<String> {
+    let mut archive = ZipArchive::new(Cursor::new(archive)).ok()?;
+    let mut text = String::new();
+    let file = archive.by_name(AUDIO_SETTINGS).ok()?;
+    file.take(MAX_MSCX_BYTES).read_to_string(&mut text).ok()?;
+    Some(text)
+}
+
 /// Main score text of an `.mscz` archive.
 pub fn mscx_text(archive: &[u8]) -> Result<String> {
     let mut archive = ZipArchive::new(Cursor::new(archive))?;
@@ -43,9 +54,11 @@ pub fn mscx_text(archive: &[u8]) -> Result<String> {
     Err("no score in the MuseScore file".into())
 }
 
-pub fn pack_mscz(text: &str) -> Result<Vec<u8>> {
+pub fn pack_mscz(text: &str, audio_settings: Option<&str>) -> Result<Vec<u8>> {
     let mut archive = ZipWriter::new(Cursor::new(Vec::new()));
-    for (name, content) in [("score.mscx", text), ("META-INF/container.xml", CONTAINER)] {
+    let settings = audio_settings.map(|settings| (AUDIO_SETTINGS, settings));
+    let files = [("score.mscx", text), ("META-INF/container.xml", CONTAINER)];
+    for (name, content) in files.into_iter().chain(settings) {
         archive.start_file(name, SimpleFileOptions::default())?;
         archive.write_all(content.as_bytes())?;
     }

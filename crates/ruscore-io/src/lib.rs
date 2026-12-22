@@ -1,4 +1,5 @@
 mod mscx_marks;
+mod mscx_mix;
 mod mscx_tab;
 
 pub use acorde_io::*;
@@ -30,6 +31,7 @@ pub fn import_score(path: &Path) -> Result<Score, Box<dyn std::error::Error + Se
             let mut score = acorde_io::parse_mscx(&text)?;
             mscx_tab::restore(&mut score, &text);
             mscx_marks::restore(&mut score, &text);
+            mscx_mix::restore(&mut score, &text, None);
             score
         }
         "mscz" => {
@@ -37,6 +39,7 @@ pub fn import_score(path: &Path) -> Result<Score, Box<dyn std::error::Error + Se
             let text = mscx_tab::mscx_text(&bytes)?;
             mscx_tab::restore(&mut score, &text);
             mscx_marks::restore(&mut score, &text);
+            mscx_mix::restore(&mut score, &text, mscx_tab::audio_settings(&bytes).as_deref());
             score
         }
         "mid" | "midi" => acorde_io::parse_midi(&bytes)?,
@@ -71,14 +74,18 @@ pub fn export_score(
             let score = with_opening_signatures(score);
             let mut xml = mscx_tab::serialize(&score)?;
             mscx_marks::write(&mut xml, &score);
+            mscx_mix::write(&mut xml, &score);
             std::fs::write(path, xml)?;
         }
         "mscz" => {
             let score = with_opening_signatures(score);
-            let bytes = if mscx_tab::has_tab(&score) || mscx_marks::needed(&score) {
+            let mixed = mscx_mix::needed(&score);
+            let bytes = if mixed || mscx_tab::has_tab(&score) || mscx_marks::needed(&score) {
                 let mut xml = mscx_tab::serialize(&score)?;
                 mscx_marks::write(&mut xml, &score);
-                mscx_tab::pack_mscz(&xml)?
+                mscx_mix::write(&mut xml, &score);
+                let settings = mixed.then(|| mscx_mix::audio_settings(&score));
+                mscx_tab::pack_mscz(&xml, settings.as_deref())?
             } else {
                 acorde_io::serialize_mscz(&score)?
             };

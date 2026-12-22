@@ -28,6 +28,12 @@ One frame for Settings, New score, Shortcuts, Unsaved changes, Recover and Selec
 - Settings applies every change at once and has only **Close**. No Save.
 - Selection filter stays a floating window that does not block the score, with the same title and control styles.
 
+## Mixer
+
+- A panel across the bottom (F10): one 124 px strip per instrument, scrolling sideways, then Metronome and Master, which stay in view.
+- Faders move with the pointer from where they are grabbed, never jump on a click, and return to their default on a double-click. A tick marks the default.
+- Volume reads in decibels, 0.0 dB at the default. Pan reads in percent left or right.
+
 ## Type
 
 | Role | Size |

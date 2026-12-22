@@ -42,6 +42,7 @@ pub enum Icon {
     Delete,
     Filter,
     Piano,
+    Mixer,
     Settings,
     Keyboard,
 }
@@ -377,6 +378,15 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 at(-0.09, 0.03),
             ];
             painter.add(Shape::closed_line(outline, stroke));
+        }
+        Icon::Mixer => {
+            // Three sliders set to different levels
+            for (side, level) in [(-1.0, 0.14), (0.0, -0.18), (1.0, 0.04)] {
+                let x = c.x + side * s * 0.28;
+                painter.line_segment([pos2(x, c.y - s * 0.36), pos2(x, c.y + s * 0.36)], thin);
+                let knob = Rect::from_center_size(pos2(x, c.y + s * level), vec2(s * 0.2, s * 0.13));
+                painter.rect_filled(knob, 1.0, color);
+            }
         }
         Icon::Piano => {
             // Three white keys and the two black ones between them

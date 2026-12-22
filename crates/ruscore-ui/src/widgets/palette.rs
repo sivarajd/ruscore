@@ -22,6 +22,7 @@ pub struct NoteInputToolbarActions {
     pub hide_empty_rests: bool,
     pub toggle_filter: bool,
     pub toggle_piano: bool,
+    pub toggle_mixer: bool,
     /// Where the Filter button was drawn.
     pub filter_button: Option<egui::Rect>,
     pub toggle_slur: bool,
@@ -35,6 +36,7 @@ pub struct PanelToggles {
     /// The filter leaves something out.
     pub filter_active: bool,
     pub piano_open: bool,
+    pub mixer_open: bool,
 }
 
 /// MuseScore-style Note Input state + Note Input toolbar + left Palettes panel.
@@ -362,6 +364,8 @@ impl Palette {
             actions.toggle_piano =
                 icon_button(ui, Icon::Piano, 28.0, panels.piano_open, true, "On-screen piano (P)")
                     .clicked();
+            actions.toggle_mixer =
+                icon_button(ui, Icon::Mixer, 28.0, panels.mixer_open, true, "Mixer (F10)").clicked();
         });
 
         actions

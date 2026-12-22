@@ -1,21 +1,28 @@
+mod mix;
 mod timbre;
 
+pub use mix::{volume_gain, MixLevels};
+
+use mix::{stereo_gains, Frames, SharedMix, Stereo, Strip};
 use timbre::Voice;
 
 use oxisynth::{MidiEvent, SoundFont, Synth, SynthDescriptor};
 use rodio::{Decoder, OutputStream, Sink, Source};
 use ruscore_core::{
-    percussion::DRUM_CHANNEL, tab::without_doubled_tabs, to_playback_events, written_score, MetronomeConfig, NoteAddr,
+    mixer::StripMix, percussion::DRUM_CHANNEL, tab::without_doubled_tabs, to_playback_events, written_score, MetronomeConfig, NoteAddr,
     PlaybackEvent, PlaybackOptions, Score,
 };
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 const SAMPLE_RATE: u32 = 44100;
-const CHANNELS: u16 = 1;
+/// Frames between two looks at the mixer in the built-in synthesizer.
+const MIX_BLOCK: u64 = 256;
+/// Share of the way to a new level covered per frame, some ten milliseconds in all.
+const GAIN_GLIDE: f32 = 0.01;
 
 /// Options controlling score playback.
 #[derive(Debug, Clone, Copy)]
@@ -46,6 +53,7 @@ pub struct AudioEngine {
     soundfont: Mutex<Option<SharedFont>>,
     soundfont_path: Mutex<Option<PathBuf>>,
     state: Arc<Mutex<PlaybackState>>,
+    mix: SharedMix,
 }
 
 struct PlaybackState {
@@ -77,6 +85,7 @@ impl AudioEngine {
                 origin_secs: 0.0,
                 total_duration_secs: 0.0,
             })),
+            mix: SharedMix::default(),
         })
     }
 
@@ -177,13 +186,14 @@ impl AudioEngine {
 
         let sf_opt = self.soundfont.lock().unwrap().clone();
         self.sink.set_volume(self.state.lock().unwrap().volume);
+        let mix = self.mix.clone();
         let remaining_secs = if let Some(sf) = sf_opt {
-            let source = SoundFontSource::new(sf, shifted);
+            let source = Stereo::new(SoundFontSource::new(sf, shifted, mix));
             let secs = source.total_duration().map_or(0.0, |d| d.as_secs_f64());
             self.sink.append(source);
             secs
         } else {
-            let source = PlaybackSource::new(shifted);
+            let source = Stereo::new(PlaybackSource::new(shifted, mix));
             let secs = source.total_duration().map_or(0.0, |d| d.as_secs_f64());
             self.sink.append(source);
             secs
@@ -228,9 +238,16 @@ impl AudioEngine {
         }
     }
 
+    /// Change instrument and metronome levels, also of what is playing.
+    pub fn set_mix(&self, levels: MixLevels) {
+        *self.mix.lock().unwrap() = levels;
+    }
+
+    /// Loudness of everything together, 1.0 as written.
     pub fn set_volume(&self, volume: f32) {
         let v = volume.clamp(0.0, 2.0);
         self.sink.set_volume(v);
+        self.preview_sink.set_volume(v);
         self.state.lock().unwrap().volume = v;
     }
 
@@ -274,8 +291,8 @@ impl AudioEngine {
     }
 
     /// Play a short preview of sounding MIDI keys with a part's own instrument sound
-    /// (`channel` 9 plays drum sounds) without stopping score playback.
-    pub fn play_preview(&self, midis: &[u8], channel: u8, program: u8) {
+    /// (`channel` 9 plays drum sounds) and level, without stopping score playback.
+    pub fn play_preview(&self, midis: &[u8], channel: u8, program: u8, level: StripMix) {
         if midis.is_empty() {
             return;
         }
@@ -293,12 +310,14 @@ impl AudioEngine {
             })
             .collect();
         let sf_opt = self.soundfont.lock().unwrap().clone();
+        // The events carry no part, so they are all the first strip's.
+        let mix = Arc::new(Mutex::new(MixLevels { parts: vec![level], ..Default::default() }));
         self.preview_sink.stop();
         self.preview_sink.set_volume(self.state.lock().unwrap().volume);
         if let Some(sf) = sf_opt {
-            self.preview_sink.append(SoundFontSource::new(sf, events));
+            self.preview_sink.append(Stereo::new(SoundFontSource::new(sf, events, mix)));
         } else {
-            self.preview_sink.append(PlaybackSource::new(events));
+            self.preview_sink.append(Stereo::new(PlaybackSource::new(events, mix)));
         }
         self.preview_sink.play();
     }
@@ -387,6 +406,8 @@ struct ScheduledEvent {
     voice: Voice,
     freq: f64,
     gain: f32,
+    /// Index into the source's strips.
+    strip: usize,
 }
 
 struct ActiveEvent {
@@ -397,22 +418,36 @@ struct ActiveEvent {
     voice: Voice,
     freq: f64,
     gain: f32,
+    /// Index into the source's strips.
+    strip: usize,
 }
 
-/// A rodio `Source` that synthesizes each instrument family and drum sound, plus crisp
+/// One mixer strip in the built-in synthesizer.
+struct SynthStrip {
+    strip: Strip,
+    /// This frame's sound before the level is applied.
+    sample: f32,
+    gains: (f32, f32),
+    target: (f32, f32),
+}
+
+/// Sound that synthesizes each instrument family and drum sound, plus crisp
 /// woodblock ticks for metronome events.
 struct PlaybackSource {
     pending: Vec<ScheduledEvent>,
     next_pending: usize,
     active: Vec<ActiveEvent>,
+    strips: Vec<SynthStrip>,
+    mix: SharedMix,
     sample_rate: u32,
     current_sample: u64,
     total_samples: u64,
 }
 
 impl PlaybackSource {
-    fn new(events: Vec<PlaybackEvent>) -> Self {
+    fn new(events: Vec<PlaybackEvent>, mix: SharedMix) -> Self {
         let sr = SAMPLE_RATE as f64;
+        let mut strips: Vec<SynthStrip> = Vec::new();
         let mut pending: Vec<ScheduledEvent> = events
             .into_iter()
             .filter_map(|e| {
@@ -437,12 +472,27 @@ impl PlaybackSource {
                 if end <= start {
                     return None;
                 }
+                let owner = if e.is_metronome {
+                    Strip::Metronome
+                } else {
+                    Strip::Part(e.part_index)
+                };
+                let strip = strips.iter().position(|s| s.strip == owner).unwrap_or_else(|| {
+                    strips.push(SynthStrip {
+                        strip: owner,
+                        sample: 0.0,
+                        gains: (0.0, 0.0),
+                        target: (0.0, 0.0),
+                    });
+                    strips.len() - 1
+                });
                 Some(ScheduledEvent {
                     start_sample: start,
                     end_sample: end,
                     voice,
                     freq,
                     gain,
+                    strip,
                 })
             })
             .collect();
@@ -460,6 +510,8 @@ impl PlaybackSource {
             pending,
             next_pending: 0,
             active: Vec::new(),
+            strips,
+            mix,
             sample_rate: SAMPLE_RATE,
             current_sample: 0,
             total_samples,
@@ -471,15 +523,22 @@ impl PlaybackSource {
     }
 }
 
-impl Iterator for PlaybackSource {
-    type Item = f32;
-
-    fn next(&mut self) -> Option<f32> {
+impl Frames for PlaybackSource {
+    fn next_frame(&mut self) -> Option<(f32, f32)> {
         if self.current_sample >= self.total_samples {
             return None;
         }
 
         let now = self.current_sample;
+        if now.is_multiple_of(MIX_BLOCK) {
+            let mix = self.mix.lock().unwrap();
+            for strip in &mut self.strips {
+                strip.target = stereo_gains(mix.strip(strip.strip));
+                if now == 0 {
+                    strip.gains = strip.target;
+                }
+            }
+        }
 
         while let Some(ev) = self.pending.get(self.next_pending) {
             if ev.start_sample > now {
@@ -493,46 +552,44 @@ impl Iterator for PlaybackSource {
                 voice: ev.voice,
                 freq: ev.freq,
                 gain: ev.gain,
+                strip: ev.strip,
             });
             self.next_pending += 1;
         }
 
-        let mut sample: f32 = 0.0;
         let sr = self.sample_rate as f32;
+        for strip in &mut self.strips {
+            strip.sample = 0.0;
+            // Slide to a new level, as a jump would click.
+            strip.gains.0 += (strip.target.0 - strip.gains.0) * GAIN_GLIDE;
+            strip.gains.1 += (strip.target.1 - strip.gains.1) * GAIN_GLIDE;
+        }
 
+        let strips = &mut self.strips;
         self.active.retain_mut(|ev| {
             if now >= ev.end_sample {
                 return false;
             }
             let elapsed = (now - ev.start_sample) as f32 / sr;
             let remaining = (ev.end_sample - now) as f32 / sr;
-            sample += ev.gain * ev.voice.sample(ev.phase, elapsed, remaining, &mut ev.noise);
+            strips[ev.strip].sample +=
+                ev.gain * ev.voice.sample(ev.phase, elapsed, remaining, &mut ev.noise);
             ev.phase += std::f64::consts::TAU * ev.voice.pitch(ev.freq, elapsed) / f64::from(sr);
             true
         });
 
         self.current_sample += 1;
-        Some(sample.clamp(-1.0, 1.0))
-    }
-}
-
-impl Source for PlaybackSource {
-    fn current_frame_len(&self) -> Option<usize> {
-        Some((self.total_samples - self.current_sample) as usize)
+        Some(self.strips.iter().fold((0.0, 0.0), |(left, right), s| {
+            (left + s.sample * s.gains.0, right + s.sample * s.gains.1)
+        }))
     }
 
-    fn channels(&self) -> u16 {
-        CHANNELS
+    fn position(&self) -> u64 {
+        self.current_sample
     }
 
-    fn sample_rate(&self) -> u32 {
-        self.sample_rate
-    }
-
-    fn total_duration(&self) -> Option<Duration> {
-        Some(Duration::from_secs_f64(
-            self.total_samples as f64 / self.sample_rate as f64,
-        ))
+    fn total(&self) -> u64 {
+        self.total_samples
     }
 }
 
@@ -540,33 +597,88 @@ struct SfMidiEvent {
     sample: u64,
     is_on: bool,
     channel: u8,
-    /// General MIDI program the channel must be set to, or `None` for drums and clicks.
+    /// General MIDI program the channel must be set to, or `None` for a drum kit.
     program: Option<u8>,
     key: u8,
     velocity: u8,
 }
 
-/// Gives every (part, program) pair its own synthesizer channel, whatever channel numbers the
-/// score stores, so parts never share or overwrite each other's sound.
+/// Gives every (part, program) pair and every drum kit its own synthesizer channel, whatever
+/// channel numbers the score stores, so parts never share or overwrite each other's sound and
+/// each has its own volume. The metronome keeps the drum channel.
 #[derive(Default)]
 struct ChannelMap {
-    pairs: Vec<(usize, u8)>,
+    /// Part and program; a kit has no program.
+    pairs: Vec<(usize, Option<u8>)>,
 }
 
 impl ChannelMap {
-    /// Channels wrap after fifteen pairs; the program is then reselected note by note.
-    fn channel_for(&mut self, part: usize, program: u8) -> u8 {
+    /// As many channels as the synthesizer can have.
+    const MAX_CHANNELS: usize = 240;
+
+    /// Channels wrap when they run out; the sound is then reselected note by note.
+    fn channel_for(&mut self, part: usize, program: Option<u8>) -> u8 {
         let pair = (part, program);
         let slot = self.pairs.iter().position(|p| *p == pair).unwrap_or_else(|| {
             self.pairs.push(pair);
             self.pairs.len() - 1
         });
-        let channel = (slot % 15) as u8;
+        let channel = (slot % (Self::MAX_CHANNELS - 1)) as u8;
         if channel >= DRUM_CHANNEL {
             channel + 1
         } else {
             channel
         }
+    }
+
+    /// Channels the synthesizer needs, which must be a multiple of sixteen.
+    fn channel_count(&self) -> u8 {
+        (self.pairs.len() + 1).next_multiple_of(16).min(Self::MAX_CHANNELS) as u8
+    }
+
+    /// Every channel in use with the mixer strip it follows.
+    fn strips(&mut self) -> Vec<ChannelStrip> {
+        let mut strips = vec![ChannelStrip::new(DRUM_CHANNEL, Strip::Metronome)];
+        for (part, program) in self.pairs.clone() {
+            strips.push(ChannelStrip::new(self.channel_for(part, program), Strip::Part(part)));
+        }
+        strips
+    }
+}
+
+/// A synthesizer channel following one mixer strip.
+struct ChannelStrip {
+    channel: u8,
+    strip: Strip,
+    /// What the synthesizer was last told; `None` before the first block.
+    sent: Option<StripMix>,
+}
+
+impl ChannelStrip {
+    const VOLUME: u8 = 7;
+    const PAN: u8 = 10;
+    /// Largest change per block, so a moved slider glides instead of clicking.
+    const STEP: u8 = 16;
+
+    fn new(channel: u8, strip: Strip) -> Self {
+        Self { channel, strip, sent: None }
+    }
+
+    fn follow(&mut self, synth: &mut Synth, target: StripMix) {
+        if self.sent == Some(target) {
+            return;
+        }
+        let glide = |from: u8, to: u8| {
+            to.clamp(from.saturating_sub(Self::STEP), from.saturating_add(Self::STEP))
+        };
+        let next = self.sent.map_or(target, |sent| StripMix {
+            volume: glide(sent.volume, target.volume),
+            pan: glide(sent.pan, target.pan),
+        });
+        for (ctrl, value) in [(Self::VOLUME, next.volume), (Self::PAN, next.pan)] {
+            let _ = synth.send_event(MidiEvent::ControlChange { channel: self.channel, ctrl, value });
+        }
+        self.sent = Some(next);
     }
 }
 
@@ -581,17 +693,23 @@ impl SharedFont {
         Self(Arc::new(Mutex::new(Some(font))))
     }
 
-    /// Start a note with `program`'s sound (a drum kit on the drum channel). A note the font has
+    /// Start a note with `program`'s sound, or a drum kit's when there is none. A note the font has
     /// no sound for is skipped, so the rest of the score still plays.
-    fn note_on(&self, synth: &mut Synth, channel: u8, program: u8, key: u8, vel: u8) {
+    fn note_on(&self, synth: &mut Synth, channel: u8, program: Option<u8>, key: u8, vel: u8) {
         let mut slot = self.0.lock().unwrap();
         let Some(font) = slot.take() else {
             return;
         };
         let id = synth.add_font(font, false);
+        if program.is_none() {
+            // Kits are in bank 128. The drum channel is there already and ignores this.
+            for (ctrl, value) in [(0, 1), (32, 0)] {
+                let _ = synth.send_event(MidiEvent::ControlChange { channel, ctrl, value });
+            }
+        }
         let _ = synth.send_event(MidiEvent::ProgramChange {
             channel,
-            program_id: program,
+            program_id: program.unwrap_or(0),
         });
         // `oxisynth` panics on a note for a channel without a preset.
         if synth.channel_preset(channel).is_some() {
@@ -601,11 +719,13 @@ impl SharedFont {
     }
 }
 
-/// SoundFont synthesizer `Source`. `oxisynth` is used because it applies the font's modulators:
+/// SoundFont synthesizer. `oxisynth` is used because it applies the font's modulators:
 /// some instruments, such as the MuseScore piano, are close to silent without them.
 struct SoundFontSource {
     synth: Synth,
     font: SharedFont,
+    mix: SharedMix,
+    strips: Vec<ChannelStrip>,
     events: Vec<SfMidiEvent>,
     next_event: usize,
     left: Vec<f32>,
@@ -621,13 +741,7 @@ impl SoundFontSource {
     /// Brings a typical General MIDI font to about the loudness of the built-in synthesizer.
     const GAIN: f32 = 1.0;
 
-    fn new(font: SharedFont, playback_events: Vec<PlaybackEvent>) -> Self {
-        let synth = Synth::new(SynthDescriptor {
-            sample_rate: SAMPLE_RATE as f32,
-            gain: Self::GAIN,
-            ..Default::default()
-        })
-        .expect("valid soundfont synthesizer settings");
+    fn new(font: SharedFont, playback_events: Vec<PlaybackEvent>, mix: SharedMix) -> Self {
         let sr = SAMPLE_RATE as f64;
         let mut events = Vec::with_capacity(playback_events.len() * 2);
         let mut max_end = 0u64;
@@ -645,12 +759,8 @@ impl SoundFontSource {
                 let end = ((e.time_secs + e.duration_secs).max(0.0) * sr).ceil() as u64;
                 let key = e.pitch_midi;
                 let velocity = e.velocity;
-                if e.channel == DRUM_CHANNEL {
-                    (end, DRUM_CHANNEL, None, key, velocity)
-                } else {
-                    let channel = channels.channel_for(e.part_index, e.program);
-                    (end, channel, Some(e.program), key, velocity)
-                }
+                let program = (e.channel != DRUM_CHANNEL).then_some(e.program);
+                (end, channels.channel_for(e.part_index, program), program, key, velocity)
             };
             if end <= start {
                 continue;
@@ -677,10 +787,19 @@ impl SoundFontSource {
         // Allow short natural release tail.
         let tail = (0.35 * sr) as u64;
         let total_samples = (max_end + tail).max(1);
+        let synth = Synth::new(SynthDescriptor {
+            sample_rate: SAMPLE_RATE as f32,
+            gain: Self::GAIN,
+            midi_channels: channels.channel_count(),
+            ..Default::default()
+        })
+        .expect("valid soundfont synthesizer settings");
 
         Self {
             synth,
             font,
+            mix,
+            strips: channels.strips(),
             events,
             next_event: 0,
             left: vec![0.0; Self::BLOCK_SIZE],
@@ -694,13 +813,19 @@ impl SoundFontSource {
 
     fn render_next_block(&mut self) {
         let now = self.current_sample;
+        {
+            let mix = self.mix.lock().unwrap();
+            for strip in &mut self.strips {
+                strip.follow(&mut self.synth, mix.strip(strip.strip));
+            }
+        }
         while let Some(ev) = self.events.get(self.next_event) {
             if ev.sample > now {
                 break;
             }
             if ev.is_on {
                 self.font
-                    .note_on(&mut self.synth, ev.channel, ev.program.unwrap_or(0), ev.key, ev.velocity);
+                    .note_on(&mut self.synth, ev.channel, ev.program, ev.key, ev.velocity);
             } else {
                 let _ = self.synth.send_event(MidiEvent::NoteOff {
                     channel: ev.channel,
@@ -723,40 +848,26 @@ impl SoundFontSource {
     }
 }
 
-impl Iterator for SoundFontSource {
-    type Item = f32;
-
-    fn next(&mut self) -> Option<f32> {
+impl Frames for SoundFontSource {
+    fn next_frame(&mut self) -> Option<(f32, f32)> {
         if self.current_sample >= self.total_samples {
             return None;
         }
         if self.buf_pos >= self.buf_len {
             self.render_next_block();
         }
-        let sample = ((self.left[self.buf_pos] + self.right[self.buf_pos]) * 0.5).clamp(-1.0, 1.0);
+        let frame = (self.left[self.buf_pos], self.right[self.buf_pos]);
         self.buf_pos += 1;
         self.current_sample += 1;
-        Some(sample)
-    }
-}
-
-impl Source for SoundFontSource {
-    fn current_frame_len(&self) -> Option<usize> {
-        Some((self.total_samples - self.current_sample) as usize)
+        Some(frame)
     }
 
-    fn channels(&self) -> u16 {
-        CHANNELS
+    fn position(&self) -> u64 {
+        self.current_sample
     }
 
-    fn sample_rate(&self) -> u32 {
-        SAMPLE_RATE
-    }
-
-    fn total_duration(&self) -> Option<Duration> {
-        Some(Duration::from_secs_f64(
-            self.total_samples as f64 / SAMPLE_RATE as f64,
-        ))
+    fn total(&self) -> u64 {
+        self.total_samples
     }
 }
 
@@ -767,6 +878,143 @@ mod tests {
         to_playback_events, Clef, Duration, Measure, Note, Part, Pitch, PlaybackOptions, Score,
         Staff, Step,
     };
+
+    /// Every frame of `source`, left and right apart.
+    fn sides(mut source: impl Frames) -> (Vec<f32>, Vec<f32>) {
+        std::iter::from_fn(|| source.next_frame()).unzip()
+    }
+
+    fn left(source: impl Frames) -> Vec<f32> {
+        sides(source).0
+    }
+
+    fn peak(samples: &[f32]) -> f32 {
+        samples.iter().fold(0.0, |m, s| m.max(s.abs()))
+    }
+
+    fn event(part: usize, channel: u8, program: u8) -> PlaybackEvent {
+        let mut ev = PlaybackEvent::default();
+        ev.duration_secs = 0.5;
+        ev.pitch_midi = 60;
+        ev.velocity = 90;
+        ev.part_index = part;
+        ev.channel = channel;
+        ev.program = program;
+        ev
+    }
+
+    fn mix(parts: &[(u8, u8)]) -> SharedMix {
+        let parts = parts.iter().map(|&(volume, pan)| StripMix { volume, pan }).collect();
+        Arc::new(Mutex::new(MixLevels { parts, ..Default::default() }))
+    }
+
+    /// Both synthesizers playing `events`.
+    fn both(events: &[PlaybackEvent], mix: &SharedMix) -> [(Vec<f32>, Vec<f32>); 2] {
+        [
+            sides(PlaybackSource::new(events.to_vec(), mix.clone())),
+            sides(SoundFontSource::new(muffled_font(), events.to_vec(), mix.clone())),
+        ]
+    }
+
+    #[test]
+    fn a_default_mix_is_centred_and_as_loud_as_without_one() {
+        let events = [event(0, 0, 0)];
+        let plain = both(&events, &SharedMix::default());
+        let set = both(&events, &mix(&[(100, 64)]));
+        for ((l, r), (l2, r2)) in plain.iter().zip(&set) {
+            assert!(peak(l) > 0.02);
+            assert_eq!(l, l2);
+            assert_eq!(r, r2);
+            // A SoundFont's reverb is not quite the same on both sides.
+            assert!((peak(l) / peak(r) - 1.0).abs() < 0.03, "{} and {}", peak(l), peak(r));
+        }
+        // The built-in sound itself, before any mixing.
+        let voice = Voice::instrument(0);
+        let mut noise = timbre::Noise::new(0);
+        let mut phase = 0.0;
+        for (i, sample) in plain[0].0.iter().take(500).enumerate() {
+            let t = i as f32 / SAMPLE_RATE as f32;
+            let raw = 90.0 / 127.0 * 0.3 * voice.sample(phase, t, 0.5 - t, &mut noise);
+            let freq = f64::from(PlaybackSource::midi_to_freq(60));
+            phase += std::f64::consts::TAU * voice.pitch(freq, t) / f64::from(SAMPLE_RATE);
+            assert!((raw - sample).abs() < 1e-3, "frame {i}: {raw} became {sample}");
+        }
+    }
+
+    #[test]
+    fn volume_and_pan_act_on_their_own_instrument_only() {
+        let events = [event(0, 0, 0), event(1, 0, 0)];
+        let solo = both(&events[..1], &SharedMix::default());
+        for (i, (l, r)) in both(&events, &mix(&[(100, 64), (0, 64)])).iter().enumerate() {
+            assert!((peak(l) / peak(&solo[i].0) - 1.0).abs() < 0.02, "the second is silent");
+            assert!((peak(r) / peak(&solo[i].1) - 1.0).abs() < 0.02);
+        }
+        for (i, (l, _)) in both(&events[..1], &mix(&[(50, 64)])).iter().enumerate() {
+            let ratio = peak(l) / peak(&solo[i].0);
+            assert!((ratio - volume_gain(50)).abs() < 0.03, "synth {i} plays at {ratio}");
+        }
+        for (l, r) in both(&events[..1], &mix(&[(100, 0)])) {
+            assert!(peak(&l) > 0.05 && peak(&r) < 0.01);
+        }
+    }
+
+    #[test]
+    fn levels_change_while_playing() {
+        let levels = mix(&[(100, 64)]);
+        let sources: [Box<dyn Frames>; 2] = [
+            Box::new(PlaybackSource::new(vec![event(0, 0, 0)], levels.clone())),
+            Box::new(SoundFontSource::new(muffled_font(), vec![event(0, 0, 0)], levels.clone())),
+        ];
+        for mut source in sources {
+            levels.lock().unwrap().parts[0].volume = 100;
+            let mut run = |n: usize| -> Vec<f32> {
+                (0..n).map_while(|_| source.next_frame()).map(|f| f.0).collect()
+            };
+            assert!(peak(&run(4000)) > 0.02);
+            levels.lock().unwrap().parts[0].volume = 0;
+            run(4000);
+            assert!(peak(&run(2000)) < 1e-3, "muted within a tenth of a second");
+            levels.lock().unwrap().parts[0].volume = 100;
+            run(3000);
+            assert!(peak(&run(2000)) > 0.01, "the held note comes back");
+        }
+    }
+
+    #[test]
+    fn the_metronome_has_its_own_level() {
+        let mut click = event(0, 9, 0);
+        click.is_metronome = true;
+        click.pitch_midi = 76;
+        let levels = mix(&[(0, 64)]);
+        let loud = peak(&left(PlaybackSource::new(vec![click.clone()], levels.clone())));
+        assert!(loud > 0.05, "an instrument's level leaves it alone");
+        levels.lock().unwrap().metronome = 50;
+        let soft = peak(&left(PlaybackSource::new(vec![click], levels)));
+        assert!((soft / loud - 0.25).abs() < 0.01);
+    }
+
+    #[test]
+    fn stereo_reports_its_length_in_samples() {
+        let mut source = Stereo::new(PlaybackSource::new(vec![event(0, 0, 0)], SharedMix::default()));
+        let total = source.current_frame_len().unwrap();
+        assert_eq!(total, 2 * source.frames_total());
+        source.next();
+        assert_eq!(source.current_frame_len(), Some(total - 1));
+        assert_eq!(source.count(), total - 1);
+    }
+
+    #[test]
+    fn each_drum_kit_has_its_own_level() {
+        let font = test_font(true);
+        let events = [event(0, DRUM_CHANNEL, 0), event(1, DRUM_CHANNEL, 0)];
+        let heard = |events: &[PlaybackEvent], levels: &SharedMix| {
+            peak(&left(SoundFontSource::new(font.clone(), events.to_vec(), levels.clone())))
+        };
+        let one = heard(&events[..1], &SharedMix::default());
+        assert!(one > 0.02, "a kit away from the drum channel finds the drums");
+        assert!((heard(&events, &mix(&[(0, 64), (100, 64)])) / one - 1.0).abs() < 0.02);
+        assert!(heard(&events, &mix(&[(0, 64), (0, 64)])) < 1e-3);
+    }
 
     fn score_with_notes() -> Score {
         let mut score = Score::new("Test", 120, 4, 4, 0, 1);
@@ -809,11 +1057,12 @@ mod tests {
     #[test]
     fn parts_get_separate_channels_that_skip_the_drum_channel() {
         let mut map = ChannelMap::default();
-        let channels: Vec<u8> = (0..15).map(|p| map.channel_for(p, 40)).collect();
+        let channels: Vec<u8> = (0..239).map(|p| map.channel_for(p, Some(40))).collect();
         assert!(!channels.contains(&9));
-        assert_eq!(channels.iter().max(), Some(&15));
-        assert_eq!(map.channel_for(3, 40), 3);
-        assert_eq!(map.channel_for(3, 41), 0, "sixteenth pair wraps");
+        assert_eq!((channels.iter().max(), map.channel_count()), (Some(&239), 240));
+        assert_eq!(map.channel_for(3, Some(40)), 3);
+        assert_eq!(map.channel_for(3, Some(41)), 0, "wraps when channels run out");
+        assert_eq!(ChannelMap::default().channel_count(), 16);
     }
 
     #[test]
@@ -825,7 +1074,7 @@ mod tests {
             ev.velocity = 100;
             ev.channel = channel;
             ev.program = program;
-            PlaybackSource::new(vec![ev]).collect()
+            left(PlaybackSource::new(vec![ev], SharedMix::default()))
         };
         let sounds = [
             render(0, 0, 60),
@@ -863,7 +1112,7 @@ mod tests {
     fn playback_source_produces_samples() {
         let score = score_with_notes();
         let events = to_playback_events(&score, &PlaybackOptions::default());
-        let source = PlaybackSource::new(events);
+        let source = Stereo::new(PlaybackSource::new(events, SharedMix::default()));
         let samples: Vec<f32> = source.take(100).collect();
         assert_eq!(samples.len(), 100);
         assert!(samples.iter().any(|s| *s != 0.0));
@@ -873,7 +1122,7 @@ mod tests {
     fn playback_source_total_duration() {
         let score = score_with_notes();
         let events = to_playback_events(&score, &PlaybackOptions::default());
-        let source = PlaybackSource::new(events);
+        let source = Stereo::new(PlaybackSource::new(events, SharedMix::default()));
         let duration = source.total_duration().unwrap();
         assert!(duration.as_secs_f64() > 0.0);
     }
@@ -903,7 +1152,7 @@ mod tests {
     fn harmonic_synthesis_stays_bounded_and_seek_updates_position() {
         let score = score_with_notes();
         let events = to_playback_events(&score, &PlaybackOptions::default());
-        let source = PlaybackSource::new(events);
+        let source = Stereo::new(PlaybackSource::new(events, SharedMix::default()));
         let samples: Vec<f32> = source.take(1024).collect();
         assert!(samples.iter().all(|s| (-1.0..=1.0).contains(s)));
         assert!(samples.iter().any(|s| s.abs() > 0.01));
@@ -917,6 +1166,11 @@ mod tests {
     /// A one-instrument SoundFont whose low-pass filter starts almost closed and is opened by a
     /// velocity modulator, as in the MuseScore General piano.
     fn muffled_font() -> SharedFont {
+        test_font(false)
+    }
+
+    /// The same, with the sound also in the percussion bank if `kit`.
+    fn test_font(kit: bool) -> SharedFont {
         fn chunk(id: &[u8], data: &[u8]) -> Vec<u8> {
             let mut out = id.to_vec();
             out.extend((data.len() as u32).to_le_bytes());
@@ -949,7 +1203,19 @@ mod tests {
             out.extend(words(&[0, u16::from(end > 0)]));
             out
         };
-        let preset = |text: &str, bag: u16| [name(text), words(&[0, 0, bag, 0, 0, 0, 0, 0, 0])].concat();
+        let preset = |text: &str, bank: u16, bag: u16| {
+            [name(text), words(&[0, bank, bag, 0, 0, 0, 0, 0, 0])].concat()
+        };
+        let (mut presets, mut bags, mut zones) = (preset("Piano", 0, 0), vec![0, 0], vec![41, 0]);
+        if kit {
+            presets.extend(preset("Kit", 128, 1));
+            bags.extend([1, 0]);
+            zones.extend([41, 0]);
+        }
+        let last = bags.len() as u16 / 2;
+        presets.extend(preset("EOP", 0, last));
+        bags.extend([last, 0]);
+        zones.extend([0, 0]);
         // Velocity (source 2, rising) to filter cutoff (generator 8), up to +12000 cents.
         let opens_filter = words(&[2, 8, 12_000, 0, 0]);
         let none = vec![0; 10];
@@ -967,10 +1233,10 @@ mod tests {
             list(
                 b"pdta",
                 &[
-                    chunk(b"phdr", &[preset("Piano", 0), preset("EOP", 1)].concat()),
-                    chunk(b"pbag", &words(&[0, 0, 1, 0])),
+                    chunk(b"phdr", &presets),
+                    chunk(b"pbag", &words(&bags)),
                     chunk(b"pmod", &none),
-                    chunk(b"pgen", &words(&[41, 0, 0, 0])),
+                    chunk(b"pgen", &words(&zones)),
                     chunk(b"inst", &[name("Piano"), words(&[0]), name("EOI"), words(&[1])].concat()),
                     chunk(b"ibag", &words(&[0, 0, 2, 1])),
                     chunk(b"imod", &[opens_filter, none.clone()].concat()),
@@ -991,7 +1257,7 @@ mod tests {
         ev.velocity = 90;
         ev.channel = channel;
         ev.program = program;
-        SoundFontSource::new(font.clone(), vec![ev]).fold(0.0, |m, s| m.max(s.abs()))
+        peak(&left(SoundFontSource::new(font.clone(), vec![ev], SharedMix::default())))
     }
 
     #[test]
@@ -1016,7 +1282,7 @@ mod tests {
             ev.duration_secs = 0.2;
             ev.pitch_midi = 60;
             ev.velocity = 90;
-            SoundFontSource::new(font.clone(), vec![ev])
+            Stereo::new(SoundFontSource::new(font.clone(), vec![ev], SharedMix::default()))
         };
         let (a, b): (Vec<f32>, Vec<f32>) = source().zip(source()).unzip();
         assert!(a.iter().any(|s| s.abs() > 0.02) && a == b);

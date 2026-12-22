@@ -286,6 +286,7 @@ impl StartPage {
                     ("Ctrl++ / - / 0", "Zoom in / out / reset (100%)"),
                     ("F6", "Toggle selection filter"),
                     ("P", "Toggle on-screen piano"),
+                    ("F10", "Toggle mixer"),
                     ("F9 / F8", "Toggle Palettes / Properties"),
                 ],
             ),

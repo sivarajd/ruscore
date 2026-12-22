@@ -1,5 +1,6 @@
-use ruscore_audio::{AudioEngine, ScorePlaybackConfig};
+use ruscore_audio::{volume_gain, AudioEngine, MixLevels, ScorePlaybackConfig};
 use ruscore_core::instruments::{add_instrument_with_tab_command, InstrumentPreset};
+use ruscore_core::mixer::{part_mix, StripMix, DEFAULT_VOLUME, MAX_LEVEL};
 use ruscore_core::percussion::{mark_kit_note, DRUM_CHANNEL};
 use ruscore_core::setup::{delete_part_command, ScoreSetup};
 use ruscore_core::tab::{
@@ -13,6 +14,7 @@ use ruscore_core::{
 };
 use ruscore_io::{load_app_score, save_app_score};
 use ruscore_lilypond::{render_with_lilypond_at, to_ly};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 pub use ruscore_lilypond::LilypondFormat as LilyPondFormat;
@@ -43,6 +45,9 @@ pub struct AppSettings {
     pub piano_range: (u8, u8),
     /// No sound when notes are typed, edited or selected.
     pub mute_entry: bool,
+    /// Loudness of all playback, and of the metronome, from 0 to 127.
+    pub master_volume: u8,
+    pub metronome_volume: u8,
 }
 
 impl Default for AppSettings {
@@ -54,6 +59,8 @@ impl Default for AppSettings {
             hidden_palettes: Vec::new(),
             piano_range: (47, 84), // B2 to C6
             mute_entry: false,
+            master_volume: DEFAULT_VOLUME,
+            metronome_volume: DEFAULT_VOLUME,
         }
     }
 }
@@ -69,6 +76,7 @@ impl AppSettings {
 
     fn parse(raw: &str) -> Self {
         let mut settings = Self::default();
+        let level = |v: &str| v.trim().parse().ok().filter(|v| *v <= MAX_LEVEL);
         for line in raw.lines() {
             if let Some((k, v)) = line.split_once('=') {
                 match k.trim() {
@@ -76,6 +84,12 @@ impl AppSettings {
                     "soundfont_path" => settings.soundfont_path = v.trim().to_string(),
                     "theme_mode" => settings.theme_mode = crate::ThemeMode::from_key(v),
                     "mute_entry" => settings.mute_entry = v.trim() == "1",
+                    "master_volume" => {
+                        settings.master_volume = level(v).unwrap_or(DEFAULT_VOLUME);
+                    }
+                    "metronome_volume" => {
+                        settings.metronome_volume = level(v).unwrap_or(DEFAULT_VOLUME);
+                    }
                     "piano_range" => {
                         let ends = v.split_once('-').map(|(a, b)| (a.trim().parse(), b.trim().parse()));
                         if let Some((Ok(low), Ok(high))) = ends {
@@ -109,14 +123,16 @@ impl AppSettings {
 
     fn to_text(&self) -> String {
         format!(
-            "theme_mode={}\nlilypond_path={}\nsoundfont_path={}\nhidden_palettes={}\npiano_range={}-{}\nmute_entry={}\n",
+            "theme_mode={}\nlilypond_path={}\nsoundfont_path={}\nhidden_palettes={}\npiano_range={}-{}\nmute_entry={}\nmaster_volume={}\nmetronome_volume={}\n",
             self.theme_mode.as_str(),
             self.lilypond_path.trim(),
             self.soundfont_path.trim(),
             self.hidden_palettes.join(","),
             self.piano_range.0,
             self.piano_range.1,
-            u8::from(self.mute_entry)
+            u8::from(self.mute_entry),
+            self.master_volume,
+            self.metronome_volume
         )
     }
 }
@@ -139,6 +155,13 @@ pub struct Backend {
     bg_tasks: Vec<std::sync::mpsc::Receiver<(String, bool)>>,
     settings: AppSettings,
     last_autosave: std::time::Instant,
+    /// Ids of the instruments switched to mute and solo in the mixer, for this session only.
+    muted: HashSet<String>,
+    solo: HashSet<String>,
+    /// The mix of an instrument whose slider is being dragged, not in the score yet.
+    dragged_mix: Option<(usize, StripMix)>,
+    /// What the audio engine was last told, with the master volume.
+    sent_levels: Option<(MixLevels, u8)>,
 }
 
 impl Backend {
@@ -173,7 +196,139 @@ impl Backend {
             bg_tasks: Vec::new(),
             settings,
             last_autosave: std::time::Instant::now(),
+            muted: HashSet::new(),
+            solo: HashSet::new(),
+            dragged_mix: None,
+            sent_levels: None,
         }
+    }
+
+    /// The mix the mixer shows for an instrument, also while a slider is dragged.
+    pub fn shown_mix(&self, part: usize) -> StripMix {
+        match self.dragged_mix {
+            Some((dragged, mix)) if dragged == part => mix,
+            _ => self.score().parts.get(part).map(part_mix).unwrap_or_default(),
+        }
+    }
+
+    /// Let a dragged slider be heard without storing its value.
+    pub fn preview_mix(&mut self, part: usize, mix: StripMix) {
+        self.dragged_mix = Some((part, mix));
+        self.sync_mixer();
+    }
+
+    /// Store an instrument's volume and pan as one undo step.
+    pub fn set_part_mix(&mut self, part: usize, mix: StripMix) {
+        self.dragged_mix = None;
+        if self.shown_mix(part) != mix {
+            self.edit_sound("Mixer changed", |app| app.set_part_mix(part, mix));
+        }
+        self.sync_mixer();
+    }
+
+    /// Give an instrument another General MIDI sound and let it be heard.
+    pub fn set_part_sound(&mut self, part: usize, program: u8) {
+        if self.score().parts.get(part).is_none_or(|p| p.midi_program == program) {
+            return;
+        }
+        let name = format!("Sound: {}", ruscore_core::program_name(program));
+        self.edit_sound(&name, |app| app.set_part_sound(part, program));
+        if let Some(audio) = self.audio.as_ref().filter(|_| !self.is_playing()) {
+            audio.play_preview(&[60], 0, program, self.shown_mix(part));
+        }
+    }
+
+    /// Like [`Self::edit`], for changes that are heard and not seen: the page stays as it is.
+    fn edit_sound(
+        &mut self,
+        what: &str,
+        edit: impl FnOnce(&mut AppScore) -> Result<ruscore_core::ChangeHint, ruscore_core::Error>,
+    ) {
+        match edit(&mut self.app) {
+            Ok(_) => {
+                self.dirty = true;
+                self.set_status(what, false);
+            }
+            Err(e) => self.set_status(format!("{what}: {e}"), true),
+        }
+    }
+
+    pub fn is_muted(&self, id: &str) -> bool {
+        self.muted.contains(id)
+    }
+
+    pub fn is_solo(&self, id: &str) -> bool {
+        self.solo.contains(id)
+    }
+
+    pub fn toggle_mute(&mut self, id: &str) {
+        if !self.muted.remove(id) {
+            self.muted.insert(id.to_string());
+        }
+        self.sync_mixer();
+    }
+
+    pub fn toggle_solo(&mut self, id: &str) {
+        if !self.solo.remove(id) {
+            self.solo.insert(id.to_string());
+        }
+        self.sync_mixer();
+    }
+
+    /// Mute and solo belong to the score that was open.
+    fn forget_mute_and_solo(&mut self) {
+        self.muted.clear();
+        self.solo.clear();
+        self.dragged_mix = None;
+    }
+
+    /// Change the loudness of all playback; `done` saves it.
+    pub fn set_master_volume(&mut self, volume: u8, done: bool) {
+        self.settings.master_volume = volume;
+        self.level_changed(done);
+    }
+
+    pub fn set_metronome_volume(&mut self, volume: u8, done: bool) {
+        self.settings.metronome_volume = volume;
+        self.level_changed(done);
+    }
+
+    fn level_changed(&mut self, done: bool) {
+        if done {
+            self.settings.save();
+        }
+        self.sync_mixer();
+    }
+
+    /// Levels as they should sound now. An instrument is heard unless it is muted, or others
+    /// are solo and it is not.
+    fn mix_levels(&self) -> MixLevels {
+        let parts = &self.score().parts;
+        let any_solo = parts.iter().any(|p| self.is_solo(&p.id));
+        let level = |(index, part): (usize, &ruscore_core::Part)| {
+            let mut mix = self.shown_mix(index);
+            if self.is_muted(&part.id) || (any_solo && !self.is_solo(&part.id)) {
+                mix.volume = 0;
+            }
+            mix
+        };
+        MixLevels {
+            parts: parts.iter().enumerate().map(level).collect(),
+            metronome: self.settings.metronome_volume,
+        }
+    }
+
+    /// Tell the audio engine about changed levels, including those from undo or another score.
+    fn sync_mixer(&mut self) {
+        let levels = (self.mix_levels(), self.settings.master_volume);
+        if self.sent_levels.as_ref() == Some(&levels) {
+            return;
+        }
+        if let Some(audio) = &self.audio {
+            audio.set_mix(levels.0.clone());
+            audio.set_volume(volume_gain(levels.1));
+        }
+        self.sent_levels = Some(levels);
     }
 
     pub fn settings(&self) -> &AppSettings {
@@ -240,6 +395,7 @@ impl Backend {
             Ok(app) => {
                 self.stop_audio();
                 self.app = app;
+                self.forget_mute_and_solo();
                 self.current_path = None;
                 self.dirty = true;
                 self.score_revision = self.score_revision.wrapping_add(1);
@@ -451,6 +607,7 @@ impl Backend {
     fn start_score(&mut self, app: AppScore) {
         self.stop_audio();
         self.app = app;
+        self.forget_mute_and_solo();
         self.current_path = None;
         self.dirty = false;
         self.score_revision = self.score_revision.wrapping_add(1);
@@ -1400,6 +1557,7 @@ impl Backend {
         &mut self,
         start_addr: Option<&NoteAddr>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.sync_mixer();
         let Some(audio) = &self.audio else {
             let err = "No audio output device available";
             self.set_status(err, true);
@@ -1500,7 +1658,7 @@ impl Backend {
                     .unwrap_or_else(|| (note.pitches[i].to_midi() + transpose).clamp(0, 127) as u8)
             })
             .collect();
-        audio.play_preview(&midis, part.midi_channel, part.midi_program);
+        audio.play_preview(&midis, part.midi_channel, part.midi_program, part_mix(part));
     }
 
     pub fn preview_addr(&self, addr: &NoteAddr) {
@@ -1514,6 +1672,7 @@ impl Backend {
         match load_app_score(path) {
             Ok(app) => {
                 self.app = app;
+                self.forget_mute_and_solo();
                 self.current_path = Some(path.to_path_buf());
                 self.dirty = false;
                 self.score_revision = self.score_revision.wrapping_add(1);
@@ -1634,6 +1793,7 @@ impl Backend {
 
     /// Poll finished background IO/compile tasks and surface their status message.
     pub fn poll_background_tasks(&mut self) {
+        self.sync_mixer();
         let mut finished = Vec::new();
         self.bg_tasks.retain(|rx| match rx.try_recv() {
             Ok(msg) => {
@@ -1818,5 +1978,43 @@ mod tests {
         assert_eq!(AppSettings::parse(&text.to_text()), text);
         // Nonsense in the file is ignored.
         assert_eq!(AppSettings::parse("piano_range=90-20\nmute_entry=x"), AppSettings::default());
+        let loud = AppSettings { master_volume: 120, metronome_volume: 0, ..Default::default() };
+        assert_eq!(AppSettings::parse(&loud.to_text()), loud);
+        assert_eq!(AppSettings::parse("master_volume=200"), AppSettings::default());
+    }
+
+    #[test]
+    fn mute_solo_and_dragging_reach_the_playback_levels() {
+        let mut backend = Backend::new();
+        let flute = ruscore_core::instruments::INSTRUMENTS.iter().find(|i| i.id == "flute").unwrap();
+        backend.add_instrument(flute, "Flute");
+        let ids: Vec<String> = backend.score().parts.iter().map(|p| p.id.clone()).collect();
+        let volumes = |b: &Backend| -> Vec<u8> {
+            b.mix_levels().parts.iter().map(|m| m.volume).collect()
+        };
+        assert_eq!(volumes(&backend), [100, 100]);
+        backend.toggle_mute(&ids[0]);
+        assert_eq!(volumes(&backend), [0, 100]);
+        backend.toggle_solo(&ids[0]);
+        assert_eq!(volumes(&backend), [0, 0], "mute wins over solo");
+        backend.toggle_mute(&ids[0]);
+        assert_eq!(volumes(&backend), [100, 0]);
+        backend.toggle_solo(&ids[0]);
+
+        // A drag is heard at once, and stored as one step when it ends.
+        for volume in [90, 70, 40] {
+            backend.preview_mix(1, StripMix { volume, pan: 64 });
+        }
+        assert_eq!(volumes(&backend), [100, 40]);
+        assert_eq!(part_mix(&backend.score().parts[1]).volume, 100);
+        backend.set_part_mix(1, StripMix { volume: 40, pan: 64 });
+        assert_eq!(part_mix(&backend.score().parts[1]).volume, 40);
+        backend.undo();
+        assert_eq!(volumes(&backend), [100, 100]);
+        assert_eq!(backend.score().parts.len(), 2, "one undo takes back one drag");
+
+        backend.toggle_solo(&ids[1]);
+        backend.new_score();
+        assert_eq!(volumes(&backend), [100], "a new score starts without solo");
     }
 }

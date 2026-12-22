@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <!-- The same mark for 24 px and below: heavier, with edges on the 16 px grid. -->
+  <rect width="256" height="256" rx="48" fill="#1a6dd4"/>
+  <g fill="#fff">
+    <path fill-rule="evenodd" d="M96 32H152C194 32 216 54 216 88C216 114 202 132 178 139L228 208H184L142 144H128V192H96ZM128 64V112H152C174 112 184 104 184 88C184 72 174 64 152 64Z"/>
+    <ellipse cx="80" cy="192" rx="49" ry="34" transform="rotate(-18 80 192)"/>
+  </g>
+</svg>

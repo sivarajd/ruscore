@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <!-- RuScore: a note whose flag makes the letter R. Blue is Theme::ACCENT. -->
+  <rect width="256" height="256" rx="56" fill="#1a6dd4"/>
+  <g fill="#fff">
+    <path fill-rule="evenodd" d="M101 40H147C188 40 209 61 209 91C209 116 194 133 169 140C179 164 194 189 219 210C192 218 171 210 158 189L134 144H126V188H101ZM126 63V121H145C170 121 182 110 182 91C182 74 170 63 145 63Z"/>
+    <ellipse cx="83.5" cy="196" rx="44" ry="30" transform="rotate(-22 83.5 196)"/>
+  </g>
+</svg>

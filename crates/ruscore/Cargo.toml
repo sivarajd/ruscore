@@ -10,3 +10,9 @@ path = "src/main.rs"
 [dependencies]
 eframe = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "system_fonts", "glow", "wayland", "x11", "web_screen_reader"] }
 ruscore-ui = { path = "../ruscore-ui" }
+
+[build-dependencies]
+winresource = "0.1"
+
+[dev-dependencies]
+resvg = "0.44"

@@ -42,6 +42,12 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
     Ok(Cli::Run(score))
 }
 
+/// The icon in the title bar and taskbar; `examples/app_icon.rs` draws it.
+fn app_icon() -> eframe::egui::IconData {
+    eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))
+        .expect("the bundled icon is a valid PNG")
+}
+
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let score = match parse_cli(&args) {
@@ -71,7 +77,8 @@ fn main() -> eframe::Result {
             .with_inner_size([1400.0, 860.0])
             .with_min_inner_size([960.0, 620.0])
             // The size above is what leaving full view goes back to.
-            .with_maximized(true),
+            .with_maximized(true)
+            .with_icon(app_icon()),
         ..Default::default()
     };
     eframe::run_native(
@@ -95,6 +102,12 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn the_bundled_icon_loads() {
+        let icon = app_icon();
+        assert_eq!((icon.width, icon.height), (256, 256));
     }
 
     #[test]

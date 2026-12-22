@@ -14,6 +14,21 @@ pub enum StartAction {
 
 const MAX_RECENT_SCORES: usize = 8;
 
+/// The app icon, drawn above the name.
+const LOGO_SVG: &[u8] = include_bytes!("../../../ruscore/assets/icon.svg");
+const LOGO_SIZE: f32 = 88.0;
+
+/// Draw the app icon `px` pixels wide.
+fn logo_image(px: u32) -> Option<egui::ColorImage> {
+    let tree = resvg::usvg::Tree::from_data(LOGO_SVG, &resvg::usvg::Options::default()).ok()?;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(px, px)?;
+    let scale = px as f32 / tree.size().width();
+    let transform = resvg::tiny_skia::Transform::from_scale(scale, scale);
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+    let size = [px as usize; 2];
+    Some(egui::ColorImage::from_rgba_premultiplied(size, pixmap.data()))
+}
+
 /// Path where RuScore stores the recent scores list.
 pub fn recent_scores_path() -> PathBuf {
     crate::backend::app_data_dir().join("recent_scores.txt")
@@ -59,6 +74,8 @@ pub fn record_recent_score(path: &Path) {
 pub struct StartPage {
     last_error: Option<String>,
     recent_scores: Vec<PathBuf>,
+    /// The app icon, redrawn when the display scale changes so it stays sharp.
+    logo: Option<egui::TextureHandle>,
 }
 
 impl StartPage {
@@ -66,6 +83,20 @@ impl StartPage {
         Self {
             last_error: None,
             recent_scores: load_recent_scores(),
+            logo: None,
+        }
+    }
+
+    fn show_logo(&mut self, ui: &mut egui::Ui) {
+        let px = (LOGO_SIZE * ui.ctx().pixels_per_point()).round() as u32;
+        if self.logo.as_ref().is_none_or(|t| t.size()[0] != px as usize) {
+            self.logo = logo_image(px)
+                .map(|image| ui.ctx().load_texture("logo", image, egui::TextureOptions::LINEAR));
+        }
+        if let Some(texture) = &self.logo {
+            let size = egui::Vec2::splat(LOGO_SIZE);
+            ui.add(egui::Image::new((texture.id(), size)).alt_text("RuScore icon"));
+            ui.add_space(12.0);
         }
     }
 
@@ -82,6 +113,7 @@ impl StartPage {
                 ui.add_space(24.0);
                 let render_left = |this: &mut Self, ui: &mut egui::Ui, action: &mut StartAction| {
                     ui.vertical_centered(|ui| {
+                        this.show_logo(ui);
                         ui.heading(egui::RichText::new("RuScore").size(38.0).strong());
                         ui.add_space(6.0);
                         ui.label(
@@ -351,5 +383,17 @@ impl StartPage {
 impl Default for StartPage {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_logo_draws_at_the_size_asked_for() {
+        let image = logo_image(132).expect("the bundled icon is a valid SVG");
+        assert_eq!(image.size, [132, 132]);
+        assert_eq!(image[(66, 4)], Theme::ACCENT);
     }
 }

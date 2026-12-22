@@ -196,7 +196,7 @@ impl<'a> Toolbar<'a> {
                 }
                 if ui
                     .button(format!("{:.0}%", self.zoom * 100.0))
-                    .on_hover_text("Reset zoom to 100% (Ctrl+0)")
+                    .on_hover_text("Fit the page width, up to 100% (Ctrl+0)")
                     .clicked()
                 {
                     actions.zoom_reset = true;

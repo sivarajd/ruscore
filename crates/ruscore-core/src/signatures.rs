@@ -244,16 +244,29 @@ impl AppScore {
         measure: usize,
         clef: Clef,
     ) -> Result<ChangeHint, Error> {
-        staff_at(self.score(), part, staff).ok_or(Error::StaffNotFound(staff))?;
+        self.set_clefs_from(&[(part, staff, measure)], clef)
+    }
+
+    /// The same for several staves, given as part, staff and measure, in one undo step.
+    pub fn set_clefs_from(
+        &mut self,
+        places: &[(usize, usize, usize)],
+        clef: Clef,
+    ) -> Result<ChangeHint, Error> {
+        for &(part, staff, _) in places {
+            staff_at(self.score(), part, staff).ok_or(Error::StaffNotFound(staff))?;
+        }
         self.edit_score("Set Clef", |score| {
-            let staff = &mut score.parts[part].staves[staff];
-            let from = if tab::is_tab_staff(staff) {
-                tab::to_notation(staff);
-                0
-            } else {
-                measure
-            };
-            put_clef(staff, from, clef);
+            for &(part, staff, measure) in places {
+                let staff = &mut score.parts[part].staves[staff];
+                let from = if tab::is_tab_staff(staff) {
+                    tab::to_notation(staff);
+                    0
+                } else {
+                    measure
+                };
+                put_clef(staff, from, clef.clone());
+            }
             Ok(())
         })
     }

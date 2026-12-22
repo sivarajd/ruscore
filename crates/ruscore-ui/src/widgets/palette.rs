@@ -3,7 +3,7 @@ use crate::icons::{icon_button, icon_text_button, Icon};
 use crate::{Backend, Theme};
 use super::palette_catalog::{Action, Art, Item, Section, Target, SECTIONS};
 use super::sidebar::{fit_glyph, grid_cell, key_letter, section, stacked_numerals, TIME_SIZE};
-use ruscore_core::{tempo_in_force, Duration, NoteAddr, Step};
+use ruscore_core::{tempo_in_force, Duration, Step};
 
 /// Actions triggered from the MuseScore-style Note Input toolbar.
 #[derive(Default)]
@@ -376,10 +376,7 @@ impl Palette {
         &mut self,
         ui: &mut egui::Ui,
         backend: &mut Backend,
-        selected: &[NoteAddr],
-        heads: Vec<(NoteAddr, Option<Vec<usize>>)>,
-        at: NoteAddr,
-        bar: usize,
+        mut target: Target,
     ) {
         ui.horizontal(|ui| {
             ui.heading("Palettes");
@@ -389,7 +386,6 @@ impl Palette {
         });
         ui.add_space(4.0);
 
-        let mut target = Target { notes: selected, heads, at, bar, text: String::new() };
         egui::ScrollArea::vertical().show(ui, |ui| {
             for palette in SECTIONS {
                 if is_hidden(&backend.settings().hidden_palettes, palette.title) {
@@ -397,7 +393,7 @@ impl Palette {
                 }
                 section(ui, palette.title, palette.title, palette.open, |ui| {
                     match palette.title {
-                        "Tempo" => tempo_field(ui, backend, bar),
+                        "Tempo" => tempo_field(ui, backend, target.bar),
                         "Text" => {
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.text_entry)
@@ -405,6 +401,15 @@ impl Palette {
                                     .desired_width(f32::INFINITY),
                             );
                             ui.add_space(4.0);
+                        }
+                        // Several staves have to be picked, which nothing else here asks for.
+                        "Brackets" => {
+                            let bracket = palette.items.first().map(|i| &i.action);
+                            if let Some(why) = bracket.and_then(|a| a.blocked(backend.score(), &target)) {
+                                let muted = Theme::muted_text(ui.visuals());
+                                ui.label(egui::RichText::new(why).size(12.0).color(muted));
+                                ui.add_space(4.0);
+                            }
                         }
                         _ => {}
                     }
@@ -592,7 +597,7 @@ fn item_grid(ui: &mut egui::Ui, backend: &mut Backend, palette: &Section, target
         ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
         for item in palette.items.iter().filter(|i| more || i.common) {
             let size = cell_size(ui, item);
-            let blocked = item.action.blocked(target);
+            let blocked = item.action.blocked(backend.score(), target);
             let tip = match blocked {
                 Some(why) => format!("{}\n{why}", item.tip),
                 None => item.tip.to_string(),

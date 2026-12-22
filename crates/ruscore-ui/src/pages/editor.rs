@@ -4,9 +4,11 @@ use crate::widgets::score_view::ZOOM_STEP;
 use crate::widgets::inspector::Inspector;
 use crate::widgets::mixer::mixer_panel;
 use crate::widgets::palette::{Palette, PanelToggles};
+use crate::widgets::palette_catalog::Target;
 use crate::widgets::score_view::ScoreView;
 use crate::widgets::toolbar::Toolbar;
 use crate::{Backend, Theme};
+use ruscore_core::brackets::{bracket_on, bracket_span};
 use ruscore_core::percussion::{
     drum_shortcut, is_kit_part, kit_note, kit_piece_for_letter, nearest_kit_piece,
 };
@@ -303,7 +305,11 @@ impl EditorPage {
                     }
                     let place = self.note_ids(backend);
                     let bars = backend.score().measure_count();
-                    self.palette.palettes_panel(ui, backend, &selected, heads, at, bar);
+                    let signs = self.score_view.selected_signatures();
+                    let (notes, text) = (selected.as_slice(), String::new());
+                    let picked = self.score_view.selected_bracket();
+                    let target = Target { notes, signs, picked, heads, at, bar, text };
+                    self.palette.palettes_panel(ui, backend, target);
                     if backend.score().measure_count() != bars {
                         self.follow_notes(backend, &place);
                     }
@@ -494,6 +500,10 @@ impl EditorPage {
                 } else {
                     self.place_note_at_click(click.svg_pos, target, backend);
                 }
+            } else if click.modifiers.shift
+                && self.extend_clefs(backend, click.signature.map_or((target.part, target.staff), |s| (s.part, s.staff)))
+            {
+                self.entry_cursor = target;
             } else if click.modifiers.shift {
                 if let Some(anchor) = self.score_view.selection_anchor.clone() {
                     self.select_range(backend, &anchor, &target);
@@ -506,6 +516,9 @@ impl EditorPage {
                     self.score_view
                         .toggle_pitch_in_selection(hit.clone(), click.pitch_index);
                     self.entry_cursor = hit;
+                } else if let Some(sign) = click.signature {
+                    self.score_view.toggle_signature(sign);
+                    self.tell_about_clefs(backend);
                 }
             } else if let Some(hit) = click.hit {
                 self.score_view
@@ -526,6 +539,13 @@ impl EditorPage {
                     format!("{name} from bar {bar}: pick another in the palette{remove}"),
                     false,
                 );
+            } else if let Some(span) = click.bracket {
+                self.score_view.select_bracket(span);
+                let told = match bracket_span(backend.score(), &span.ends()) {
+                    Ok(_) => "Bracket: pick another in the palette, or press Delete to remove it",
+                    Err(why) => why,
+                };
+                backend.set_status(told, false);
             } else {
                 self.score_view.clear_selection();
                 self.entry_cursor = target;
@@ -1149,19 +1169,36 @@ impl EditorPage {
             }
         }
         self.entry_cursor = found.pop().flatten().unwrap_or_else(default_addr);
-        let sign = self.score_view.selected_signature();
+        let signs = self.score_view.selected_signatures().to_vec();
         let items: Vec<NoteAddr> = found.into_iter().flatten().collect();
-        match (items.first().cloned(), sign) {
-            (_, Some(sign)) => self.score_view.select_signature(sign),
-            (Some(first), None) => self.score_view.set_multi_selection(items, Some(first)),
-            (None, None) => self.score_view.clear_selection(),
+        match items.first().cloned() {
+            _ if !signs.is_empty() => self.score_view.select_signatures(signs),
+            Some(first) => self.score_view.set_multi_selection(items, Some(first)),
+            None => self.score_view.clear_selection(),
         }
     }
 
     pub(crate) fn delete_selected(&mut self, backend: &mut Backend) {
-        if let Some(sign) = self.score_view.selected_signature() {
-            if backend.remove_signature(sign) {
+        if let Some(span) = self.score_view.selected_bracket() {
+            let removed = match bracket_span(backend.score(), &span.ends()) {
+                Ok(span) => bracket_on(backend.score(), span)
+                    .is_none_or(|symbol| backend.edit("Bracket removed", |app| app.toggle_bracket(span, symbol))),
+                Err(why) => {
+                    backend.set_status(why, false);
+                    false
+                }
+            };
+            if removed {
                 self.score_view.clear_selection();
+            }
+            return;
+        }
+        let signs = self.score_view.selected_signatures().to_vec();
+        if !signs.is_empty() {
+            let mut left = signs.clone();
+            left.retain(|sign| !backend.remove_signature(*sign));
+            if left.len() < signs.len() {
+                self.score_view.select_signatures(left);
             }
             return;
         }
@@ -1230,7 +1267,8 @@ impl EditorPage {
     /// - Single / caret in Note Input mode: deletes the slot immediately before `entry_cursor`.
     /// - Single in Normal mode: deletes the slot immediately before `selected` (crossing bars).
     fn backspace_note(&mut self, backend: &mut Backend) {
-        let sign = self.score_view.selected_signature().is_some();
+        let view = &self.score_view;
+        let sign = view.selected_signature().is_some() || view.selected_bracket().is_some();
         if sign || self.score_view.selected_items.len() > 1 {
             self.delete_selected(backend);
             return;
@@ -1311,10 +1349,50 @@ impl EditorPage {
         }
     }
 
+    /// Reach the selected clefs to a staff, given as part and staff.
+    fn extend_clefs(&mut self, backend: &mut Backend, (part, staff): (usize, usize)) -> bool {
+        let done = self.score_view.extend_clefs(backend.score(), part, staff);
+        if done {
+            self.tell_about_clefs(backend);
+        }
+        done
+    }
+
+    fn tell_about_clefs(&self, backend: &mut Backend) {
+        let count = self.score_view.selected_signatures().len();
+        if count > 1 {
+            backend.set_status(format!("{count} clefs selected: pick a bracket or a clef in the palette"), false);
+        }
+    }
+
     /// Select a continuous range of notes/rests between `anchor` and `target` in score order,
+    /// or the same beats of every staff between theirs,
     /// respecting the active `SelectionFilter`.
     fn select_range(&mut self, backend: &Backend, anchor: &NoteAddr, target: &NoteAddr) {
         let all = collect_all_note_addrs(backend.score());
+        let (from, to) = ((anchor.part, anchor.staff), (target.part, target.staff));
+        if from != to {
+            // The same stretch of time on every staff in between.
+            let app = backend.app();
+            let start = |a: &NoteAddr| {
+                let before = (0..a.note).filter_map(|note| app.note_at(&NoteAddr { note, ..a.clone() }));
+                (a.measure, before.map(Note::beats).sum::<f64>())
+            };
+            let (a, b) = (start(anchor), start(target));
+            let (first, last) = if a <= b { (a, b) } else { (b, a) };
+            let staves = from.min(to)..=from.max(to);
+            let inside = |n: &NoteAddr| {
+                let at = start(n);
+                staves.contains(&(n.part, n.staff))
+                    && (at.0, at.1 + 1e-6) >= first
+                    && at <= (last.0, last.1 + 1e-6)
+            };
+            let range: Vec<_> = all.into_iter().filter(inside).collect();
+            let range = self.passing(backend, &range);
+            self.score_view.selection_anchor = Some(anchor.clone());
+            self.score_view.set_multi_selection(range, Some(target.clone()));
+            return;
+        }
         let Some(ia) = all.iter().position(|a| a == anchor) else {
             self.score_view.set_single_selection(Some(target.clone()));
             return;
@@ -2586,6 +2664,58 @@ mod tests {
     }
 
     #[test]
+    fn a_selected_bracket_is_deleted_and_comes_back() {
+        use ruscore_core::brackets::BracketSpan;
+        use ruscore_core::PartGroupSymbol::Bracket;
+        let mut score = ruscore_core::Score::new("T", 120, 4, 4, 0, 1);
+        let part = score.parts[0].clone();
+        score.parts.push(part);
+        let span = BracketSpan::Parts { first: 0, last: 1 };
+        let mut backend = Backend::new();
+        backend.edit("load", |app| {
+            app.engine_mut().replace_score(score);
+            app.toggle_bracket(span, Bracket)
+        });
+        let mut editor = EditorPage::new();
+        editor.score_view.select_bracket(span);
+        editor.backspace_note(&mut backend);
+        assert_eq!(bracket_on(backend.score(), span), None);
+        assert!(editor.score_view.selected_bracket().is_none());
+        backend.undo();
+        assert_eq!(bracket_on(backend.score(), span), Some(Bracket));
+    }
+
+    #[test]
+    fn a_range_over_several_staves_keeps_to_the_same_beats() {
+        let mut score = ruscore_core::Score::new("T", 120, 4, 4, 0, 3);
+        for m in &mut score.parts[0].staves[0].measures {
+            m.voices[0] =
+                (0..4).map(|_| Note::new(Pitch::new(Step::C, 4), Duration::Quarter)).collect();
+        }
+        for beats in [Duration::Half, Duration::Eighth] {
+            let mut part = score.parts[0].clone();
+            let count = if beats == Duration::Half { 2 } else { 8 };
+            for m in &mut part.staves[0].measures {
+                m.voices[0] =
+                    (0..count).map(|_| Note::new(Pitch::new(Step::C, 4), beats.clone())).collect();
+            }
+            score.parts.push(part);
+        }
+        let mut backend = Backend::new();
+        backend.edit("load", |app| {
+            app.engine_mut().replace_score(score);
+            app.set_key_from(0, 0)
+        });
+        let mut editor = EditorPage::new();
+        let at = |part, measure, note| NoteAddr { part, staff: 0, measure, voice: 0, note };
+        // Beats 3 and 4 of bar 2, picked from the bottom up.
+        editor.select_range(&backend, &at(2, 1, 4), &at(0, 1, 3));
+        let mut expected = vec![at(0, 1, 2), at(0, 1, 3), at(1, 1, 1)];
+        expected.extend([at(2, 1, 4), at(2, 1, 5), at(2, 1, 6)]);
+        assert_eq!(editor.score_view.selected_items, expected);
+    }
+
+    #[test]
     fn a_focused_button_keeps_only_the_keys_that_work_it() {
         let mut backend = Backend::new();
         let mut editor = EditorPage::new();
@@ -2914,7 +3044,7 @@ mod tests {
 
     #[test]
     fn a_selected_signature_can_be_changed_and_deleted() {
-        use crate::widgets::palette_catalog::{Action, Target};
+        use crate::widgets::palette_catalog::Action;
         use ruscore_core::{key_in_force, SignatureAddr};
         let mut backend = Backend::new();
         let mut editor = EditorPage::new();
@@ -2923,6 +3053,8 @@ mod tests {
         editor.score_view.select_signature(sign);
         let target = Target {
             notes: &[],
+            signs: &[],
+            picked: None,
             heads: Vec::new(),
             at: NoteAddr { part: 0, staff: 0, measure: 2, voice: 0, note: 0 },
             bar: 2,

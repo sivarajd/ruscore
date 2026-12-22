@@ -355,6 +355,36 @@ pub fn only_systems(svg: &str, keep: Range<usize>) -> String {
     out
 }
 
+/// The page with `extra` added to its left side.
+pub(crate) fn wider_left(svg: &str, extra: f32) -> String {
+    let Some(start) = svg.find("<svg") else {
+        return svg.to_string();
+    };
+    let (Some(open), Some(end)) = (svg[start..].find('>').map(|i| start + i), svg.rfind("</svg>"))
+    else {
+        return svg.to_string();
+    };
+    let tag = &svg[start..open];
+    let (Some(width), Some(view)) = (attr(&tag[1..], "width"), attr(&tag[1..], "viewBox")) else {
+        return svg.to_string();
+    };
+    let mut sides = view.split_whitespace();
+    let (Some(x), Some(y), Some(_), Some(height)) =
+        (sides.next(), sides.next(), sides.next(), sides.next())
+    else {
+        return svg.to_string();
+    };
+    let Ok(old) = width.parse::<f32>() else {
+        return svg.to_string();
+    };
+    let wide = format!("{:.2}", old + extra);
+    let tag = tag
+        .replacen(&format!(" width=\"{width}\""), &format!(" width=\"{wide}\""), 1)
+        .replacen(view, &format!("{x} {y} {wide} {height}"), 1);
+    let (before, body, after) = (&svg[..start], &svg[open + 1..end], &svg[end..]);
+    format!(r#"{before}{tag}><g transform="translate({extra:.2} 0)">{body}</g>{after}"#)
+}
+
 /// The page with `extra` added to its height.
 fn taller(svg: &str, extra: f32) -> String {
     let (Some(start), Some(end)) = (svg.find("<svg"), svg.find("viewBox")) else {

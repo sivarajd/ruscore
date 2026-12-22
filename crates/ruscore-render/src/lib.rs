@@ -1,3 +1,4 @@
+mod connectors;
 mod rows;
 mod signatures;
 mod svg;
@@ -6,6 +7,7 @@ mod texts;
 mod voices;
 
 pub use acorde_render_svg::*;
+pub use connectors::{bracket_bounds, BracketBounds};
 pub use rows::{only_systems, systems, System};
 pub use signatures::{signature_bounds, SignatureBounds};
 
@@ -18,6 +20,13 @@ pub const DEFAULT_SMUFL_FONT: &str = "Leland";
 /// Extra left clearance (in staff spaces) applied to SMuFL clefs, key signatures,
 /// and time signatures so Leland's wider glyphs have clean breathing room before the first note.
 const SMUFL_CLEF_SHIFT_SPACES: f32 = 2.0;
+
+/// White between the left end of a staff and its clef, in staff spaces, as MuseScore leaves it.
+/// The page grows by this much on the left.
+const CLEF_GAP_SPACES: f32 = 0.75;
+
+/// White between the edge of the page and the outermost bracket, in staff spaces.
+const CONNECTOR_MARGIN: f32 = 0.15;
 
 /// Default MuseScore-proportioned SVG rendering options.
 pub fn default_sheet_options() -> SvgRenderOptions {
@@ -85,25 +94,30 @@ pub fn render_page(
     config: &SvgRenderConfig,
 ) -> Result<(String, RenderMetadata), RenderError> {
     let score = &*voices::align(score, layout, config);
-    let (svg, shifts) = engrave(score, layout, config)?;
+    let (svg, shifts, added) = engrave(score, layout, config)?;
     let mut metadata = acorde_render_svg::render_svg_metadata_with_config(score, layout, config)?;
     let rows = rows::Rows::read(&svg);
     let shift = |measure| rows.of_measure(measure).and_then(|r| shifts.get(r)).copied().unwrap_or(0.0);
     for bound in &mut metadata.address_bounds {
+        bound.x += added;
         bound.y += shift(bound.measure);
     }
+    metadata.width += added;
     metadata.height += shifts.last().copied().unwrap_or(0.0);
     Ok((svg, metadata))
 }
 
-/// The finished page and how far down each of its systems was moved to make room for marks.
+/// The finished page, how far down each of its systems was moved to make room for marks, and how
+/// much wider than the renderer's own page it is, all of it on the left.
 fn engrave(
     score: &Score,
     layout: &LayoutResult,
     config: &SvgRenderConfig,
-) -> Result<(String, Vec<f32>), RenderError> {
+) -> Result<(String, Vec<f32>, f32), RenderError> {
     let svg = acorde_render_svg::render_svg_with_layout_config(score, layout, config)?;
     let space = config.options().staff_size;
+    // A line joining staves is named like the lines of a staff, which every step looks for.
+    let svg = svg.replace("<path class=\"acorde-staff-line\"", "<path class=\"acorde-staff-rule\"");
     let svg = enlarge_metronome_marks(&svg);
     let svg = tab::engrave_tablature(&svg, score, space);
     let svg = texts::lower_lyrics(&svg, space);
@@ -111,10 +125,12 @@ fn engrave(
     let (svg, shifts) = rows::spread(&svg, space);
     if matches!(config.glyph_source(), SvgGlyphSource::Smufl { .. }) {
         let svg = join_clef_octaves(&svg);
-        let shifted = shift_smufl_clefs_left(&svg, config.options().staff_size);
-        Ok((apply_unicode_text_fonts(&shifted), shifts))
+        let (shifted, outside) = shift_smufl_clefs_left(&svg, space);
+        let added = CLEF_GAP_SPACES * space + outside;
+        let shifted = rows::wider_left(&shifted, added);
+        Ok((apply_unicode_text_fonts(&shifted), shifts, added))
     } else {
-        Ok((apply_unicode_text_fonts(&svg), shifts))
+        Ok((apply_unicode_text_fonts(&svg), shifts, 0.0))
     }
 }
 
@@ -212,41 +228,37 @@ fn join_clef_octaves(svg: &str) -> String {
 
 /// Shift SMuFL clefs, staff left endpoints, opening barlines, and system measure numbers
 /// slightly left to compensate for Leland's wider engraved clef without moving any notes
-/// or `RenderMetadata::address_bounds`.
-fn shift_smufl_clefs_left(svg: &str, staff_size: f32) -> String {
+/// or `RenderMetadata::address_bounds`. The staff goes [`CLEF_GAP_SPACES`] further than the clef,
+/// which [`rows::wider_left`] makes room for.
+fn shift_smufl_clefs_left(svg: &str, staff_size: f32) -> (String, f32) {
     let desired = SMUFL_CLEF_SHIFT_SPACES * staff_size;
 
     // Discover the leftmost staff-line x1 so we never shift past the SVG edge.
     let Some(base_x1) = find_attr_after(svg, "class=\"acorde-staff-line\"", "x1=\"")
         .and_then(|s| s.parse::<f32>().ok())
     else {
-        return svg.to_string();
+        return (svg.to_string(), 0.0);
     };
     // Leave extra room on the left when a grand-staff brace/bracket is present so it never clips.
-    let has_connector = svg.contains("acorde-staff-brace")
-        || svg.contains("acorde-part-brace")
-        || svg.contains("acorde-staff-bracket")
-        || svg.contains("acorde-part-bracket");
+    let has_connector = connectors::CLASSES.iter().any(|class| svg.contains(class));
     let min_left = if has_connector {
         (1.9 * staff_size).max(16.0)
     } else {
         4.0
     };
     let shift = desired.min((base_x1 - min_left).max(0.0));
-    if shift <= 0.1 {
-        return svg.to_string();
-    }
+    let staff_shift = shift + CLEF_GAP_SPACES * staff_size;
 
     let mut out = svg.to_string();
-    out = shift_attr_for_marker(&out, "class=\"acorde-staff-line\"", "x1=\"", -shift, Some(base_x1));
+    out = shift_attr_for_marker(&out, "class=\"acorde-staff-line\"", "x1=\"", -staff_shift, Some(base_x1));
     out = shift_attr_for_marker(&out, "class=\"acorde-clef ", "x=\"", -shift, Some(base_x1));
     out = out.replace(
         "<g class=\"acorde-clef acorde-clef-tab\">",
         &format!("<g transform=\"translate(-{shift:.2}, 0)\" class=\"acorde-clef acorde-clef-tab\">"),
     );
-    out = shift_attr_for_marker(&out, "class=\"acorde-measure-number\"", "x=\"", -shift, Some(base_x1));
-    out = shift_vertical_opening_barlines(&out, base_x1, -shift);
-    out = replace_and_shift_group_connectors(&out, base_x1 - shift, shift, staff_size);
+    out = shift_attr_for_marker(&out, "class=\"acorde-measure-number\"", "x=\"", -staff_shift, Some(base_x1));
+    out = shift_vertical_opening_barlines(&out, base_x1, -staff_shift);
+    let (mut out, left) = connectors::place(&out, base_x1, staff_shift, staff_size);
 
     // Also shift opening key/time signatures left (by 60% of `shift`) so the first note
     // gets extra breathing room after the time signature without crowding the clef.
@@ -254,7 +266,9 @@ fn shift_smufl_clefs_left(svg: &str, staff_size: f32) -> String {
     if sig_shift > 0.1 {
         out = shift_header_signatures(&out, sig_shift);
     }
-    out
+    // The page grows by the gap before the clefs, and by what the brackets need beyond it.
+    let outside = (CONNECTOR_MARGIN * staff_size - (left + CLEF_GAP_SPACES * staff_size)).max(0.0);
+    (out, outside)
 }
 
 /// Shift the key and time signatures that open each system. Changes within a line stay put:
@@ -349,83 +363,6 @@ fn shift_vertical_opening_barlines(svg: &str, base_x: f32, delta: f32) -> String
     }
     out.push_str(&svg[pos..]);
     out
-}
-
-/// Replace `acorde-*-brace` stroked fallback paths with Leland's engraved SMuFL brace (`U+E000`)
-/// positioned cleanly to the left of the shifted opening barline, and shift bracket/square/line
-/// connectors left by the same offset.
-fn replace_and_shift_group_connectors(
-    svg: &str,
-    barline_x: f32,
-    shift: f32,
-    staff_size: f32,
-) -> String {
-    let mut out = String::with_capacity(svg.len());
-    let mut pos = 0;
-
-    while let Some(rel) = svg[pos..].find("<path ") {
-        let start = pos + rel;
-        let Some(rel_end) = svg[start..].find("/>") else {
-            break;
-        };
-        let end = start + rel_end + 2;
-        let tag = &svg[start..end];
-
-        let is_brace = tag.contains("class=\"acorde-staff-brace\"")
-            || tag.contains("class=\"acorde-part-brace\"");
-        let is_other_connector = tag.contains("class=\"acorde-staff-bracket\"")
-            || tag.contains("class=\"acorde-part-bracket\"")
-            || tag.contains("class=\"acorde-staff-square\"")
-            || tag.contains("class=\"acorde-part-square\"")
-            || tag.contains("class=\"acorde-staff-line\"")
-            || tag.contains("class=\"acorde-part-line\"");
-
-        if is_brace {
-            let class = if tag.contains("acorde-part-brace") {
-                "acorde-part-brace"
-            } else {
-                "acorde-staff-brace"
-            };
-            if let Some((top, bottom)) = find_attr_after(tag, "<path ", "d=\"")
-                .and_then(parse_brace_top_bottom)
-            {
-                let h = (bottom - top).max(staff_size * 4.0);
-                let brace_right_x = barline_x - 0.35 * staff_size;
-                out.push_str(&svg[pos..start]);
-                out.push_str(&format!(
-                    r#"<text class="{class}" x="{brace_right_x:.2}" y="{bottom:.2}" text-anchor="end" font-family="{DEFAULT_SMUFL_FONT}" font-size="{h:.2}" fill="black">&#xE000;</text>"#
-                ));
-                pos = end;
-                continue;
-            }
-        } else if is_other_connector && !tag.contains("acorde-staff-line") {
-            out.push_str(&svg[pos..start]);
-            out.push_str(&format!(r#"<g transform="translate(-{shift:.2}, 0)">{tag}</g>"#));
-            pos = end;
-            continue;
-        }
-
-        out.push_str(&svg[pos..end]);
-        pos = end;
-    }
-    out.push_str(&svg[pos..]);
-    out
-}
-
-/// Extract `(top_y, bottom_y)` from `d="M x,top C ... x,bottom"`.
-fn parse_brace_top_bottom(d: &str) -> Option<(f32, f32)> {
-    let after_m = d.trim().strip_prefix('M')?.trim();
-    let first_pair = after_m.split_whitespace().next()?;
-    let (_, top_str) = first_pair.split_once(',')?;
-    let last_pair = d.split_whitespace().last()?;
-    let (_, bot_str) = last_pair.split_once(',')?;
-    let top = top_str.parse::<f32>().ok()?;
-    let bottom = bot_str.parse::<f32>().ok()?;
-    if bottom > top {
-        Some((top, bottom))
-    } else {
-        None
-    }
 }
 
 /// Return a script-appropriate `font-family` list for `<text>` elements containing Indic scripts.
@@ -703,6 +640,11 @@ mod tests {
             adj_time_x - adj_clef_x > 38.0,
             "expected comfortable gap between clef and time signature"
         );
+        let staff_x: f32 = find_attr_after(&adjusted, "class=\"acorde-staff-line\"", "x1=\"")
+            .and_then(|s| s.parse().ok())
+            .unwrap();
+        let gap = CLEF_GAP_SPACES * config.options().staff_size;
+        assert!((adj_clef_x - staff_x - gap).abs() < 0.1, "{staff_x} to {adj_clef_x}");
         assert!(
             adjusted.contains("transform=\"translate(-")
                 && adjusted.contains("class=\"acorde-time-sig\""),

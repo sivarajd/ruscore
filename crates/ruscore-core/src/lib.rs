@@ -1,6 +1,7 @@
 pub use acorde_core::*;
 
 mod commands;
+pub mod brackets;
 pub mod editing;
 pub mod instruments;
 pub mod marks;

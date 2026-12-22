@@ -9,7 +9,7 @@ use ruscore_core::tab::{
 };
 use ruscore_core::{
     AddMeasureCmd, AppScore, Articulation, Clef, Command, DeleteMeasureCmd,
-    DeleteStaffCmd, Duration, Dynamic, NoteAddr, PlaybackEvent, Score,     SetPartNameCmd, SetTransposeCmd,
+    Duration, Dynamic, NoteAddr, PlaybackEvent, Score,     SetPartNameCmd, SetTransposeCmd,
     SignatureAddr, SignatureKind, TimeSignature, TimeSymbol, WrittenTempo,
 };
 use ruscore_io::{load_app_score, save_app_score};
@@ -1911,10 +1911,7 @@ impl Backend {
     }
 
     pub fn delete_staff(&mut self, part_index: usize, staff_index: usize) -> bool {
-        self.apply_command(Command::DeleteStaff(DeleteStaffCmd {
-            part_index,
-            staff_index,
-        }))
+        self.edit("Staff deleted", |app| app.delete_staff(part_index, staff_index))
     }
 
     pub fn add_measure(&mut self, after_index: usize) -> bool {
@@ -1931,9 +1928,13 @@ impl Backend {
     }
 
     /// Set the clef of a staff from bar `measure` to its next clef change.
-    pub fn set_clef(&mut self, part: usize, staff: usize, measure: usize, clef: Clef) -> bool {
-        let what = format!("Clef changed from bar {}", measure + 1);
-        self.edit(&what, |app| app.set_clef_from(part, staff, measure, clef))
+    /// Set the clef from each of `places` (part, staff, measure) on.
+    pub fn set_clefs(&mut self, places: &[(usize, usize, usize)], clef: Clef) -> bool {
+        let what = match places {
+            [(.., measure)] => format!("Clef changed from bar {}", measure + 1),
+            _ => format!("Clef changed on {} staves", places.len()),
+        };
+        self.edit(&what, |app| app.set_clefs_from(places, clef))
     }
 
     /// Show a staff as tablature, in the usual tuning of its instrument.

@@ -6,10 +6,12 @@
 use crate::pages::editor::next_slot_addr;
 use crate::Backend;
 use egui::{pos2, vec2, Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke};
+use ruscore_core::brackets::{bracket_on, bracket_span, BracketSpan};
 use ruscore_core::tab::is_tab_staff;
 use ruscore_core::{
     clef_in_force, key_in_force, parse_chord_symbol, tempo_in_force, time_in_force, Articulation, Barline, BeamState, Clef, Dynamic, HairpinKind, LineMark,
-    Measure, NoteAddr, NoteHead, OttavaKind, PartGroupSymbol, Score, Staff, TextStyle,
+    Measure, NoteAddr, NoteHead, OttavaKind, PartGroupSymbol, Score, SignatureAddr, Staff,
+    TextStyle,
     TimeSignature, TimeSymbol, WrittenTempo,
 };
 
@@ -407,8 +409,8 @@ pub static SECTIONS: &[Section] = &[
         title: "Brackets",
         open: false,
         items: &[
-            item(Glyph("\u{E002}"), "Bracket the selected instruments", A::Bracket(PartGroupSymbol::Bracket)),
-            item(Glyph("\u{E000}"), "Brace the selected instruments", A::Bracket(PartGroupSymbol::Brace)),
+            item(Paint(thick_bracket), "Bracket the selected staves", A::Bracket(PartGroupSymbol::Bracket)),
+            item(Paint(brace), "Brace the selected staves", A::Bracket(PartGroupSymbol::Brace)),
             extra(Paint(square_bracket), "Square bracket", A::Bracket(PartGroupSymbol::Square)),
             extra(Paint(line_bracket), "Line", A::Bracket(PartGroupSymbol::Line)),
         ],
@@ -430,6 +432,10 @@ pub struct Target<'a> {
     pub notes: &'a [NoteAddr],
     /// The same notes, with the chord heads picked out where only some are selected.
     pub heads: Vec<(NoteAddr, Option<Vec<usize>>)>,
+    /// Selected clefs or signatures; there are none when notes are selected.
+    pub signs: &'a [SignatureAddr],
+    /// The bracket selected on the page.
+    pub picked: Option<BracketSpan>,
     /// First selected note, or the entry cursor when nothing is selected.
     pub at: NoteAddr,
     /// Bar where clefs, signatures and tempo change: that of the selected signature or note,
@@ -448,10 +454,23 @@ impl Target<'_> {
         self.staff(score)?.measures.get(self.at.measure)
     }
 
-    /// First and last selected instrument.
-    fn parts(&self) -> Option<(usize, usize)> {
-        let parts = self.notes.iter().map(|a| a.part);
-        Some((parts.clone().min()?, parts.max()?))
+    /// The staves a bracket would join, or why there is none to set.
+    fn bracket(&self, score: &Score) -> Result<BracketSpan, &'static str> {
+        if let Some(span) = self.picked {
+            return bracket_span(score, &span.ends());
+        }
+        let signs = self.signs.iter().map(|s| (s.part, s.staff));
+        let staves: Vec<_> = self.notes.iter().map(|a| (a.part, a.staff)).chain(signs).collect();
+        bracket_span(score, &staves)
+    }
+
+    /// Part, staff and bar of every clef to change.
+    fn clefs(&self) -> Vec<(usize, usize, usize)> {
+        if self.signs.len() > 1 {
+            self.signs.iter().map(|s| (s.part, s.staff, s.measure)).collect()
+        } else {
+            vec![(self.at.part, self.at.staff, self.bar)]
+        }
     }
 
     /// First and last selected note of every voice; a lone note reaches to the next one.
@@ -487,15 +506,14 @@ fn barline_side(barline: &Barline) -> &'static str {
 
 impl Action {
     /// Why the item cannot be used right now, if it cannot.
-    pub fn blocked(&self, target: &Target) -> Option<&'static str> {
-        let spans_parts = target.parts().is_some_and(|(a, b)| a != b);
+    pub fn blocked(&self, score: &Score, target: &Target) -> Option<&'static str> {
         match self {
             Self::Clef(_) | Self::Tablature | Self::Time(..) | Self::TimeSymbol(_) | Self::Key(_) | Self::Tempo(_) | Self::Barline(_)
             | Self::Break(_) | Self::Volta(_) | Self::Jump(_) | Self::Phrase(..) => None,
             Self::Typed(Typed::Rehearsal) => None,
             Self::Typed(_) if target.text.trim().is_empty() => Some("Type the text first"),
             Self::Typed(Typed::Staff | Typed::Expression) => None,
-            Self::Bracket(_) if !spans_parts => Some("Select notes in two or more instruments"),
+            Self::Bracket(_) => target.bracket(score).err(),
             _ if target.notes.is_empty() => Some("Select a note first"),
             _ => None,
         }
@@ -507,9 +525,10 @@ impl Action {
         let app = backend.app();
         let bar = target.measure(score);
         match self {
-            Self::Clef(clef) => target
-                .staff(score)
-                .is_some_and(|s| !is_tab_staff(s) && clef_in_force(s, target.bar) == *clef),
+            Self::Clef(clef) => target.clefs().into_iter().all(|(part, staff, bar)| {
+                let staff = score.parts.get(part).and_then(|p| p.staves.get(staff));
+                staff.is_some_and(|s| !is_tab_staff(s) && clef_in_force(s, bar) == *clef)
+            }),
             Self::Tablature => target.staff(score).is_some_and(is_tab_staff),
             Self::Key(fifths) => {
                 key_in_force(score, target.at.part, target.at.staff, target.bar) == *fifths
@@ -538,11 +557,9 @@ impl Action {
             }),
             Self::Volta(number) => bar.is_some_and(|m| m.volta.as_ref().is_some_and(|v| v.number == *number)),
             Self::Jump(mark) => bar.is_some_and(|m| m.navigation.as_deref() == Some(*mark)),
-            Self::Bracket(symbol) => target.parts().is_some_and(|(first, last)| {
-                score.part_groups.iter().any(|g| {
-                    g.first_part == first && g.last_part == last && g.symbol == *symbol
-                })
-            }),
+            Self::Bracket(symbol) => target
+                .bracket(score)
+                .is_ok_and(|span| bracket_on(score, span).as_ref() == Some(symbol)),
             Self::Accidental(_) | Self::Beam(_) | Self::Phrase(..) | Self::Typed(_) => false,
         }
     }
@@ -559,7 +576,7 @@ impl Action {
             return false; // Already so; there is nothing to switch off.
         }
         match self {
-            Self::Clef(clef) => backend.set_clef(at.part, at.staff, bar, clef.clone()),
+            Self::Clef(clef) => backend.set_clefs(&target.clefs(), clef.clone()),
             Self::Tablature => backend.set_tab_staff(at.part, at.staff),
             Self::Time(n, d) => {
                 backend.set_time_signature(bar, TimeSignature { numerator: *n, denominator: *d }, None)
@@ -612,8 +629,19 @@ impl Action {
                 })
             }),
             Self::Bracket(symbol) => {
-                let (first, last) = target.parts().unwrap_or_default();
-                backend.edit(what, |app| app.toggle_bracket(first, last, symbol.clone()))
+                let Ok(span) = target.bracket(backend.score()) else {
+                    return false;
+                };
+                let done = match (on, span) {
+                    (true, _) => "Bracket removed".to_string(),
+                    (false, BracketSpan::Parts { first, last }) => {
+                        format!("Bracket set on {} instruments", last - first + 1)
+                    }
+                    (false, BracketSpan::Staves { first, last, .. }) => {
+                        format!("Bracket set on {} staves", last - first + 1)
+                    }
+                };
+                backend.edit(&done, |app| app.toggle_bracket(span, symbol.clone()))
             }
             Self::Phrase(style, text) => {
                 backend.edit(what, |app| app.toggle_staff_text(at, *style, text))
@@ -821,8 +849,54 @@ fn slash_head(p: &Painter, r: Rect, c: Color32) {
     line(p, vec![o + vec2(-5.0, 7.0), o + vec2(5.0, -7.0)], 4.0, c);
 }
 
+/// Thin at its ends and point, thick between.
+fn brace(p: &Painter, r: Rect, c: Color32) {
+    let (point, back, tip) = (r.center().x - 4.0, r.center().x - 0.5, r.center().x + 4.0);
+    for half in [-1.0, 1.0] {
+        let edge = |t: f32| {
+            let u = 1.0 - t;
+            // From the point in the middle to the end above or below.
+            let ends = [point, back + 3.5, back - 5.0, tip];
+            let weights = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
+            let x: f32 = ends.iter().zip(weights).map(|(x, w)| x * w).sum();
+            (x, r.center().y + half * 11.0 * t, 0.5 + 1.5 * (std::f32::consts::PI * t).sin())
+        };
+        for i in 0..16 {
+            let ((x0, y0, w0), (x1, y1, w1)) = (edge(i as f32 / 16.0), edge((i + 1) as f32 / 16.0));
+            let mut corners = vec![pos2(x0 - w0, y0), pos2(x0 + w0, y0), pos2(x1 + w1, y1), pos2(x1 - w1, y1)];
+            if half < 0.0 {
+                corners.reverse();
+            }
+            let mut mesh = egui::Mesh::default();
+            corners.into_iter().for_each(|at| mesh.colored_vertex(at, c));
+            mesh.add_triangle(0, 1, 2);
+            mesh.add_triangle(0, 2, 3);
+            p.add(Shape::mesh(mesh));
+        }
+        // Meshes have hard edges; lines along them are smoothed.
+        for side in [-1.0, 1.0] {
+            curve(p, 0.8, c, |t| {
+                let (x, y, w) = edge(t);
+                pos2(x + side * w, y)
+            });
+        }
+    }
+}
+
+fn thick_bracket(p: &Painter, r: Rect, c: Color32) {
+    let b = Rect::from_center_size(r.center(), vec2(9.0, 18.0));
+    let x = b.left() + 1.5;
+    line(p, vec![pos2(x, b.top()), pos2(x, b.bottom())], 3.0, c);
+    // Curved tips, thick at the bar and pointed at the end.
+    for (y, away) in [(b.top(), -1.0), (b.bottom(), 1.0)] {
+        let at = |dx: f32, dy: f32| pos2(b.left() + dx, y + away * dy);
+        p.add(Shape::convex_polygon(vec![at(0.0, 0.0), at(0.0, 2.0), at(3.0, 2.0), at(3.0, 0.0)], c, Stroke::NONE));
+        p.add(Shape::convex_polygon(vec![at(3.0, 0.0), at(3.0, 2.0), at(9.0, 5.0)], c, Stroke::NONE));
+    }
+}
+
 fn square_bracket(p: &Painter, r: Rect, c: Color32) {
-    let b = Rect::from_center_size(r.center(), vec2(5.0, 22.0));
+    let b = Rect::from_center_size(r.center(), vec2(9.0, 22.0));
     line(p, vec![b.right_top(), b.left_top(), b.left_bottom(), b.right_bottom()], 1.4, c);
 }
 
@@ -904,6 +978,8 @@ mod tests {
                 at: notes[0].clone(),
                 bar: 0,
                 notes: &notes,
+                signs: &[],
+                picked: None,
                 text: text.to_string(),
             };
             // Items restoring the usual state need something to restore.
@@ -927,7 +1003,7 @@ mod tests {
             let before = svg(backend.score());
             let before_saved = saved(&backend);
 
-            if let Some(why) = item.action.blocked(&target) {
+            if let Some(why) = item.action.blocked(backend.score(), &target) {
                 problems.push(format!("{name}: blocked: {why}"));
             } else if !item.action.apply(&mut backend, &target, item.tip) {
                 problems.push(format!("{name}: failed: {:?}", backend.status_message()));
@@ -979,6 +1055,8 @@ mod tests {
                 at: notes[0].clone(),
                 bar: 0,
                 notes: &notes,
+                signs: &[],
+                picked: None,
                 text: String::new(),
             };
             assert!(!item.action.is_on(&backend, &target), "{} starts lit", item.tip);
@@ -990,10 +1068,47 @@ mod tests {
     }
 
     #[test]
+    fn selected_clefs_are_bracketed_and_changed_together() {
+        use ruscore_core::SignatureKind;
+        let mut backend = Backend::new();
+        backend.edit("load", |app| {
+            app.engine_mut().replace_score(fixture());
+            app.set_key_from(0, 0)
+        });
+        let clef = |part| SignatureAddr { kind: SignatureKind::Clef, part, staff: 0, measure: 0 };
+        let both = [clef(0), clef(1)];
+        let target = |signs| Target {
+            notes: &[],
+            signs,
+            picked: None,
+            heads: Vec::new(),
+            at: at(0, 0),
+            bar: 0,
+            text: String::new(),
+        };
+        let brace = Action::Bracket(PartGroupSymbol::Brace);
+        assert!(brace.blocked(backend.score(), &target(&both[..1])).is_some());
+        assert!(brace.blocked(backend.score(), &target(&both)).is_none());
+        assert!(brace.apply(&mut backend, &target(&both), ""));
+        // Now one of them is enough to change or remove it.
+        assert!(brace.is_on(&backend, &target(&both[..1])));
+        let line = Action::Bracket(PartGroupSymbol::Line);
+        assert!(line.apply(&mut backend, &target(&both[..1]), ""));
+        assert_eq!(backend.score().part_groups.len(), 1);
+        assert!(line.is_on(&backend, &target(&both)));
+
+        let bass = Action::Clef(Clef::Bass);
+        assert!(bass.apply(&mut backend, &target(&both), ""));
+        assert!(bass.is_on(&backend, &target(&both)));
+        backend.undo();
+        assert!(Action::Clef(Clef::Treble).is_on(&backend, &target(&both)));
+    }
+
+    #[test]
     fn a_lone_note_draws_its_line_to_the_next_one() {
         let score = fixture();
         let notes = [at(0, 7)];
-        let target = Target { notes: &notes, heads: Vec::new(), at: at(0, 7), bar: 0, text: String::new() };
+        let target = Target { notes: &notes, signs: &[], picked: None, heads: Vec::new(), at: at(0, 7), bar: 0, text: String::new() };
         let end = NoteAddr { measure: 1, note: 0, ..at(0, 0) };
         assert_eq!(target.spans(&score), vec![(at(0, 7), end)]);
     }

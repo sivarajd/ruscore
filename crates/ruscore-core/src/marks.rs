@@ -352,34 +352,6 @@ impl AppScore {
         });
         self.apply(Command::SetMeasureText(cmd))
     }
-
-    /// Join parts `first..=last` with a bracket or brace, or remove that same bracket.
-    pub fn toggle_bracket(
-        &mut self,
-        first: usize,
-        last: usize,
-        symbol: PartGroupSymbol,
-    ) -> Result<ChangeHint, Error> {
-        if last >= self.score().parts.len() || first >= last {
-            return Err(invalid("select notes in two or more instruments"));
-        }
-        let covers = |g: &PartGroup| g.first_part == first && g.last_part == last;
-        let groups = &self.score().part_groups;
-        let set = |group| Command::SetPartGroup(SetPartGroupCmd { group });
-        let commands = if groups.iter().any(|g| covers(g) && g.symbol == symbol) {
-            // The engine can only clear every group, so the others are put back.
-            let keep = groups.iter().filter(|g| !covers(g)).cloned();
-            std::iter::once(set(None)).chain(keep.map(|g| set(Some(g)))).collect()
-        } else {
-            vec![set(Some(PartGroup {
-                first_part: first,
-                last_part: last,
-                symbol,
-                barlines_connect: true,
-            }))]
-        };
-        self.apply_labeled("Set Bracket", commands)
-    }
 }
 
 #[cfg(test)]

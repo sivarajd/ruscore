@@ -488,7 +488,8 @@ mod tests {
         walk(svg, |e, _| {
             if e.tag == "text" && e.text.trim() == text {
                 let n = |name| number(e.attrs, name).unwrap();
-                out = Some((n("x"), n("y"), n("font-size")));
+                let (x, y) = e.place.point(n("x"), n("y"));
+                out = Some((x, y, n("font-size")));
             }
         });
         out.unwrap_or_else(|| panic!("{text} is not on the page"))

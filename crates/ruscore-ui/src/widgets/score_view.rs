@@ -4,10 +4,11 @@ use egui::{
     vec2, Color32, Modifiers, Pos2, Rect, ScrollArea, Sense, Stroke, TextureHandle, TextureOptions,
     Vec2,
 };
+use ruscore_core::brackets::BracketSpan;
 use ruscore_core::{clef_at_note, signature_source, tab, NoteAddr, SignatureAddr, SignatureKind};
 use ruscore_layout::LayoutConfig;
 use ruscore_render::{
-    compute_layout_for_score, render_page, sheet_config_with_bars, signature_bounds, AddressBounds,
+    compute_layout_for_score, render_page, sheet_config_with_bars, signature_bounds, bracket_bounds, AddressBounds, BracketBounds,
     SignatureBounds,
 };
 use std::collections::BTreeMap;
@@ -21,6 +22,8 @@ pub struct ScoreClick {
     pub pitch_index: Option<usize>,
     /// Clef or signature under the pointer, when there is no note.
     pub signature: Option<SignatureAddr>,
+    /// Bracket under the pointer, when there is nothing else.
+    pub bracket: Option<BracketSpan>,
     pub modifiers: Modifiers,
 }
 
@@ -50,6 +53,8 @@ pub const ZOOM_STEP: f32 = 0.05;
 pub struct ScoreView {
     /// Zoom factor (1.0 = 100%).
     pub zoom: f32,
+    /// Keep the whole page width in view, until the user picks a zoom.
+    fit_width: bool,
     /// Pan offset in screen pixels (kept for compatibility).
     pub pan_offset: Vec2,
     /// Primary / active note address (kept in sync with `selected_items`).
@@ -70,7 +75,10 @@ pub struct ScoreView {
     /// Where clefs and signatures were drawn.
     signatures: Vec<SignatureBounds>,
     /// Selected clef or signature, at the bar where it takes effect.
-    selected_signature: Option<SignatureAddr>,
+    selected_signatures: Vec<SignatureAddr>,
+    /// Where brackets were drawn.
+    brackets: Vec<BracketBounds>,
+    selected_bracket: Option<BracketSpan>,
     /// Backend score revision reflected in the current texture.
     rendered_revision: u64,
     /// Manual dirty flag.
@@ -140,10 +148,17 @@ fn tile_layout(width: f32, height: f32, max_side: u32) -> (f32, Vec<(u32, u32)>)
     (scale, strips)
 }
 
+/// The largest whole percentage that shows a page of `width` in `room`. Never above 100%, nor so
+/// small in a narrow window that the notes cannot be read.
+fn zoom_to_fit(width: f32, room: f32) -> f32 {
+    ((room / width.max(1.0) * 100.0).floor() / 100.0).clamp(0.6, 1.0)
+}
+
 impl Default for ScoreView {
     fn default() -> Self {
         Self {
             zoom: 1.0,
+            fit_width: true,
             pan_offset: Vec2::ZERO,
             selected: None,
             selected_pitches: Vec::new(),
@@ -153,7 +168,9 @@ impl Default for ScoreView {
             svg_size: Vec2::ZERO,
             address_bounds: Vec::new(),
             signatures: Vec::new(),
-            selected_signature: None,
+            selected_signatures: Vec::new(),
+            brackets: Vec::new(),
+            selected_bracket: None,
             rendered_revision: 0,
             dirty: true,
             page_tiles: Vec::new(),
@@ -233,6 +250,11 @@ impl ScoreView {
                 ScrollArea::both()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        if self.fit_width {
+                            // The page has a line around it.
+                            let room = ui.available_width() - 2.0;
+                            self.zoom = zoom_to_fit(self.rasterized_size.x, room);
+                        }
                         // Centering a page wider than the view would push its left edge out of
                         // reach of the scroll bar.
                         let page_width = self.rasterized_size.x * self.zoom;
@@ -331,11 +353,16 @@ impl ScoreView {
                                             }
                                         }
 
-                                        // Every place the selected clef or signature is drawn.
-                                        for b in self.drawn_selected_signature(backend.score()) {
+                                        // Every place the selected clef, signature or bracket is drawn.
+                                        let signs = self.drawn_selected_signature(backend.score());
+                                        let signs = signs.map(|b| (b.x, b.y, b.width, b.height));
+                                        let picked = |b: &&BracketBounds| Some(b.span) == self.selected_bracket;
+                                        let brackets = self.brackets.iter().filter(picked);
+                                        let brackets = brackets.map(|b| (b.x, b.y, b.width, b.height));
+                                        for (x, y, width, height) in signs.chain(brackets) {
                                             let rect = Rect::from_min_max(
-                                                to_screen(b.x, b.y),
-                                                to_screen(b.x + b.width, b.y + b.height),
+                                                to_screen(x, y),
+                                                to_screen(x + width, y + height),
                                             );
                                             painter.rect(
                                                 rect,
@@ -750,6 +777,7 @@ impl ScoreView {
         );
         let (svg, mut metadata) = render_page(score, &layout, &config)?;
         let mut signatures = signature_bounds(&svg, config.options().staff_size);
+        let mut brackets = bracket_bounds(&svg, score);
         // Names sit left of the music and titles above; hit-testing bounds move with it.
         let (svg, music_left) = fonts::add_part_names(&svg, score);
         metadata.width += music_left;
@@ -764,7 +792,12 @@ impl ScoreView {
             bound.x += music_left;
             bound.y += page.music_top;
         }
+        for bound in &mut brackets {
+            bound.x += music_left;
+            bound.y += page.music_top;
+        }
         self.signatures = signatures;
+        self.brackets = brackets;
 
         self.svg_text = svg.clone();
         self.svg_size = vec2(metadata.width.max(1.0), metadata.height.max(1.0));
@@ -941,14 +974,35 @@ impl ScoreView {
         let (hit, nearest, hit_pitch) = self.hit_test_at(svg_pos, score);
         self.click_addr = nearest.clone();
         let signature = if hit.is_none() { self.signature_at(svg_pos, score) } else { None };
+        let free = hit.is_none() && signature.is_none();
+        let bracket = if free { self.bracket_at(svg_pos) } else { None };
         self.pending_click = Some(ScoreClick {
             svg_pos,
             hit,
             nearest,
             pitch_index: hit_pitch,
             signature,
+            bracket,
             modifiers,
         });
+    }
+
+    /// The bracket drawn at or right beside `svg_pos`.
+    fn bracket_at(&self, svg_pos: Pos2) -> Option<BracketSpan> {
+        const NEAR: f32 = 2.5;
+        let area = |b: &BracketBounds| Rect::from_min_size(Pos2::new(b.x, b.y), vec2(b.width, b.height));
+        let near = self.brackets.iter().filter(|b| area(b).expand(NEAR).contains(svg_pos));
+        let off = |b: &BracketBounds| (area(b).center().x - svg_pos.x).abs();
+        near.min_by(|a, b| off(a).total_cmp(&off(b))).map(|b| b.span)
+    }
+
+    pub fn selected_bracket(&self) -> Option<BracketSpan> {
+        self.selected_bracket
+    }
+
+    pub fn select_bracket(&mut self, span: BracketSpan) {
+        self.clear_selection();
+        self.selected_bracket = Some(span);
     }
 
     /// The clef or signature drawn at `svg_pos`, at the bar where it takes effect.
@@ -970,7 +1024,7 @@ impl ScoreView {
         score: &'a ruscore_core::Score,
     ) -> impl Iterator<Item = &'a SignatureBounds> {
         self.signatures.iter().filter(move |b| {
-            self.selected_signature.is_some_and(|sel| {
+            self.selected_signatures.iter().any(|sel| {
                 let source = signature_source(score, b.addr);
                 // Keys and meters belong to every staff, a clef to its own.
                 let staff = sel.kind != SignatureKind::Clef
@@ -980,13 +1034,55 @@ impl ScoreView {
         })
     }
 
+    /// The selected clef or signature; the first one picked when there are several clefs.
     pub fn selected_signature(&self) -> Option<SignatureAddr> {
-        self.selected_signature
+        self.selected_signatures.first().copied()
+    }
+
+    /// Several of them are always clefs.
+    pub fn selected_signatures(&self) -> &[SignatureAddr] {
+        &self.selected_signatures
     }
 
     pub fn select_signature(&mut self, at: SignatureAddr) {
+        self.select_signatures(vec![at]);
+    }
+
+    pub fn select_signatures(&mut self, all: Vec<SignatureAddr>) {
         self.clear_selection();
-        self.selected_signature = Some(at);
+        self.selected_signatures = all;
+    }
+
+    fn has_clefs(&self) -> bool {
+        self.selected_signature().is_some_and(|s| s.kind == SignatureKind::Clef)
+    }
+
+    /// Ctrl+Click: add a clef to the selected ones, or take it out. Keys and meters belong to
+    /// every staff, so those are selected alone.
+    pub fn toggle_signature(&mut self, at: SignatureAddr) {
+        if at.kind != SignatureKind::Clef || !self.has_clefs() {
+            self.select_signature(at);
+        } else if let Some(i) = self.selected_signatures.iter().position(|s| *s == at) {
+            self.selected_signatures.remove(i);
+        } else {
+            self.selected_signatures.push(at);
+        }
+    }
+
+    /// Shift+Click: select the clefs of all staves from the first selected one to `part` and
+    /// `staff`. False when no clef is selected.
+    pub fn extend_clefs(&mut self, score: &ruscore_core::Score, part: usize, staff: usize) -> bool {
+        let Some(anchor) = self.selected_signature().filter(|_| self.has_clefs()) else {
+            return false;
+        };
+        let (from, to) = ((anchor.part, anchor.staff), (part, staff));
+        let staves = score.parts.iter().enumerate().flat_map(|(p, part)| {
+            (0..part.staves.len()).map(move |s| (p, s))
+        });
+        let others = staves.filter(|at| (from.min(to)..=from.max(to)).contains(at) && *at != from);
+        let clefs = others.map(|(part, staff)| signature_source(score, SignatureAddr { part, staff, ..anchor }));
+        self.selected_signatures = std::iter::once(anchor).chain(clefs).collect();
+        true
     }
 
     fn bounds_in_rect(&self, marquee: Rect) -> Vec<NoteAddr> {
@@ -1041,7 +1137,8 @@ impl ScoreView {
     }
 
     pub fn set_single_selection(&mut self, addr: Option<NoteAddr>) {
-        self.selected_signature = None;
+        self.selected_signatures.clear();
+        self.selected_bracket = None;
         self.selected = addr.clone();
         self.selected_pitches.clear();
         self.selection_anchor = addr.clone();
@@ -1049,7 +1146,8 @@ impl ScoreView {
     }
 
     pub fn set_single_notehead_selection(&mut self, addr: NoteAddr, pitch_index: Option<usize>) {
-        self.selected_signature = None;
+        self.selected_signatures.clear();
+        self.selected_bracket = None;
         self.selected = Some(addr.clone());
         self.selection_anchor = Some(addr.clone());
         self.selected_items = vec![addr.clone()];
@@ -1066,7 +1164,8 @@ impl ScoreView {
     /// Ctrl+Click: if `pitch_index` is `Some(pi)` on a chord, toggles that specific notehead
     /// within the chord (allowing multiple noteheads of the same chord to be selected).
     pub fn toggle_pitch_in_selection(&mut self, addr: NoteAddr, pitch_index: Option<usize>) {
-        self.selected_signature = None;
+        self.selected_signatures.clear();
+        self.selected_bracket = None;
         if let Some(pi) = pitch_index {
             if self.selected_items.contains(&addr) {
                 if let Some(pos) = self.selected_pitches.iter().position(|(a, _)| a == &addr) {
@@ -1121,7 +1220,8 @@ impl ScoreView {
     }
 
     pub fn set_multi_selection(&mut self, items: Vec<NoteAddr>, primary: Option<NoteAddr>) {
-        self.selected_signature = None;
+        self.selected_signatures.clear();
+        self.selected_bracket = None;
         self.selected_pitches.clear();
         let mut deduped = Vec::with_capacity(items.len());
         for a in items {
@@ -1134,7 +1234,8 @@ impl ScoreView {
     }
 
     pub fn clear_selection(&mut self) {
-        self.selected_signature = None;
+        self.selected_signatures.clear();
+        self.selected_bracket = None;
         self.selected = None;
         self.selected_pitches.clear();
         self.selected_items.clear();
@@ -1159,12 +1260,14 @@ impl ScoreView {
     }
 
     pub fn adjust_zoom(&mut self, delta: f32) {
+        self.fit_width = false;
         // Rounded so that repeated steps stay on whole percentages.
         self.zoom = (((self.zoom + delta) * 100.0).round() / 100.0).clamp(0.4, 3.0);
     }
 
+    /// Go back to showing the whole page width.
     pub fn reset_zoom(&mut self) {
-        self.zoom = 1.0;
+        self.fit_width = true;
     }
 
     /// Note or rest drawn closest to `svg_pos`. On tablature only the distance along the staff
@@ -1510,6 +1613,19 @@ mod tests {
     }
 
     #[test]
+    fn the_page_fits_until_a_zoom_is_picked() {
+        assert_eq!(zoom_to_fit(1088.0, 1001.0), 0.92);
+        assert_eq!(zoom_to_fit(1000.0, 1400.0), 1.0);
+        assert_eq!(zoom_to_fit(1000.0, 300.0), 0.6);
+        let mut view = ScoreView::new();
+        assert!(view.fit_width);
+        view.adjust_zoom(ZOOM_STEP);
+        assert!(!view.fit_width);
+        view.reset_zoom();
+        assert!(view.fit_width);
+    }
+
+    #[test]
     fn a_zoomed_in_view_follows_playback_sideways() {
         let mut view = view_playing(0);
         let mut shown = Rect::from_min_size(Pos2::ZERO, view.svg_size * vec2(0.45, 1.0));
@@ -1635,7 +1751,7 @@ mod tests {
         view.emit_click(middle, Modifiers::NONE, app.score());
         let sign = view.take_click().unwrap().signature.unwrap();
         assert_eq!((sign.kind, sign.measure), (SignatureKind::Clef, 2));
-        view.select_signature(sign);
+        view.toggle_signature(sign);
         assert_eq!(view.drawn_selected_signature(app.score()).count(), 2);
         // Clicking a note still selects the note.
         let n = view.address_bounds[0].clone();
@@ -1643,6 +1759,57 @@ mod tests {
         view.emit_click(head, Modifiers::NONE, app.score());
         let click = view.take_click().unwrap();
         assert!(click.hit.is_some() && click.signature.is_none());
+    }
+
+    #[test]
+    fn clicking_a_bracket_picks_it_among_its_neighbours() {
+        use ruscore_core::{AppScore, PartGroupSymbol, Score};
+        let mut score = Score::new("T", 120, 4, 4, 0, 8);
+        for _ in 0..2 {
+            let part = score.parts[0].clone();
+            score.parts.push(part);
+        }
+        let mut app = AppScore::new_with_score(score);
+        let inner = BracketSpan::Parts { first: 0, last: 1 };
+        let outer = BracketSpan::Parts { first: 0, last: 2 };
+        app.toggle_bracket(outer, PartGroupSymbol::Bracket).unwrap();
+        app.toggle_bracket(inner, PartGroupSymbol::Square).unwrap();
+        let mut view = ScoreView::new();
+        view.render_score(app.score(), 4, &egui::Context::default()).unwrap();
+        assert_eq!(view.brackets.len(), 4);
+        for b in view.brackets.clone() {
+            // Between the staves, where only the brackets are.
+            let at = Pos2::new(b.x + 1.5, b.y + b.height * 0.3);
+            view.emit_click(at, Modifiers::NONE, app.score());
+            assert_eq!(view.take_click().unwrap().bracket, Some(b.span));
+        }
+        view.select_bracket(inner);
+        assert_eq!(view.selected_bracket(), Some(inner));
+        view.set_single_selection(None);
+        assert_eq!(view.selected_bracket(), None);
+    }
+
+    #[test]
+    fn clefs_of_several_staves_are_selected_together() {
+        use ruscore_core::Score;
+        let mut score = Score::new("T", 120, 4, 4, 0, 2);
+        for _ in 0..2 {
+            let part = score.parts[0].clone();
+            score.parts.push(part);
+        }
+        let sign = |kind, part| SignatureAddr { kind, part, staff: 0, measure: 0 };
+        let clef = |part| sign(SignatureKind::Clef, part);
+        let mut view = ScoreView::new();
+        assert!(!view.extend_clefs(&score, 2, 0));
+        view.toggle_signature(clef(2));
+        assert!(view.extend_clefs(&score, 0, 0));
+        assert_eq!(view.selected_signatures(), [clef(2), clef(0), clef(1)]);
+        view.toggle_signature(clef(0));
+        assert_eq!(view.selected_signatures(), [clef(2), clef(1)]);
+        // Meters are the same on every staff.
+        view.toggle_signature(sign(SignatureKind::Time, 0));
+        assert_eq!(view.selected_signatures(), [sign(SignatureKind::Time, 0)]);
+        assert!(!view.extend_clefs(&score, 2, 0));
     }
 
     #[test]

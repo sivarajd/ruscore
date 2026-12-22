@@ -10,6 +10,7 @@ use ruscore_render::{
     compute_layout_for_score, render_page, sheet_config_with_bars, signature_bounds, AddressBounds,
     SignatureBounds,
 };
+use std::collections::BTreeMap;
 
 /// Click event emitted when the user clicks inside the score sheet.
 #[derive(Debug, Clone)]
@@ -98,8 +99,19 @@ pub struct ScoreView {
     string_cursor: Option<(NoteAddr, u8)>,
     /// Active playback note addresses (empty when stopped).
     active_playback: Vec<NoteAddr>,
+    /// Where the view last scrolled to keep up with playback (`None` when stopped).
+    followed: Option<Followed>,
     /// Last drawn screen rect of the rendered score image (for anchored popovers).
     last_image_rect: Option<Rect>,
+}
+
+/// The place in the score that the view has already been scrolled to during playback.
+#[derive(Clone, Copy, PartialEq)]
+struct Followed {
+    /// First bar and top edge of the line being played.
+    line: (usize, f32),
+    /// Bar being played, and the note within it when the bar is wider than the view.
+    bar: (usize, usize),
 }
 
 /// One horizontal strip of the rasterized page.
@@ -156,6 +168,7 @@ impl Default for ScoreView {
             entry_cursor: None,
             string_cursor: None,
             active_playback: Vec::new(),
+            followed: None,
             last_image_rect: None,
         }
     }
@@ -247,6 +260,23 @@ impl ScoreView {
                                         );
                                         self.paint_tiles(ui, response.rect);
                                         drawn_image_rect = Some(response.rect);
+                                        if self.active_playback.is_empty() {
+                                            // Rests keep the place; stopping forgets it.
+                                            if !backend.is_playing() {
+                                                self.followed = None;
+                                            }
+                                        } else {
+                                            let scale = display_size / self.svg_size.max(Vec2::splat(1.0));
+                                            let visible = ui.clip_rect().translate(-response.rect.min.to_vec2());
+                                            let visible = Rect::from_min_max(
+                                                (visible.min.to_vec2() / scale).to_pos2(),
+                                                (visible.max.to_vec2() / scale).to_pos2(),
+                                            );
+                                            let shift = self.follow_playback(visible);
+                                            if shift != Vec2::ZERO {
+                                                ui.scroll_with_delta(-shift * scale);
+                                            }
+                                        }
 
                                         let scale_to_screen_x =
                                             display_size.x / self.svg_size.x.max(1.0);
@@ -778,6 +808,74 @@ impl ScoreView {
         self.rasterized_size = vec2(logical_w, logical_h);
 
         Ok(())
+    }
+
+    /// How far the view, showing `visible` of the page, must move to show the music being played.
+    /// It moves only when playback reaches another line or bar, so the reader can scroll freely
+    /// in between. Everything is in SVG units.
+    fn follow_playback(&mut self, visible: Rect) -> Vec2 {
+        /// Room kept around the notes for lyrics, dynamics and ledger lines.
+        const MARGIN: f32 = 36.0;
+        let Some(note) = self
+            .active_playback
+            .iter()
+            .filter_map(|a| self.address_bounds.iter().find(|b| bound_to_addr(b) == *a))
+            .max_by_key(|b| (b.measure, b.note))
+        else {
+            return Vec2::ZERO;
+        };
+        let (playing, note_index) = (note.measure, note.note);
+        let note_x = (note.x, note.x + note.width);
+
+        let mut bars: BTreeMap<usize, Rect> = BTreeMap::new();
+        for b in &self.address_bounds {
+            let rect = Rect::from_min_size(Pos2::new(b.x, b.y), vec2(b.width, b.height));
+            bars.entry(b.measure)
+                .and_modify(|r| *r = r.union(rect))
+                .or_insert(rect);
+        }
+        // Bars run left to right, so a line starts at any bar that is not right of the last.
+        let mut line = (0, Rect::NOTHING);
+        let mut last_right = f32::INFINITY;
+        for (&measure, rect) in &bars {
+            if rect.min.x <= last_right {
+                if measure > playing {
+                    break;
+                }
+                line = (measure, Rect::NOTHING);
+            }
+            last_right = rect.max.x;
+            line.1 = line.1.union(*rect);
+        }
+        let (first_bar, line) = (line.0, line.1.expand(MARGIN));
+        let bar = bars[&playing].x_range().expand(MARGIN * 0.5);
+        let bar_fits = bar.span() <= visible.width();
+
+        let now = Followed {
+            line: (first_bar, line.min.y),
+            bar: (playing, if bar_fits { 0 } else { note_index }),
+        };
+        let before = self.followed.replace(now);
+        let mut shift = Vec2::ZERO;
+
+        if before.is_none_or(|f| f.line.0 != first_bar) && (line.min.y < visible.min.y || line.max.y > visible.max.y) {
+            shift.y = line.min.y - visible.min.y;
+            if line.height() > visible.height() {
+                // Too tall to show whole: keep the same instruments in view from line to line.
+                let same_place = before.map_or(0.0, |f| line.min.y - f.line.1);
+                let moved = visible.translate(vec2(0.0, same_place));
+                if moved.min.y >= line.min.y && moved.max.y <= line.max.y {
+                    shift.y = same_place;
+                }
+            }
+        }
+        if before.is_none_or(|f| f.bar != now.bar) {
+            let (left, right) = if bar_fits { (bar.min, bar.max) } else { note_x };
+            if left < visible.min.x || right > visible.max.x {
+                shift.x = left - MARGIN * 0.5 - visible.min.x;
+            }
+        }
+        shift
     }
 
     /// Draw the visible strips of the page into `rect`.
@@ -1350,6 +1448,102 @@ fn chord_notehead_ys(b: &AddressBounds, score: &ruscore_core::Score) -> Vec<f32>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A view of 16 empty bars, four to a line, with bar `bar` playing.
+    fn view_playing(bar: usize) -> ScoreView {
+        let setup = ruscore_core::setup::ScoreSetup {
+            instruments: vec![ruscore_core::setup::InstrumentChoice::new(
+                ruscore_core::instruments::preset("piano").unwrap(),
+            )],
+            bars: 16,
+            ..Default::default()
+        };
+        let mut view = ScoreView::new();
+        view.render_score(&setup.build().unwrap(), 4, &egui::Context::default())
+            .unwrap();
+        play(&mut view, bar);
+        view
+    }
+
+    fn play(view: &mut ScoreView, measure: usize) {
+        view.set_active_playback(vec![NoteAddr {
+            part: 0,
+            staff: 0,
+            measure,
+            voice: 0,
+            note: 0,
+        }]);
+    }
+
+    fn bar_rect(view: &ScoreView, measure: usize) -> Rect {
+        view.address_bounds
+            .iter()
+            .filter(|b| b.measure == measure)
+            .map(|b| Rect::from_min_size(Pos2::new(b.x, b.y), vec2(b.width, b.height)))
+            .fold(Rect::NOTHING, |a, b| a.union(b))
+    }
+
+    #[test]
+    fn the_view_follows_playback_from_line_to_line() {
+        let mut view = view_playing(0);
+        let line = bar_rect(&view, 4).min.y - bar_rect(&view, 0).min.y;
+        let mut shown = Rect::from_min_size(Pos2::ZERO, vec2(view.svg_size.x, line * 1.6));
+        for bar in 0..16 {
+            play(&mut view, bar);
+            let shift = view.follow_playback(shown);
+            assert!(shift.y == 0.0 || bar % 4 == 0, "moved within a line at bar {bar}");
+            assert_eq!(shift.x, 0.0);
+            shown = shown.translate(shift);
+            assert!(shown.contains_rect(bar_rect(&view, bar)), "bar {bar} is out of view");
+        }
+        assert!(shown.min.y > line);
+        // Scrolling away is respected until the next line; a repeat goes back up.
+        play(&mut view, 13);
+        assert_eq!(view.follow_playback(shown.translate(vec2(0.0, -line * 2.0))), Vec2::ZERO);
+        play(&mut view, 0);
+        shown = shown.translate(view.follow_playback(shown));
+        assert!(shown.contains_rect(bar_rect(&view, 0)));
+    }
+
+    #[test]
+    fn a_zoomed_in_view_follows_playback_sideways() {
+        let mut view = view_playing(0);
+        let mut shown = Rect::from_min_size(Pos2::ZERO, view.svg_size * vec2(0.45, 1.0));
+        for bar in 0..8 {
+            play(&mut view, bar);
+            shown = shown.translate(view.follow_playback(shown));
+            let rect = bar_rect(&view, bar);
+            assert!(shown.min.x <= rect.min.x && rect.max.x <= shown.max.x, "bar {bar}");
+        }
+    }
+
+    #[test]
+    fn the_score_scrolls_on_screen_while_playing() {
+        let mut backend = Backend::new();
+        backend.new_score();
+        let last = backend.score().parts[0].staves[0].measures.len() - 1;
+        backend.set_bars_per_line(1);
+        let mut view = ScoreView::new();
+        let ctx = egui::Context::default();
+        let top = |view: &mut ScoreView, time: f64| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 300.0))),
+                time: Some(time),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| view.ui(ui, &backend));
+            output.textures_delta.clear();
+            view.last_image_rect.unwrap().min.y
+        };
+        let start = top(&mut view, 0.0);
+        play(&mut view, last);
+        let mut end = start;
+        for i in 1..60 {
+            end = top(&mut view, f64::from(i) * 0.05);
+        }
+        let y = end + bar_rect(&view, last).min.y;
+        assert!(end < start && (0.0..300.0).contains(&y), "{start} -> {end}, bar at {y}");
+    }
 
     #[test]
     fn tab_clicks_and_highlights_follow_the_drawn_frets() {

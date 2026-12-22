@@ -1,3 +1,4 @@
+pub mod controls;
 pub mod score_view;
 pub mod sidebar;
 pub mod tab_options;

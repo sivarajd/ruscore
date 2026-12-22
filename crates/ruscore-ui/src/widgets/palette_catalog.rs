@@ -127,7 +127,7 @@ pub static SECTIONS: &[Section] = &[
         ],
     },
     Section {
-        title: "Key Signatures",
+        title: "Key signatures",
         open: true,
         items: &[
             item(Key("C", 0), "C major / A minor", A::Key(0)),
@@ -148,7 +148,7 @@ pub static SECTIONS: &[Section] = &[
         ],
     },
     Section {
-        title: "Time Signatures",
+        title: "Time signatures",
         open: true,
         items: &[
             item(Time(4, 4), "4/4", A::Time(4, 4)),
@@ -303,7 +303,7 @@ pub static SECTIONS: &[Section] = &[
         ],
     },
     Section {
-        title: "Repeats & Jumps",
+        title: "Repeats & jumps",
         open: false,
         items: &[
             item(Paint(volta_1), "First ending", A::Volta(1)),
@@ -334,7 +334,7 @@ pub static SECTIONS: &[Section] = &[
         ],
     },
     Section {
-        title: "Grace Notes",
+        title: "Grace notes",
         open: false,
         items: &[
             item(Glyph("\u{E560}"), "Acciaccatura: make the note a slashed grace note", A::Grace(true)),
@@ -342,7 +342,7 @@ pub static SECTIONS: &[Section] = &[
         ],
     },
     Section {
-        title: "Breaths & Pauses",
+        title: "Breaths & pauses",
         open: false,
         items: &[
             item(Glyph("\u{E4C0}"), "Fermata", A::Articulation(Mark::Fermata)),
@@ -351,7 +351,7 @@ pub static SECTIONS: &[Section] = &[
         ],
     },
     Section {
-        title: "Arpeggios & Glissandi",
+        title: "Arpeggios & glissandi",
         open: false,
         items: &[
             item(Paint(arpeggio_up), "Arpeggio upwards", A::Arpeggio(true)),
@@ -732,9 +732,9 @@ fn bar_dotted(p: &Painter, r: Rect, c: Color32) {
 }
 
 fn volta(p: &Painter, r: Rect, label: &str, c: Color32) {
-    let b = Rect::from_center_size(r.center(), vec2(24.0, 14.0));
+    let b = Rect::from_center_size(r.center(), vec2(26.0, 16.0));
     line(p, vec![b.left_bottom(), b.left_top(), b.right_top()], 1.2, c);
-    p.text(b.left_top() + vec2(4.0, 2.0), Align2::LEFT_TOP, label, FontId::proportional(11.0), c);
+    p.text(b.left_top() + vec2(4.0, 1.0), Align2::LEFT_TOP, label, FontId::proportional(crate::theme::TEXT_HINT), c);
 }
 
 fn volta_1(p: &Painter, r: Rect, c: Color32) {

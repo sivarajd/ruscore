@@ -1,4 +1,6 @@
 use super::tab_input::{KeyPress, TabCursor};
+use crate::widgets::controls::key_for_app;
+use crate::widgets::score_view::ZOOM_STEP;
 use crate::widgets::inspector::Inspector;
 use crate::widgets::palette::{Palette, PanelToggles};
 use crate::widgets::score_view::ScoreView;
@@ -171,9 +173,9 @@ impl EditorPage {
                 self.palette.insert_mode = !self.palette.insert_mode;
                 backend.set_status(
                     if self.palette.insert_mode {
-                        "Insert Mode ON (reflows across bars)"
+                        "Insert mode on (reflows across bars)"
                     } else {
-                        "Overwrite Mode ON"
+                        "Overwrite mode on"
                     },
                     false,
                 );
@@ -353,7 +355,7 @@ impl EditorPage {
         let filter_before = self.selection_filter.clone();
         if self.show_filter {
             let mut open = self.show_filter;
-            let mut window = egui::Window::new("Selection Filter (F6)");
+            let mut window = egui::Window::new("Selection filter").title_bar(false);
             // Open below its button; after that it stays where it is dragged.
             if !std::mem::replace(&mut self.filter_was_open, true) {
                 if let Some(button) = self.filter_button {
@@ -361,13 +363,21 @@ impl EditorPage {
                 }
             }
             window
-                .open(&mut open)
                 .resizable(false)
                 .default_width(300.0)
                 .show(ui.ctx(), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.heading("Selection filter");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Close").on_hover_text("F6").clicked() {
+                                open = false;
+                            }
+                        });
+                    });
+                    ui.add_space(8.0);
                     let filter = &mut self.selection_filter;
                     let hint = |ui: &mut egui::Ui, title: &str, text: &str| {
-                        ui.label(egui::RichText::new(title).strong());
+                        crate::widgets::controls::section_title(ui, title);
                         let muted = Theme::muted_text(ui.visuals());
                         ui.label(egui::RichText::new(text).size(12.0).color(muted));
                     };
@@ -735,7 +745,7 @@ impl EditorPage {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.set_width(236.0);
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    Theme::flatten_buttons(ui, false);
+                    Theme::flatten_buttons(ui);
 
                     if multi || is_pitched {
                         if menu_item(ui, "Cut  (Ctrl+X)", false).clicked() {
@@ -757,25 +767,25 @@ impl EditorPage {
                     }
 
                     if multi || is_pitched {
-                        if has_head_sel && menu_item(ui, "Remove Selected Head(s)  (Del)", false).clicked() {
+                        if has_head_sel && menu_item(ui, "Remove selected head(s)  (Del)", false).clicked() {
                             self.delete_selected(backend);
                             close_menu = true;
                         }
-                        if menu_item(ui, "Toggle Tie  (T)", false).clicked() {
+                        if menu_item(ui, "Toggle tie  (T)", false).clicked() {
                             let items = self.filtered_selection(backend);
                             backend.toggle_notes_tie(&items);
                             close_menu = true;
                         }
-                        if menu_item(ui, "Toggle Slur  (S)", false).clicked() {
+                        if menu_item(ui, "Toggle slur  (S)", false).clicked() {
                             self.toggle_slur_on_selection(backend);
                             close_menu = true;
                         }
-                        if menu_item(ui, "Enharmonic Respell  (J)", false).clicked() {
+                        if menu_item(ui, "Enharmonic respell  (J)", false).clicked() {
                             let items = self.filtered_selection(backend);
                             backend.cycle_enharmonic_notes(&items);
                             close_menu = true;
                         }
-                        if is_pitched && !multi && menu_item(ui, "Edit Lyric  (Ctrl+L)", false).clicked() {
+                        if is_pitched && !multi && menu_item(ui, "Edit lyric  (Ctrl+L)", false).clicked() {
                             if let Some(addr) = self.score_view.selected.clone() {
                                 self.open_lyric_editor(backend, addr);
                             }
@@ -787,9 +797,9 @@ impl EditorPage {
                             .as_ref()
                             .is_some_and(|n| n.tuplet.is_some())
                         {
-                            "Unwrap Triplet  (Ctrl+3)"
+                            "Unwrap triplet  (Ctrl+3)"
                         } else {
-                            "Split into Triplet  (Ctrl+3)"
+                            "Split into triplet  (Ctrl+3)"
                         };
                         if menu_item(ui, triplet_label, false).clicked() {
                             self.apply_triplet(backend);
@@ -799,17 +809,17 @@ impl EditorPage {
                     if multi {
                         ui.menu_button("Beam", |ui| {
                             ui.set_width(180.0);
-                            if menu_item(ui, "Join Selected", false).clicked() {
+                            if menu_item(ui, "Join selected", false).clicked() {
                                 let items = self.filtered_selection(backend);
                                 backend.beam_notes_together(&items);
                                 close_menu = true;
                             }
-                            if menu_item(ui, "Start New Beam Here", false).clicked() {
+                            if menu_item(ui, "Start new beam here", false).clicked() {
                                 let items = self.filtered_selection(backend);
                                 backend.set_notes_beam(&items, ruscore_core::BeamState::Begin);
                                 close_menu = true;
                             }
-                            if menu_item(ui, "Reset to Auto", false).clicked() {
+                            if menu_item(ui, "Reset to auto", false).clicked() {
                                 let items = self.filtered_selection(backend);
                                 backend.set_notes_beam(&items, ruscore_core::BeamState::None);
                                 close_menu = true;
@@ -827,7 +837,7 @@ impl EditorPage {
                             .small()
                             .color(Theme::muted_text(ui.visuals())),
                     );
-                    if menu_item(ui, "Copy Bar", false)
+                    if menu_item(ui, "Copy bar", false)
                         .on_hover_text("Copy every voice of this bar")
                         .clicked()
                     {
@@ -840,7 +850,7 @@ impl EditorPage {
                         close_menu = true;
                     }
                     ui.add_enabled_ui(self.copied_bar.is_some(), |ui| {
-                        if menu_item(ui, "Paste Bar", false)
+                        if menu_item(ui, "Paste bar", false)
                             .on_hover_text("Replace this bar with the copied bar")
                             .clicked()
                         {
@@ -855,11 +865,11 @@ impl EditorPage {
                             close_menu = true;
                         }
                     });
-                    if menu_item(ui, "+ Bar After", false).clicked() {
+                    if menu_item(ui, "+ bar after", false).clicked() {
                         backend.add_measure(active_meas);
                         close_menu = true;
                     }
-                    if menu_item(ui, "Clear Bar", false)
+                    if menu_item(ui, "Clear bar", false)
                         .on_hover_text("Clear every voice of this bar on this staff")
                         .clicked()
                     {
@@ -867,7 +877,7 @@ impl EditorPage {
                         close_menu = true;
                     }
                     ui.add_enabled_ui(measure_count > 1, |ui| {
-                        if menu_item(ui, "Delete Bar", false).clicked() {
+                        if menu_item(ui, "Delete bar", false).clicked() {
                             backend.delete_measure_by_index(active_meas);
                             close_menu = true;
                         }
@@ -879,11 +889,11 @@ impl EditorPage {
                         .and_then(|p| p.staves.get(active_staff))
                         .and_then(|s| s.measures.get(active_meas))
                         .map_or((false, false), |m| (m.system_break, m.page_break));
-                    if menu_item(ui, "System Break  (Enter)", sys_brk).clicked() {
+                    if menu_item(ui, "System break  (Enter)", sys_brk).clicked() {
                         backend.set_system_break(active_meas, !sys_brk);
                         close_menu = true;
                     }
-                    if menu_item(ui, "Page Break  (Ctrl+Enter)", page_brk).clicked() {
+                    if menu_item(ui, "Page break  (Ctrl+Enter)", page_brk).clicked() {
                         backend.set_page_break(active_meas, !page_brk);
                         close_menu = true;
                     }
@@ -897,7 +907,7 @@ impl EditorPage {
                             .small()
                             .color(Theme::muted_text(ui.visuals())),
                     );
-                    if menu_item(ui, "Add Staff", false)
+                    if menu_item(ui, "Add staff", false)
                         .on_hover_text("Add an empty staff below this instrument's others")
                         .clicked()
                     {
@@ -906,7 +916,7 @@ impl EditorPage {
                         close_menu = true;
                     }
                     ui.add_enabled_ui(staves > 1, |ui| {
-                        if menu_item(ui, "Delete Staff", false)
+                        if menu_item(ui, "Delete staff", false)
                             .on_hover_text("Delete the staff that was clicked")
                             .clicked()
                         {
@@ -1479,9 +1489,9 @@ impl EditorPage {
     }
 
     /// MuseScore-compatible keyboard shortcuts.
-    /// Skips non-command shortcuts whenever a text field has focus.
+    /// Typing in a field keeps every key; other focused controls keep the ones that work them.
     pub fn handle_keyboard_input(&mut self, ctx: &egui::Context, backend: &mut Backend) {
-        if ctx.egui_wants_keyboard_input() {
+        if ctx.text_edit_focused() {
             return;
         }
 
@@ -1524,6 +1534,9 @@ impl EditorPage {
             else {
                 continue;
             };
+            if !key_for_app(ctx, key, modifiers) {
+                continue;
+            }
 
             let ctrl = modifiers.command || modifiers.ctrl || ctx_mods.command || ctx_mods.ctrl;
             let shift = modifiers.shift || ctx_mods.shift;
@@ -1613,8 +1626,8 @@ impl EditorPage {
                     egui::Key::B => {
                         backend.append_measure();
                     }
-                    egui::Key::Plus | egui::Key::Equals => self.score_view.adjust_zoom(0.15),
-                    egui::Key::Minus => self.score_view.adjust_zoom(-0.15),
+                    egui::Key::Plus | egui::Key::Equals => self.score_view.adjust_zoom(ZOOM_STEP),
+                    egui::Key::Minus => self.score_view.adjust_zoom(-ZOOM_STEP),
                     egui::Key::Num0 => self.score_view.reset_zoom(),
                     egui::Key::ArrowUp => {
                         if !self.score_view.selected_items.is_empty() {
@@ -1687,9 +1700,9 @@ impl EditorPage {
                     self.palette.insert_mode = !self.palette.insert_mode;
                     backend.set_status(
                         if self.palette.insert_mode {
-                            "Insert Mode ON (reflows across bars)"
+                            "Insert mode on (reflows across bars)"
                         } else {
-                            "Overwrite Mode ON"
+                            "Overwrite mode on"
                         },
                         false,
                     );
@@ -2007,7 +2020,7 @@ impl EditorPage {
                         egui::pos2(r.center().x, r.max.y - 10.0),
                         egui::Align2::CENTER_CENTER,
                         key_label(midi),
-                        egui::FontId::proportional(10.0),
+                        egui::FontId::proportional(crate::theme::TEXT_HINT),
                         egui::Color32::from_gray(90),
                     );
                 }
@@ -2555,6 +2568,32 @@ mod tests {
         // Ctrl+A selects all notes/rests across the score.
         editor.select_all(&backend);
         assert!(editor.score_view.selected_items.len() >= 5);
+    }
+
+    #[test]
+    fn a_focused_button_keeps_only_the_keys_that_work_it() {
+        let mut backend = Backend::new();
+        let mut editor = EditorPage::new();
+        let ctx = egui::Context::default();
+        let mut press = |key| {
+            let raw = egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| ui.button("Focused").request_focus());
+            out.textures_delta.clear();
+            assert!(ctx.memory(|m| m.focused()).is_some());
+            editor.handle_keyboard_input(&ctx, &mut backend);
+            (editor.palette.note_input_active, key_for_app(&ctx, key, egui::Modifiers::NONE))
+        };
+        assert_eq!(press(egui::Key::N), (true, true));
+        assert_eq!(press(egui::Key::Space), (true, false));
     }
 
     #[test]

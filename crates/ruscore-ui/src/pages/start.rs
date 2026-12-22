@@ -1,3 +1,5 @@
+use crate::widgets::controls::primary_button;
+use crate::theme::{CONTROL_H, TEXT_HINT, TEXT_SECTION};
 use crate::{Backend, Theme, Toolbar};
 use std::path::{Path, PathBuf};
 
@@ -78,8 +80,6 @@ impl StartPage {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.add_space(24.0);
-                let wide = ui.available_width() >= 860.0;
-
                 let render_left = |this: &mut Self, ui: &mut egui::Ui, action: &mut StartAction| {
                     ui.vertical_centered(|ui| {
                         ui.heading(egui::RichText::new("RuScore").size(38.0).strong());
@@ -100,14 +100,10 @@ impl StartPage {
                                 ui.vertical_centered(|ui| {
                                     if ui
                                         .add(
-                                            egui::Button::new(
-                                                egui::RichText::new("New Score (Ctrl+N)")
-                                                    .size(17.0)
-                                                    .color(egui::Color32::WHITE),
-                                            )
-                                            .fill(Theme::ACCENT)
-                                            .min_size(egui::vec2(220.0, 42.0)),
+                                            primary_button("New score")
+                                                .min_size(egui::vec2(220.0, CONTROL_H)),
                                         )
+                                        .on_hover_text("Ctrl+N")
                                         .clicked()
                                     {
                                         this.last_error = None;
@@ -118,12 +114,10 @@ impl StartPage {
 
                                     if ui
                                         .add(
-                                            egui::Button::new(
-                                                egui::RichText::new("Open Score (Ctrl+O)")
-                                                    .size(17.0),
-                                            )
-                                            .min_size(egui::vec2(220.0, 42.0)),
+                                            egui::Button::new("Open score")
+                                                .min_size(egui::vec2(220.0, CONTROL_H)),
                                         )
+                                        .on_hover_text("Ctrl+O")
                                         .clicked()
                                     {
                                         this.last_error = None;
@@ -132,10 +126,10 @@ impl StartPage {
 
                                     if let Some((msg, true)) = backend.status_message() {
                                         ui.add_space(10.0);
-                                        ui.colored_label(Theme::ERROR_TEXT, msg);
+                                        ui.colored_label(Theme::error_text(ui.visuals()), msg);
                                     } else if let Some(err) = &this.last_error {
                                         ui.add_space(10.0);
-                                        ui.colored_label(Theme::ERROR_TEXT, err);
+                                        ui.colored_label(Theme::error_text(ui.visuals()), err);
                                     }
                                 });
                             });
@@ -149,7 +143,7 @@ impl StartPage {
                                 .inner_margin(egui::Margin::same(14))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width().min(320.0));
-                                    ui.label(egui::RichText::new("Recent Scores").strong());
+                                    crate::widgets::controls::section_title(ui, "Recent scores");
                                     ui.add_space(6.0);
                                     for path in &this.recent_scores {
                                         let name = path
@@ -169,46 +163,14 @@ impl StartPage {
                     });
                 };
 
-                let render_shortcuts = |ui: &mut egui::Ui| {
-                    ui.label(egui::RichText::new("Keyboard Shortcuts (F1)").size(16.0).strong());
-                    ui.add_space(8.0);
-                    egui::Frame::new()
-                        .fill(ui.visuals().panel_fill)
-                        .stroke(egui::Stroke::new(1.0, Theme::border(ui.visuals())))
-                        .corner_radius(egui::CornerRadius::same(8))
-                        .inner_margin(egui::Margin::same(16))
-                        .show(ui, |ui| {
-                            Self::shortcuts_grid(ui, "start_shortcuts_grid");
-                        });
-                };
-
-                if wide {
-                    let pad = ((ui.available_width() - 1080.0) * 0.5).max(20.0);
-                    ui.horizontal_top(|ui| {
-                        ui.add_space(pad);
-                        // allocate_ui would inherit the horizontal_top layout, so force top-down.
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(300.0, ui.available_height()),
-                            egui::Layout::top_down(egui::Align::Min),
-                            |ui| render_left(self, ui, &mut action),
-                        );
-                        ui.add_space(24.0);
-                        // Wide enough for the two-column shortcut list inside the frame.
-                        let right_w = (ui.available_width() - pad).clamp(640.0, 980.0);
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(right_w, ui.available_height()),
-                            egui::Layout::top_down(egui::Align::Min),
-                            |ui| render_shortcuts(ui),
-                        );
-                    });
-                } else {
-                    ui.vertical_centered(|ui| {
-                        render_left(self, ui, &mut action);
-                        ui.add_space(20.0);
-                        ui.set_max_width(ui.available_width().min(700.0));
-                        render_shortcuts(ui);
-                    });
-                }
+                // One narrow column; the full shortcut list is a key away.
+                ui.vertical_centered(|ui| {
+                    ui.set_max_width(320.0);
+                    render_left(self, ui, &mut action);
+                    ui.add_space(16.0);
+                    let hint = "Press F1 for keyboard shortcuts.";
+                    ui.label(egui::RichText::new(hint).color(Theme::muted_text(ui.visuals())));
+                });
                 ui.add_space(24.0);
             });
 
@@ -222,7 +184,7 @@ impl StartPage {
         let render_group = |ui: &mut egui::Ui, title: &str, items: &[(&str, &str)]| {
             ui.label(
                 egui::RichText::new(title)
-                    .size(11.0)
+                    .size(TEXT_SECTION)
                     .strong()
                     .color(Theme::accent_soft_fg(ui.visuals())),
             );
@@ -240,7 +202,7 @@ impl StartPage {
                                 .inner_margin(egui::Margin::symmetric(6, 2))
                                 .show(ui, |ui| {
                                     ui.label(
-                                        egui::RichText::new(*key).size(11.0).monospace().strong(),
+                                        egui::RichText::new(*key).size(TEXT_HINT).monospace().strong(),
                                     );
                                 });
                         },
@@ -248,7 +210,7 @@ impl StartPage {
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(*desc)
-                                .size(12.0)
+                                .size(TEXT_HINT)
                                 .color(Theme::muted_text(ui.visuals())),
                         )
                         .wrap(),
@@ -261,7 +223,7 @@ impl StartPage {
 
         let left_groups: &[(&str, &[(&str, &str)])] = &[
             (
-                "NOTE INPUT & PITCH",
+                "Note input and pitch",
                 &[
                     ("N", "Toggle Note Input mode"),
                     ("I", "Toggle Insert / Overwrite mode"),
@@ -275,7 +237,7 @@ impl StartPage {
                 ],
             ),
             (
-                "DURATION & NOTATION",
+                "Duration and notation",
                 &[
                     ("1–7", "64th (1) to Whole (7)"),
                     (".", "Toggle augmentation dot"),
@@ -287,7 +249,7 @@ impl StartPage {
                 ],
             ),
             (
-                "EDITING & CLIPBOARD",
+                "Editing and clipboard",
                 &[
                     ("Del", "Delete note/head (full bar -> rest)"),
                     ("Backspace", "Delete previous note"),
@@ -301,7 +263,7 @@ impl StartPage {
 
         let right_groups: &[(&str, &[(&str, &str)])] = &[
             (
-                "SELECTION & NAVIGATION",
+                "Selection and navigation",
                 &[
                     ("Left / Right", "Previous / next note (+Shift extend)"),
                     ("Ctrl+Left / Right", "Previous / next bar (+Shift extend)"),
@@ -315,20 +277,20 @@ impl StartPage {
                 ],
             ),
             (
-                "SCORE, VOICES & VIEW",
+                "Score, voices and view",
                 &[
                     ("Ctrl+Alt+1–4", "Switch active Voice 1–4"),
-                    ("Ctrl+B", "Append measure"),
+                    ("Ctrl+B", "Add bar"),
                     ("Enter", "Toggle system break (Normal mode)"),
                     ("Ctrl+Enter", "Toggle page break"),
                     ("Ctrl++ / - / 0", "Zoom in / out / reset (100%)"),
-                    ("F6", "Toggle Selection Filter"),
-                    ("P", "Toggle Virtual Piano keyboard"),
+                    ("F6", "Toggle selection filter"),
+                    ("P", "Toggle on-screen piano"),
                     ("F9 / F8", "Toggle Palettes / Properties"),
                 ],
             ),
             (
-                "TABLATURE STAFF",
+                "Tablature staff",
                 &[
                     ("0–24", "Fret on the current string"),
                     ("Up / Down", "Choose string"),
@@ -339,7 +301,7 @@ impl StartPage {
                 ],
             ),
             (
-                "PLAYBACK & FILES",
+                "Playback and files",
                 &[
                     ("Space", "Play / Stop from selection"),
                     ("Home", "Stop & rewind"),

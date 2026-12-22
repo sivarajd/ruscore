@@ -1,3 +1,8 @@
+use crate::theme::TEXT_HINT;
+use crate::widgets::controls::{
+    dialog, field, footer, footer_left, primary_button, section_title, segmented, DIALOG_FORM,
+    DIALOG_QUESTION, DIALOG_WIDE,
+};
 use crate::pages::new_score::{NewScoreWizard, WizardAction};
 use crate::pages::start::StartAction;
 use crate::{Backend, EditorPage, ScoreView, StartPage, Theme, ThemeMode, Toolbar, Transport};
@@ -33,6 +38,8 @@ pub struct RuScoreApp {
 impl RuScoreApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         crate::fonts::install_egui_fonts(&cc.egui_ctx);
+        // Ctrl+plus and Ctrl+minus zoom the score only, not the whole window as well.
+        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let backend = Backend::new();
         let initial_theme = backend.settings().theme_mode;
         Theme::apply(&cc.egui_ctx, initial_theme);
@@ -135,6 +142,16 @@ impl RuScoreApp {
         }
     }
 
+    /// Save the two typed paths, loading the SoundFont if it changed.
+    fn apply_settings_paths(&mut self) {
+        let mut next = self.backend.settings().clone();
+        next.lilypond_path = self.settings_draft_lilypond.trim().to_string();
+        next.soundfont_path = self.settings_draft_soundfont.trim().to_string();
+        if next != *self.backend.settings() {
+            self.backend.set_settings(next);
+        }
+    }
+
     fn show_unsaved_dialog(&mut self, ctx: &egui::Context) {
         let Some(action) = self.pending_action.clone() else {
             return;
@@ -159,54 +176,52 @@ impl RuScoreApp {
             close_dialog = true;
         }
 
-        let modal = egui::Modal::new(egui::Id::unique("unsaved_changes_modal")).show(ctx, |ui| {
-            ui.set_min_width(340.0);
-            ui.heading("Unsaved Changes");
-            ui.add_space(6.0);
+        let modal = dialog(ctx, "unsaved_changes_modal", "Unsaved changes", DIALOG_QUESTION, |ui| {
             ui.label(prompt);
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                let save_resp = ui.add(egui::Button::new(egui::RichText::new("Save").color(egui::Color32::WHITE))
-                    .fill(Theme::ACCENT));
-                let dont_save_resp = ui.button("Don't Save");
-                let cancel_resp = ui.button("Cancel");
-
-                if self.dialog_needs_focus {
-                    save_resp.request_focus();
-                    self.dialog_needs_focus = false;
-                }
-
-                // Trap Tab / Shift+Tab focus cleanly inside Save <-> Don't Save <-> Cancel.
-                let buttons = [&save_resp, &dont_save_resp, &cancel_resp];
-                let focused_idx = buttons.iter().position(|r| r.has_focus());
-                if let Some(idx) = focused_idx {
-                    let (tab, shift) = ctx.input(|i| {
-                        (i.key_pressed(egui::Key::Tab), i.modifiers.shift)
-                    });
-                    if tab {
-                        let next = if shift {
-                            (idx + buttons.len() - 1) % buttons.len()
-                        } else {
-                            (idx + 1) % buttons.len()
-                        };
-                        buttons[next].request_focus();
-                    }
-                } else {
-                    save_resp.request_focus();
-                }
-
-                if save_resp.clicked() && Toolbar::save_file_dialog(&mut self.backend) {
-                    close_dialog = true;
-                    run_action = true;
-                }
-                if dont_save_resp.clicked() {
-                    close_dialog = true;
-                    run_action = true;
-                }
-                if cancel_resp.clicked() {
-                    close_dialog = true;
-                }
+            let (mut save, mut discard, mut cancel) = (None, None, None);
+            footer(ui, |ui| {
+                save = Some(ui.add(primary_button("Save")));
+                cancel = Some(ui.button("Cancel").on_hover_text("Esc"));
+                footer_left(ui, |ui| discard = Some(ui.button("Don't save")));
             });
+            let (Some(save_resp), Some(dont_save_resp), Some(cancel_resp)) = (save, discard, cancel)
+            else {
+                return;
+            };
+
+            if self.dialog_needs_focus {
+                save_resp.request_focus();
+                self.dialog_needs_focus = false;
+            }
+
+            // Keep Tab / Shift+Tab inside the three buttons, left to right.
+            let buttons = [&dont_save_resp, &cancel_resp, &save_resp];
+            let focused_idx = buttons.iter().position(|r| r.has_focus());
+            if let Some(idx) = focused_idx {
+                let (tab, shift) = ctx.input(|i| (i.key_pressed(egui::Key::Tab), i.modifiers.shift));
+                if tab {
+                    let next = if shift {
+                        (idx + buttons.len() - 1) % buttons.len()
+                    } else {
+                        (idx + 1) % buttons.len()
+                    };
+                    buttons[next].request_focus();
+                }
+            } else {
+                save_resp.request_focus();
+            }
+
+            if save_resp.clicked() && Toolbar::save_file_dialog(&mut self.backend) {
+                close_dialog = true;
+                run_action = true;
+            }
+            if dont_save_resp.clicked() {
+                close_dialog = true;
+                run_action = true;
+            }
+            if cancel_resp.clicked() {
+                close_dialog = true;
+            }
         });
 
         if modal.should_close() {
@@ -243,7 +258,7 @@ impl eframe::App for RuScoreApp {
             self.dialog_needs_focus = true;
         }
         // Global file shortcuts (Ctrl+N, Ctrl+O) and F1 shortcuts help.
-        if self.pending_action.is_none() && !ui.ctx().egui_wants_keyboard_input() {
+        if self.pending_action.is_none() && !ui.ctx().text_edit_focused() {
             let (new_pressed, open_pressed, f1_pressed) = ui.ctx().input(|i| {
                 let mut n = false;
                 let mut o = false;
@@ -278,7 +293,8 @@ impl eframe::App for RuScoreApp {
             if open_pressed && !modal_open && self.pending_action.is_none() {
                 self.request_replace_action(PendingReplaceAction::OpenScore, ui.ctx());
             }
-            if f1_pressed && self.new_score.is_none() {
+            // F1 opens over the main window only, and closes its own dialog.
+            if f1_pressed && (!modal_open || self.show_shortcuts) {
                 self.show_shortcuts = !self.show_shortcuts;
                 if self.show_shortcuts {
                     self.shortcuts_needs_focus = true;
@@ -398,28 +414,23 @@ impl eframe::App for RuScoreApp {
             let mut close_shortcuts = ui
                 .ctx()
                 .input(|i| i.key_pressed(egui::Key::Escape));
-            let modal = egui::Modal::new(egui::Id::unique("shortcuts_modal")).show(ui.ctx(), |ui| {
-                ui.set_min_width(ui.ctx().content_rect().width().min(720.0));
-                ui.horizontal(|ui| {
-                    ui.heading("Keyboard Shortcuts (F1)");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let close_resp = ui.button("Close (Esc)");
-                        if self.shortcuts_needs_focus {
-                            close_resp.request_focus();
-                            self.shortcuts_needs_focus = false;
-                        }
-                        if close_resp.clicked() {
-                            close_shortcuts = true;
-                        }
-                    });
-                });
-                ui.separator();
-                ui.add_space(6.0);
+            let modal = dialog(ui.ctx(), "shortcuts_modal", "Keyboard shortcuts", DIALOG_WIDE, |ui| {
                 egui::ScrollArea::vertical()
-                    .max_height((ui.ctx().content_rect().height() - 140.0).max(200.0))
+                    .max_height((ui.ctx().content_rect().height() - 180.0).max(160.0))
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                     .show(ui, |ui| {
                         StartPage::shortcuts_grid(ui, "shortcuts_modal_grid");
                     });
+                footer(ui, |ui| {
+                    let close_resp = ui.button("Close").on_hover_text("Esc");
+                    if self.shortcuts_needs_focus {
+                        close_resp.request_focus();
+                        self.shortcuts_needs_focus = false;
+                    }
+                    if close_resp.clicked() {
+                        close_shortcuts = true;
+                    }
+                });
             });
             if modal.should_close() || close_shortcuts {
                 self.show_shortcuts = false;
@@ -429,27 +440,21 @@ impl eframe::App for RuScoreApp {
 
         if self.show_settings {
             let mut close_settings = ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
-            let modal = egui::Modal::new(egui::Id::unique("settings_modal")).show(ui.ctx(), |ui| {
-                ui.set_min_width(ui.ctx().content_rect().width().min(520.0));
-                ui.label(egui::RichText::new("Settings").size(18.0).strong());
-                ui.add_space(12.0);
-
+            // Every change applies at once; a typed path applies when its field is left.
+            let mut apply_paths = false;
+            let modal = dialog(ui.ctx(), "settings_modal", "Settings", DIALOG_FORM, |ui| {
                 settings_heading(ui, "Appearance", "Dark, light, or follow Windows.");
-                let cur_mode = self.backend.settings().theme_mode;
-                ui.horizontal(|ui| {
-                    for (mode, label) in [
-                        (ThemeMode::Dark, "Dark"),
-                        (ThemeMode::Light, "Light"),
-                        (ThemeMode::System, "System"),
-                    ] {
-                        if ui.selectable_label(cur_mode == mode, label).clicked() {
-                            let mut next = self.backend.settings().clone();
-                            next.theme_mode = mode;
-                            self.backend.set_settings(next);
-                            Theme::apply(ui.ctx(), mode);
-                        }
-                    }
-                });
+                let mut mode = self.backend.settings().theme_mode;
+                if segmented(
+                    ui,
+                    &mut mode,
+                    &[(ThemeMode::Dark, "Dark"), (ThemeMode::Light, "Light"), (ThemeMode::System, "System")],
+                ) {
+                    let mut next = self.backend.settings().clone();
+                    next.theme_mode = mode;
+                    self.backend.set_settings(next);
+                    Theme::apply(ui.ctx(), mode);
+                }
 
                 ui.add_space(16.0);
                 settings_heading(ui, "Note sounds", "Playback and the on-screen piano are not affected.");
@@ -488,70 +493,51 @@ impl eframe::App for RuScoreApp {
                 }
 
                 ui.add_space(16.0);
-                settings_heading(
-                    ui,
-                    "LilyPond executable",
-                    "Leave blank to use `lilypond` from PATH.",
-                );
-                egui::Grid::new("settings_lilypond_grid")
-                    .num_columns(2)
-                    .spacing([12.0, 8.0])
-                    .show(ui, |ui| {
-                        ui.label("Path");
-                        ui.horizontal(|ui| {
-                            let edit = ui.add(
-                                egui::TextEdit::singleline(&mut self.settings_draft_lilypond)
-                                    .desired_width(300.0)
-                                    .hint_text("lilypond"),
-                            );
-                            if self.settings_needs_focus {
-                                edit.request_focus();
-                                self.settings_needs_focus = false;
+                settings_heading(ui, "LilyPond program", "Leave blank to use `lilypond` from PATH.");
+                ui.horizontal(|ui| {
+                    let edit = ui.add(field(
+                        egui::TextEdit::singleline(&mut self.settings_draft_lilypond)
+                            .desired_width(ui.available_width() - 96.0)
+                            .hint_text("lilypond"),
+                    ));
+                    apply_paths |= edit.lost_focus();
+                    if self.settings_needs_focus {
+                        edit.request_focus();
+                        self.settings_needs_focus = false;
+                    }
+                    if ui.button("Browse...").on_hover_text("Locate the lilypond program").clicked() {
+                        if let Some(path) = rfd::FileDialog::new().pick_file() {
+                            self.settings_draft_lilypond = path.to_string_lossy().to_string();
+                            apply_paths = true;
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui
+                        .button("Detect")
+                        .on_hover_text("Search PATH and common install locations")
+                        .clicked()
+                    {
+                        match ruscore_lilypond::detect_lilypond_path() {
+                            Some(found) => {
+                                self.settings_draft_lilypond = found.to_string_lossy().to_string();
+                                self.backend.set_status(
+                                    format!("Found LilyPond at {}", found.display()),
+                                    false,
+                                );
+                                apply_paths = true;
                             }
-                            if ui
-                                .button("Browse...")
-                                .on_hover_text("Locate the lilypond executable")
-                                .clicked()
-                            {
-                                if let Some(path) = rfd::FileDialog::new().pick_file() {
-                                    self.settings_draft_lilypond = path.to_string_lossy().to_string();
-                                }
-                            }
-                        });
-                        ui.end_row();
-
-                        ui.label("");
-                        ui.horizontal(|ui| {
-                            if ui
-                                .button("Auto-detect")
-                                .on_hover_text("Search PATH and common install locations")
-                                .clicked()
-                            {
-                                match ruscore_lilypond::detect_lilypond_path() {
-                                    Some(found) => {
-                                        self.settings_draft_lilypond =
-                                            found.to_string_lossy().to_string();
-                                        self.backend.set_status(
-                                            format!("Found LilyPond at {}", found.display()),
-                                            false,
-                                        );
-                                    }
-                                    None => {
-                                        self.backend.set_status(
-                                            "LilyPond not found on PATH or standard install folders",
-                                            true,
-                                        );
-                                    }
-                                }
-                            }
-                            if !self.settings_draft_lilypond.is_empty()
-                                && ui.button("Clear").clicked()
-                            {
-                                self.settings_draft_lilypond.clear();
-                            }
-                        });
-                        ui.end_row();
-                    });
+                            None => self.backend.set_status(
+                                "LilyPond not found on PATH or standard install folders",
+                                true,
+                            ),
+                        }
+                    }
+                    if !self.settings_draft_lilypond.is_empty() && ui.button("Clear").clicked() {
+                        self.settings_draft_lilypond.clear();
+                        apply_paths = true;
+                    }
+                });
 
                 ui.add_space(16.0);
                 settings_heading(
@@ -559,68 +545,45 @@ impl eframe::App for RuScoreApp {
                     "SoundFont (.sf2, .sf3)",
                     "Leave blank to use the built-in synthesizer.",
                 );
-                egui::Grid::new("settings_soundfont_grid")
-                    .num_columns(2)
-                    .spacing([12.0, 8.0])
-                    .show(ui, |ui| {
-                        ui.label("Path");
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.settings_draft_soundfont)
-                                    .desired_width(300.0)
-                                    .hint_text("Built-in synth"),
-                            );
-                            if ui
-                                .button("Browse...")
-                                .on_hover_text("Select a SoundFont (.sf2 or .sf3) file for richer playback")
-                                .clicked()
-                            {
-                                if let Some(path) = rfd::FileDialog::new()
-                                    .add_filter("SoundFont", &["sf2", "sf3"])
-                                    .pick_file()
-                                {
-                                    self.settings_draft_soundfont =
-                                        path.to_string_lossy().to_string();
-                                }
-                            }
-                        });
-                        ui.end_row();
-
-                        if !self.settings_draft_soundfont.is_empty() {
-                            ui.label("");
-                            if ui.button("Clear").clicked() {
-                                self.settings_draft_soundfont.clear();
-                            }
-                            ui.end_row();
-                        }
-                    });
-
-                ui.add_space(18.0);
-                ui.separator();
-                ui.add_space(8.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // Right to left: Save is the primary action at the right edge.
+                ui.horizontal(|ui| {
+                    let edit = ui.add(field(
+                        egui::TextEdit::singleline(&mut self.settings_draft_soundfont)
+                            .desired_width(ui.available_width() - 96.0)
+                            .hint_text("Built-in synth"),
+                    ));
+                    apply_paths |= edit.lost_focus();
                     if ui
-                        .add(
-                            egui::Button::new(egui::RichText::new("Save").color(egui::Color32::WHITE))
-                                .fill(Theme::ACCENT),
-                        )
+                        .button("Browse...")
+                        .on_hover_text("Select a SoundFont (.sf2 or .sf3) file for richer playback")
                         .clicked()
                     {
-                        let mut next = self.backend.settings().clone();
-                        next.lilypond_path = self.settings_draft_lilypond.trim().to_string();
-                        next.soundfont_path = self.settings_draft_soundfont.trim().to_string();
-                        self.backend.set_settings(next);
-                        if !self.backend.status_message().is_some_and(|(_, err)| err) {
-                            self.backend.set_status("Settings saved", false);
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("SoundFont", &["sf2", "sf3"])
+                            .pick_file()
+                        {
+                            self.settings_draft_soundfont = path.to_string_lossy().to_string();
+                            apply_paths = true;
                         }
-                        close_settings = true;
                     }
-                    if ui.button("Close (Esc)").clicked() {
+                });
+                if !self.settings_draft_soundfont.is_empty() && ui.button("Clear").clicked() {
+                    self.settings_draft_soundfont.clear();
+                    apply_paths = true;
+                }
+
+                if let Some((message, true)) = self.backend.status_message() {
+                    ui.add_space(8.0);
+                    ui.colored_label(Theme::error_text(ui.visuals()), message);
+                }
+                footer(ui, |ui| {
+                    if ui.button("Close").on_hover_text("Esc").clicked() {
                         close_settings = true;
                     }
                 });
             });
+            if apply_paths || close_settings || modal.should_close() {
+                self.apply_settings_paths();
+            }
             if modal.should_close() || close_settings {
                 self.show_settings = false;
                 self.settings_needs_focus = false;
@@ -629,34 +592,24 @@ impl eframe::App for RuScoreApp {
 
         if self.show_recovery {
             let mut close_recovery = false;
-            egui::Modal::new(egui::Id::unique("recovery_modal")).show(ui.ctx(), |ui| {
-                ui.set_min_width(360.0);
-                ui.heading("Recover Unsaved Score");
-                ui.add_space(6.0);
+            dialog(ui.ctx(), "recovery_modal", "Recover unsaved score", DIALOG_QUESTION, |ui| {
                 ui.label(
                     "An auto-saved snapshot from a previous session was found. Would you like to recover it?",
                 );
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new("Recover").color(egui::Color32::WHITE),
-                            )
-                            .fill(Theme::ACCENT),
-                        )
-                        .clicked()
-                    {
+                footer(ui, |ui| {
+                    if ui.add(primary_button("Recover")).clicked() {
                         if self.backend.recover_autosave() {
                             self.editor_page.reset_selection();
                             self.show_start = false;
                         }
                         close_recovery = true;
                     }
-                    if ui.button("Discard").clicked() {
-                        Backend::clear_recovery_file();
-                        close_recovery = true;
-                    }
+                    footer_left(ui, |ui| {
+                        if ui.button("Discard").clicked() {
+                            Backend::clear_recovery_file();
+                            close_recovery = true;
+                        }
+                    });
                 });
             });
             if close_recovery {
@@ -671,10 +624,10 @@ impl eframe::App for RuScoreApp {
 
 /// Heading and muted hint for one group of the settings dialog.
 fn settings_heading(ui: &mut egui::Ui, title: &str, hint: &str) {
-    ui.label(egui::RichText::new(title).size(14.0).strong());
+    section_title(ui, title);
     ui.label(
         egui::RichText::new(hint)
-            .size(12.0)
+            .size(TEXT_HINT)
             .color(Theme::muted_text(ui.visuals())),
     );
     ui.add_space(6.0);

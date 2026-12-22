@@ -1,5 +1,10 @@
 //! The New Score wizard: instruments, then music settings, then titles and credits.
 
+use crate::theme::TEXT_SECTION;
+use crate::widgets::controls::{
+    dialog, field, footer, footer_left, primary_button, section_title, segmented, toggle,
+    DIALOG_WIDE,
+};
 use crate::fonts::ui_text;
 use crate::icons::{icon_button, Icon};
 use crate::widgets::tab_options::tab_options;
@@ -78,18 +83,13 @@ impl NewScoreWizard {
         let mut create = false;
         let screen = ctx.content_rect().size();
 
-        let modal = egui::Modal::new(egui::Id::unique("new_score_wizard")).show(ctx, |ui| {
-            ui.set_width((screen.x - 48.0).clamp(280.0, 700.0));
-            ui.heading("New Score");
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                for (i, label) in STEPS.iter().enumerate() {
-                    if ui.selectable_label(self.step == i, *label).clicked() {
-                        self.go_to(i);
-                    }
-                }
-            });
-            ui.separator();
+        let modal = dialog(ctx, "new_score_wizard", "New score", DIALOG_WIDE, |ui| {
+            let mut step = self.step;
+            let steps: Vec<(usize, &str)> = STEPS.iter().copied().enumerate().collect();
+            if segmented(ui, &mut step, &steps) {
+                self.go_to(step);
+            }
+            ui.add_space(8.0);
 
             // A fixed height keeps the buttons in place from step to step.
             let body = egui::vec2(ui.available_width(), (screen.y - 230.0).clamp(140.0, 400.0));
@@ -103,33 +103,25 @@ impl NewScoreWizard {
             });
             self.needs_focus = false;
 
-            ui.separator();
             let problem = self.setup.problem();
-            ui.horizontal(|ui| {
-                if ui.button("Cancel").on_hover_text("Esc").clicked() {
-                    cancel = true;
+            footer(ui, |ui| {
+                create = ui
+                    .add_enabled(problem.is_none(), primary_button("Create"))
+                    .on_hover_text("Ctrl+Enter")
+                    .clicked();
+                let last = self.step + 1 == STEPS.len();
+                if ui.add_enabled(!last, egui::Button::new("Next")).clicked() {
+                    self.go_to(self.step + 1);
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let label = egui::RichText::new("Create").color(egui::Color32::WHITE);
-                    create = ui
-                        .add_enabled(
-                            problem.is_none(),
-                            egui::Button::new(label).fill(Theme::ACCENT),
-                        )
-                        .on_hover_text("Ctrl+Enter")
-                        .clicked();
-                    let last = self.step + 1 == STEPS.len();
-                    if ui.add_enabled(!last, egui::Button::new("Next")).clicked() {
-                        self.go_to(self.step + 1);
-                    }
-                    if ui
-                        .add_enabled(self.step > 0, egui::Button::new("Back"))
-                        .clicked()
-                    {
-                        self.go_to(self.step - 1);
+                if ui.add_enabled(self.step > 0, egui::Button::new("Back")).clicked() {
+                    self.go_to(self.step - 1);
+                }
+                footer_left(ui, |ui| {
+                    if ui.button("Cancel").on_hover_text("Esc").clicked() {
+                        cancel = true;
                     }
                     if let Some(problem) = &problem {
-                        ui.colored_label(Theme::ERROR_TEXT, problem);
+                        ui.colored_label(Theme::error_text(ui.visuals()), problem);
                     }
                 });
             });
@@ -150,7 +142,7 @@ impl NewScoreWizard {
     }
 
     fn instruments_step(&mut self, ui: &mut egui::Ui) {
-        ui.label(egui::RichText::new("Start from a template").size(14.0).strong());
+        ui.label(egui::RichText::new("Start from a template").size(TEXT_SECTION).strong());
         ui.horizontal_wrapped(|ui| {
             for template in TEMPLATES {
                 let layout = |c: &InstrumentChoice| (c.preset.id, c.tab.map(|t| t.layout));
@@ -160,7 +152,7 @@ impl NewScoreWizard {
                     .iter()
                     .map(layout)
                     .eq(template.choices().iter().map(layout));
-                if ui.selectable_label(active, template.name).clicked() {
+                if toggle(ui, active, template.name).clicked() {
                     self.setup.instruments = template.choices();
                 }
             }
@@ -174,9 +166,9 @@ impl NewScoreWizard {
     }
 
     fn instrument_picker(&mut self, ui: &mut egui::Ui, height: f32) {
-        ui.label(egui::RichText::new("Add instruments").size(14.0).strong());
+        ui.label(egui::RichText::new("Add instruments").size(TEXT_SECTION).strong());
         let search = ui.add(
-            egui::TextEdit::singleline(&mut self.search)
+            field(egui::TextEdit::singleline(&mut self.search))
                 .hint_text("Search")
                 .desired_width(f32::INFINITY),
         );
@@ -212,14 +204,22 @@ impl NewScoreWizard {
                 let mut family = "";
                 for item in found {
                     if item.family != family {
+                        if !family.is_empty() {
+                            ui.add_space(8.0);
+                        }
                         family = item.family;
-                        muted(ui, family);
+                        family_heading(ui, family);
                     }
-                    if ui
-                        .add_enabled(room, egui::Button::new(ui_text(item.name)).frame(false))
-                        .on_hover_text("Click to add")
-                        .clicked()
-                    {
+                    // Indented, so the names read as belonging to the heading above.
+                    let clicked = ui
+                        .horizontal(|ui| {
+                            ui.add_space(16.0);
+                            ui.add_enabled(room, egui::Button::new(ui_text(item.name)).frame(false))
+                                .on_hover_text("Click to add")
+                                .clicked()
+                        })
+                        .inner;
+                    if clicked {
                         add = Some(item);
                     }
                 }
@@ -231,7 +231,7 @@ impl NewScoreWizard {
 
     fn chosen_instruments(&mut self, ui: &mut egui::Ui, height: f32) {
         let count = self.setup.instruments.len();
-        ui.label(egui::RichText::new(format!("In this score ({count})")).size(14.0).strong());
+        ui.label(egui::RichText::new(format!("In this score ({count})")).size(TEXT_SECTION).strong());
         let names = self.setup.resolved_names();
         let mut swap = None;
         let mut remove = None;
@@ -249,13 +249,13 @@ impl NewScoreWizard {
                     let name = ui_text(&name);
                     ui.horizontal(|ui| {
                         ui.add(
-                            egui::TextEdit::singleline(&mut choice.name)
+                            field(egui::TextEdit::singleline(&mut choice.name))
                                 .hint_text(name.as_str())
-                                .desired_width((ui.available_width() - 96.0).max(60.0)),
+                                .desired_width((ui.available_width() - 108.0).max(60.0)),
                         )
                         .on_hover_text(format!("{} (type to rename)", ui_text(choice.preset.name)));
                         let mut button = |icon, enabled, tip: String| {
-                            icon_button(ui, icon, 20.0, false, enabled, &tip).clicked() && enabled
+                            icon_button(ui, icon, 28.0, false, enabled, &tip).clicked() && enabled
                         };
                         if button(Icon::MoveUp, i > 0, format!("Move {name} up")) {
                             swap = Some((i, i - 1));
@@ -300,21 +300,18 @@ impl NewScoreWizard {
                                 ui.selectable_value(&mut self.setup.fifths, fifths, label);
                             }
                         });
-                    ui.selectable_value(&mut self.setup.minor, false, "Major");
-                    ui.selectable_value(&mut self.setup.minor, true, "Minor");
+                    segmented(ui, &mut self.setup.minor, &[(false, "Major"), (true, "Minor")]);
                 });
                 ui.end_row();
 
                 ui.label("Time signature");
                 ui.vertical(|ui| {
-                    ui.horizontal(|ui| {
-                        for (n, d) in METERS {
-                            let active = (self.setup.numerator, self.setup.denominator) == (n, d);
-                            if ui.selectable_label(active, format!("{n}/{d}")).clicked() {
-                                (self.setup.numerator, self.setup.denominator) = (n, d);
-                            }
-                        }
-                    });
+                    let mut meter = (self.setup.numerator, self.setup.denominator);
+                    let meters: Vec<_> =
+                        METERS.iter().map(|&(n, d)| ((n, d), format!("{n}/{d}"))).collect();
+                    if segmented(ui, &mut meter, &meters) {
+                        (self.setup.numerator, self.setup.denominator) = meter;
+                    }
                     ui.horizontal(|ui| {
                         muted(ui, "Other:");
                         ui.add(egui::DragValue::new(&mut self.setup.numerator).range(1..=32));
@@ -419,7 +416,7 @@ impl NewScoreWizard {
                     let width = (ui.available_width() - 8.0).clamp(120.0, 420.0);
                     let edit = ui
                         .add(
-                            egui::TextEdit::singleline(value)
+                            field(egui::TextEdit::singleline(value))
                                 .hint_text(hint)
                                 .desired_width(width),
                         )
@@ -431,6 +428,18 @@ impl NewScoreWizard {
                 }
             });
     }
+}
+
+/// The name of an instrument family, on a band across the list.
+fn family_heading(ui: &mut egui::Ui, family: &str) {
+    egui::Frame::new()
+        .fill(Theme::ghost_hover(ui.visuals()))
+        .corner_radius(egui::CornerRadius::same(4))
+        .inner_margin(egui::Margin::symmetric(8, 3))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            section_title(ui, family);
+        });
 }
 
 fn muted(ui: &mut egui::Ui, text: &str) {

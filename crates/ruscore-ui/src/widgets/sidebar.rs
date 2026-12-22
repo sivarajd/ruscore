@@ -45,7 +45,7 @@ pub fn section(
         };
         ui.painter()
             .add(Shape::convex_polygon(points, visuals.text_color(), Stroke::NONE));
-        ui.label(egui::RichText::new(title).size(13.0).strong());
+        ui.label(egui::RichText::new(title).size(crate::theme::TEXT_SECTION).strong());
     });
 
     let row = Rect::from_min_max(
@@ -107,6 +107,10 @@ pub fn grid_cell(
     painter.line_segment([rect.left_top(), rect.left_bottom()], line);
     painter.line_segment([rect.right_top(), rect.right_bottom()], line);
     painter.line_segment([rect.left_bottom(), rect.right_bottom()], line);
+    if selected {
+        let ring = Stroke::new(1.0, Theme::ACCENT);
+        painter.rect_stroke(rect, CornerRadius::ZERO, ring, egui::StrokeKind::Inside);
+    }
     let fg = if !enabled {
         visuals.weak_text_color()
     } else if selected {

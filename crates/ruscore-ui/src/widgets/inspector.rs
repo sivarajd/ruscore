@@ -16,7 +16,7 @@ const LABEL_W: f32 = 108.0;
 /// A fixed-width label cell at the start of a Properties row.
 fn prop_label(ui: &mut egui::Ui, text: &str) {
     ui.allocate_ui_with_layout(
-        egui::vec2(LABEL_W, 24.0),
+        egui::vec2(LABEL_W, 28.0),
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
             // Without this the cell shrinks to its text and the controls stop lining up.
@@ -24,6 +24,11 @@ fn prop_label(ui: &mut egui::Ui, text: &str) {
             ui.label(text);
         },
     );
+}
+
+/// Start a button row in line with the controls above it.
+fn action_indent(ui: &mut egui::Ui) {
+    ui.add_space(LABEL_W + ui.spacing().item_spacing.x);
 }
 
 /// Right MuseScore-style Properties / Inspector panel (F8).
@@ -109,7 +114,7 @@ impl Inspector {
         let part = *part;
         ui.horizontal(|ui| {
             prop_label(ui, "New staff");
-            ui.menu_button("Add Staff...", |ui| {
+            ui.menu_button("Add staff...", |ui| {
                 for (label, clef) in [
                     ("Treble clef", Clef::Treble),
                     ("Bass clef", Clef::Bass),
@@ -151,12 +156,15 @@ impl Inspector {
             ui.add(
                 egui::DragValue::new(&mut self.transpose_semitones).range(-24..=24).suffix(" st"),
             );
-            if ui.button("Apply").on_hover_text("Transpose this staff by this amount").clicked() {
+        });
+        ui.horizontal(|ui| {
+            action_indent(ui);
+            if ui.button("Transpose staff").on_hover_text("Transpose this staff by this amount").clicked() {
                 backend.set_transpose(part, *staff, self.transpose_semitones);
             }
         });
         if ui
-            .add_enabled(names.len() > 1, egui::Button::new("Delete Instrument"))
+            .add_enabled(names.len() > 1, egui::Button::new("Delete instrument"))
             .on_hover_text("Delete this instrument and all its staves")
             .clicked()
         {
@@ -207,7 +215,6 @@ impl Inspector {
     pub fn ui(&mut self, ui: &mut egui::Ui, backend: &mut Backend) {
 
         ui.heading("Properties");
-        Theme::flatten_buttons(ui, true);
         ui.add_space(4.0);
 
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -266,6 +273,8 @@ impl Inspector {
                                     .map(format_chord_symbol)
                                     .unwrap_or_default();
                             }
+                            // Enter in the field counts as pressing the button below it.
+                            let mut enter = false;
                             ui.horizontal(|ui| {
                                 prop_label(ui, "Chord");
                                 let resp = ui.add(
@@ -273,9 +282,12 @@ impl Inspector {
                                         .desired_width(90.0)
                                         .hint_text("e.g. Cmaj7"),
                                 );
-                                let enter =
+                                enter =
                                     resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                if enter || ui.button("Set").clicked() {
+                            });
+                            ui.horizontal(|ui| {
+                                action_indent(ui);
+                                if enter || ui.button("Set chord").clicked() {
                                     let parsed = parse_chord_symbol(&self.chord_input);
                                     backend.set_chord_symbol(&addr, parsed);
                                 }
@@ -397,7 +409,7 @@ impl Inspector {
                 )
             };
 
-            section(ui, "Score Settings", "Score Settings", true, |ui| {
+            section(ui, "Score Settings", "Score settings", true, |ui| {
                     ui.horizontal(|ui| {
                         prop_label(ui, "Time");
                         let (mut num, mut den) = (ts_num, ts_den);
@@ -437,11 +449,11 @@ impl Inspector {
                             });
                     });
                     ui.horizontal(|ui| {
-                        prop_label(ui, "Bars / Line");
+                        prop_label(ui, "Bars / line");
                         let mut bpl = backend.bars_per_line();
                         if ui
                             .add(egui::DragValue::new(&mut bpl).range(1..=16))
-                            .on_hover_text("Number of measures per system row (also used for PDF export)")
+                            .on_hover_text("Number of bars per line (also used for PDF export)")
                             .changed()
                         {
                             backend.set_bars_per_line(bpl);
@@ -449,7 +461,7 @@ impl Inspector {
                     });
                     ui.label(
                         egui::RichText::new(format!(
-                            "{part_count} part(s) · {measure_count} measure(s)"
+                            "{part_count} instrument(s) · {measure_count} bar(s)"
                         ))
                         .small()
                         .color(Theme::muted_text(ui.visuals())),
@@ -461,8 +473,8 @@ impl Inspector {
             self.tablature_section(ui, backend);
 
             // Structure controls (all state persisted in Inspector struct!)
-            section(ui, "Instruments & Staves", "Instruments & Staves", false, |ui| {
-                    ui.label("Add Instrument:");
+            section(ui, "Instruments & Staves", "Instruments and staves", false, |ui| {
+                    ui.label("Add instrument");
                     let chosen = &INSTRUMENTS[self.new_instrument_idx.min(INSTRUMENTS.len() - 1)];
                     egui::ComboBox::from_id_salt("add_instrument")
                         .selected_text(crate::fonts::ui_text(chosen.name))
@@ -498,7 +510,7 @@ impl Inspector {
                                 .hint_text("Name (optional)")
                                 .desired_width(130.0),
                         );
-                        if ui.button("Add").clicked()
+                        if ui.button("Add instrument").clicked()
                             && backend.add_instrument_with_tab(
                                 chosen,
                                 &self.new_part_name,
@@ -519,7 +531,7 @@ impl Inspector {
             let active_meas = self.selected.as_ref().map_or(0, |a| a.measure);
             let active_part = self.selected.as_ref().map_or(0, |a| a.part);
             let active_staff = self.selected.as_ref().map_or(0, |a| a.staff);
-            section(ui, "measure", &format!("Measure {}", active_meas + 1), false, |ui| {
+            section(ui, "measure", &format!("Bar {}", active_meas + 1), false, |ui| {
                     let meas_info = backend
                         .score()
                         .parts
@@ -539,7 +551,7 @@ impl Inspector {
                         meas_info
                     {
                         ui.horizontal(|ui| {
-                            prop_label(ui, "Right Barline");
+                            prop_label(ui, "Right barline");
                             egui::ComboBox::from_id_salt("insp_barline_right")
                                 .selected_text(barline_label(&bl_right))
                                 .show_ui(ui, |ui| {
@@ -563,7 +575,7 @@ impl Inspector {
                                 });
                         });
                         ui.horizontal(|ui| {
-                            prop_label(ui, "Left Barline");
+                            prop_label(ui, "Left barline");
                             egui::ComboBox::from_id_salt("insp_barline_left")
                                 .selected_text(barline_label(&bl_left))
                                 .show_ui(ui, |ui| {
@@ -586,6 +598,8 @@ impl Inspector {
                             self.rehearsal_meas = Some(active_meas);
                             self.rehearsal_input = reh.clone().unwrap_or_default();
                         }
+                        // Enter in the field counts as pressing the button below it.
+                        let mut enter = false;
                         ui.horizontal(|ui| {
                             prop_label(ui, "Rehearsal");
                             let resp = ui.add(
@@ -593,9 +607,12 @@ impl Inspector {
                                     .desired_width(60.0)
                                     .hint_text("A, B..."),
                             );
-                            let enter =
+                            enter =
                                 resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            if enter || ui.button("Set").clicked() {
+                        });
+                        ui.horizontal(|ui| {
+                            action_indent(ui);
+                            if enter || ui.button("Set mark").clicked() {
                                 backend.set_rehearsal_mark(
                                     active_meas,
                                     Some(self.rehearsal_input.clone()),
@@ -692,7 +709,7 @@ impl Inspector {
                 self.meta_copyright = m.copyright.clone();
                 self.meta_revision = rev;
             }
-            section(ui, "Score Metadata", "Score Metadata", false, |ui| {
+            section(ui, "Score Metadata", "Score details", false, |ui| {
                     let mut submit = false;
                     ui.horizontal(|ui| {
                         prop_label(ui, "Title");
@@ -745,9 +762,9 @@ impl Inspector {
                         }
                     });
                     let apply_label = if self.meta_dirty {
-                        "Apply Metadata *"
+                        "Apply details *"
                     } else {
-                        "Apply Metadata"
+                        "Apply details"
                     };
                     if (ui.button(apply_label).clicked() || submit)
                         && backend.set_metadata(
@@ -792,9 +809,9 @@ fn barline_label(b: &Barline) -> &'static str {
         Barline::Normal => "Normal",
         Barline::Double => "Double",
         Barline::Final => "Final",
-        Barline::RepeatStart => "Repeat Start |:",
-        Barline::RepeatEnd => "Repeat End :|",
-        Barline::RepeatBoth => "Repeat Both :|:",
+        Barline::RepeatStart => "Repeat start |:",
+        Barline::RepeatEnd => "Repeat end :|",
+        Barline::RepeatBoth => "Repeat both :|:",
         Barline::Dashed => "Dashed",
         Barline::Dotted => "Dotted",
         Barline::Invisible => "Invisible",

@@ -1,5 +1,6 @@
 //! Controls for tablature: layout, tuning, and capo.
 
+use crate::widgets::controls::segmented;
 use ruscore_core::tab::{TabLayout, TabOptions, Tuning, MAX_CAPO};
 
 const LAYOUTS: [(TabLayout, &str, &str); 3] = [
@@ -10,12 +11,8 @@ const LAYOUTS: [(TabLayout, &str, &str); 3] = [
 
 /// Choose how a new instrument is written. `id` keeps repeated controls apart.
 pub fn tab_options(ui: &mut egui::Ui, id: egui::Id, options: &mut TabOptions, tunings: &'static [Tuning]) {
-    ui.horizontal_wrapped(|ui| {
-        for (layout, label, hint) in LAYOUTS {
-            ui.selectable_value(&mut options.layout, layout, label)
-                .on_hover_text(hint);
-        }
-    });
+    let choices = LAYOUTS.map(|(layout, label, _)| (layout, label));
+    segmented(ui, &mut options.layout, &choices);
     if options.layout != TabLayout::Notation {
         ui.horizontal(|ui| {
             let mut strings = options.tuning.strings.to_vec();

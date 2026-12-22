@@ -42,6 +42,8 @@ pub enum Icon {
     Delete,
     Filter,
     Piano,
+    Settings,
+    Keyboard,
 }
 
 /// Paint an `Icon` centered inside `rect` using `color`.
@@ -61,6 +63,29 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
     let thin = Stroke::new((s * 0.075).max(1.0), color);
 
     match icon {
+        Icon::Settings => {
+            // A gear: eight teeth around a ring, with a hole in the middle.
+            let tooth = Stroke::new(s * 0.15, color);
+            for i in 0..8 {
+                let dir = egui::Vec2::angled(i as f32 * std::f32::consts::TAU / 8.0);
+                painter.line_segment([c + dir * s * 0.24, c + dir * s * 0.38], tooth);
+            }
+            painter.circle_stroke(c, s * 0.23, stroke);
+            painter.circle_stroke(c, s * 0.09, thin);
+        }
+        Icon::Keyboard => {
+            let case = Rect::from_center_size(c, vec2(s * 0.84, s * 0.56));
+            painter.rect_stroke(case, s * 0.08, thin, egui::StrokeKind::Middle);
+            for (row, keys) in [(-0.14, 4), (0.0, 3)] {
+                for k in 0..keys {
+                    let x = (k as f32 - (keys - 1) as f32 / 2.0) * s * 0.17;
+                    let key = Rect::from_center_size(c + vec2(x, row * s), vec2(s * 0.08, s * 0.08));
+                    painter.rect_filled(key, 0.0, color);
+                }
+            }
+            let space = c.y + s * 0.14;
+            painter.line_segment([pos2(c.x - s * 0.20, space), pos2(c.x + s * 0.20, space)], thin);
+        }
         Icon::Home => {
             let roof = vec![
                 pos2(c.x - s * 0.36, c.y - s * 0.02),
@@ -453,7 +478,7 @@ fn flat_chrome(ui: &Ui, response: &Response, selected: bool, enabled: bool) -> (
         return (Color32::TRANSPARENT, Stroke::NONE);
     }
     let focus = if response.has_focus() {
-        Stroke::new(1.5, crate::Theme::ACCENT)
+        Stroke::new(2.0, crate::Theme::ACCENT_HOVER)
     } else {
         Stroke::NONE
     };

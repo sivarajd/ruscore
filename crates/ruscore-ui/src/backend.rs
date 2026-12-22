@@ -445,7 +445,7 @@ impl Backend {
     /// Start a plain one-staff score without asking for any settings.
     pub fn new_score(&mut self) {
         self.start_score(AppScore::default_score());
-        self.set_status("Created new score (4/4, 8 measures)", false);
+        self.set_status("Created new score (4/4, 8 bars)", false);
     }
 
     fn start_score(&mut self, app: AppScore) {
@@ -484,11 +484,11 @@ impl Backend {
             Ok(_) => {
                 self.dirty = true;
                 self.score_revision = self.score_revision.wrapping_add(1);
-                self.set_status(format!("Deleted measure {}", measure + 1), false);
+                self.set_status(format!("Deleted bar {}", measure + 1), false);
                 true
             }
             Err(e) => {
-                self.set_status(format!("Delete measure failed: {e}"), true);
+                self.set_status(format!("Delete bar failed: {e}"), true);
                 false
             }
         }
@@ -1323,11 +1323,11 @@ impl Backend {
             Ok(_) => {
                 self.dirty = true;
                 self.score_revision = self.score_revision.wrapping_add(1);
-                self.set_status(format!("Pasted measure into bar {}", measure + 1), false);
+                self.set_status(format!("Pasted into bar {}", measure + 1), false);
                 true
             }
             Err(e) => {
-                self.set_status(format!("Measure paste failed: {e}"), true);
+                self.set_status(format!("Bar paste failed: {e}"), true);
                 false
             }
         }

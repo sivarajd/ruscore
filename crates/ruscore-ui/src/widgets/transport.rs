@@ -1,4 +1,5 @@
 use crate::icons::{icon_button, icon_text_button, Icon};
+use crate::widgets::controls::selected;
 use crate::{Backend, Theme};
 
 /// Bottom MuseScore-style transport & status bar with vector icons.
@@ -29,6 +30,7 @@ impl Transport {
 
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
+            Theme::flatten_buttons(ui);
 
             if icon_button(ui, Icon::Rewind, 28.0, false, true, "Rewind to start (Home)")
                 .clicked()
@@ -54,29 +56,7 @@ impl Transport {
             ui.separator();
 
             let metro = backend.metronome_enabled();
-            let metro_btn = egui::Button::new(
-                egui::RichText::new("Metronome")
-                    .small()
-                    .color(if metro {
-                        Theme::accent_soft_fg(ui.visuals())
-                    } else {
-                        ui.visuals().text_color()
-                    }),
-            )
-            .fill(if metro {
-                Theme::accent_soft(ui.visuals())
-            } else {
-                ui.visuals().widgets.inactive.bg_fill
-            })
-            .stroke(egui::Stroke::new(
-                1.0,
-                if metro {
-                    Theme::ACCENT
-                } else {
-                    Theme::border(ui.visuals())
-                },
-            ))
-            .min_size(egui::vec2(72.0, 26.0));
+            let metro_btn = selected(egui::Button::new("Metronome"), metro);
             if ui
                 .add(metro_btn)
                 .on_hover_text("Toggle metronome click track during playback")
@@ -126,9 +106,9 @@ impl Transport {
 
             // Reserve space on the right so mode badge never clips.
             let mode_badge = if note_input_active {
-                ("NOTE INPUT (N)", Theme::ACCENT)
+                ("Note input (N)", Theme::link(ui.visuals()))
             } else {
-                ("NORMAL", Theme::muted_text(ui.visuals()))
+                ("Normal", Theme::muted_text(ui.visuals()))
             };
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -141,9 +121,9 @@ impl Transport {
                 );
                 ui.separator();
                 let (ins_text, ins_color) = if insert_mode {
-                    ("INSERT (I)", Theme::insert_text(ui.visuals()))
+                    ("Insert (I)", Theme::insert_text(ui.visuals()))
                 } else {
-                    ("OVERWRITE", Theme::muted_text(ui.visuals()))
+                    ("Overwrite", Theme::muted_text(ui.visuals()))
                 };
                 ui.label(egui::RichText::new(ins_text).small().strong().color(ins_color));
                 ui.separator();
@@ -159,17 +139,13 @@ impl Transport {
                         egui::RichText::new(format!("Bar {}", addr.measure + 1))
                             .small()
                             .strong()
-                            .color(if ui.visuals().dark_mode {
-                                Theme::ACCENT_HOVER
-                            } else {
-                                Theme::ACCENT
-                            }),
+                            .color(Theme::link(ui.visuals())),
                     );
                 }
                 ui.separator();
                 if let Some((msg, is_error)) = backend.status_message() {
                     let color = if is_error {
-                        Theme::ERROR_TEXT
+                        Theme::error_text(ui.visuals())
                     } else {
                         Theme::muted_text(ui.visuals())
                     };

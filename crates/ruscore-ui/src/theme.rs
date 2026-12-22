@@ -27,72 +27,127 @@ impl ThemeMode {
     }
 }
 
-/// MuseScore-inspired dark studio theme tokens.
+/// Height of every button, field, drop-down and stepper.
+pub const CONTROL_H: f32 = 28.0;
+
+/// Text sizes; nothing is smaller than [`TEXT_HINT`].
+pub const TEXT_TITLE: f32 = 18.0;
+pub const TEXT_SECTION: f32 = 14.0;
+pub const TEXT_BODY: f32 = 13.0;
+pub const TEXT_HINT: f32 = 12.0;
+
+/// Shared colors and control styles (see `DESIGN.md`).
 pub struct Theme;
 
+/// The colors that differ between light and dark.
+struct Tokens {
+    window: Color32,
+    panel: Color32,
+    canvas: Color32,
+    field: Color32,
+    hover: Color32,
+    border: Color32,
+}
+
 impl Theme {
-    pub const ACCENT: Color32 = Color32::from_rgb(38, 128, 235);
+    pub const ACCENT: Color32 = Color32::from_rgb(26, 109, 212);
     pub const ACCENT_HOVER: Color32 = Color32::from_rgb(64, 148, 245);
     pub const ACCENT_SOFT: Color32 = Color32::from_rgb(48, 72, 104);
     pub const INSERT: Color32 = Color32::from_rgb(204, 118, 28);
     pub const INSERT_TEXT: Color32 = Color32::from_rgb(235, 148, 52);
     pub const PLAYHEAD: Color32 = Color32::from_rgb(56, 193, 114);
-    pub const PANEL_BG: Color32 = Color32::from_rgb(36, 38, 42);
-    pub const TOOLBAR_BG: Color32 = Color32::from_rgb(44, 47, 52);
-    pub const CANVAS_BG: Color32 = Color32::from_rgb(43, 46, 51);
     pub const BORDER: Color32 = Color32::from_rgb(62, 66, 74);
     pub const MUTED_TEXT: Color32 = Color32::from_rgb(154, 160, 170);
-    pub const ERROR_TEXT: Color32 = Color32::from_rgb(242, 108, 108);
-    pub const SUCCESS_TEXT: Color32 = Color32::from_rgb(112, 204, 142);
 
     pub fn dark() -> egui::Visuals {
-        let mut visuals = egui::Visuals::dark();
-        visuals.window_fill = Color32::from_rgb(32, 34, 38);
-        visuals.panel_fill = Self::PANEL_BG;
-        visuals.extreme_bg_color = Self::CANVAS_BG;
-        visuals.faint_bg_color = Color32::from_rgb(42, 45, 50);
-        visuals.selection.bg_fill = Self::ACCENT;
-        visuals.selection.stroke = Stroke::new(1.0, Color32::WHITE);
-        visuals.widgets.inactive.bg_fill = Color32::from_rgb(52, 56, 63);
-        visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(46, 50, 56);
-        visuals.widgets.inactive.corner_radius = CornerRadius::same(4);
-        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, Self::BORDER);
-        visuals.widgets.hovered.bg_fill = Color32::from_rgb(66, 72, 82);
-        visuals.widgets.hovered.corner_radius = CornerRadius::same(4);
-        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, Self::ACCENT_HOVER);
-        visuals.widgets.active.bg_fill = Self::ACCENT;
-        visuals.widgets.active.corner_radius = CornerRadius::same(4);
-        visuals.widgets.open.bg_fill = Color32::from_rgb(58, 62, 70);
-        visuals
+        Self::build(
+            egui::Visuals::dark(),
+            Tokens {
+                window: Color32::from_rgb(32, 34, 38),
+                panel: Color32::from_rgb(36, 38, 42),
+                canvas: Color32::from_rgb(43, 46, 51),
+                field: Color32::from_rgb(46, 50, 56),
+                hover: Color32::from_rgb(66, 72, 82),
+                border: Self::BORDER,
+            },
+        )
     }
 
     pub fn light() -> egui::Visuals {
-        let mut visuals = egui::Visuals::light();
-        visuals.window_fill = Color32::from_rgb(248, 249, 251);
-        visuals.panel_fill = Color32::from_rgb(240, 242, 245);
-        visuals.extreme_bg_color = Color32::from_rgb(225, 228, 234);
-        visuals.faint_bg_color = Color32::from_rgb(234, 237, 242);
-        visuals.selection.bg_fill = Self::ACCENT;
-        visuals.selection.stroke = Stroke::new(1.0, Color32::WHITE);
-        visuals.widgets.inactive.corner_radius = CornerRadius::same(4);
-        visuals.widgets.hovered.corner_radius = CornerRadius::same(4);
-        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, Self::ACCENT_HOVER);
-        visuals.widgets.active.bg_fill = Self::ACCENT;
-        visuals.widgets.active.corner_radius = CornerRadius::same(4);
-        visuals
+        Self::build(
+            egui::Visuals::light(),
+            Tokens {
+                window: Color32::from_rgb(248, 249, 251),
+                panel: Color32::from_rgb(240, 242, 245),
+                canvas: Color32::from_rgb(225, 228, 234),
+                field: Color32::WHITE,
+                hover: Color32::from_rgb(230, 233, 238),
+                border: Color32::from_rgb(200, 206, 216),
+            },
+        )
+    }
+
+    /// Both themes set the same states, so a control looks alike in either.
+    fn build(mut v: egui::Visuals, t: Tokens) -> egui::Visuals {
+        v.window_fill = t.window;
+        v.panel_fill = t.panel;
+        v.extreme_bg_color = t.canvas;
+        v.faint_bg_color = t.hover.gamma_multiply(0.6);
+        v.text_edit_bg_color = Some(t.field);
+        v.window_corner_radius = CornerRadius::same(8);
+        v.selection.bg_fill = Self::accent_soft(&v);
+        v.selection.stroke = Stroke::new(1.0, Self::accent_soft_fg(&v));
+
+        let edge = Stroke::new(1.0, t.border);
+        v.widgets.noninteractive.bg_stroke = edge;
+        for (state, fill, stroke) in [
+            (&mut v.widgets.inactive, t.field, edge),
+            (&mut v.widgets.hovered, t.hover, edge),
+            // Also the look of a focused control: a ring that "selected" never has.
+            (&mut v.widgets.active, t.hover, Stroke::new(2.0, Self::ACCENT_HOVER)),
+            (&mut v.widgets.open, t.hover, edge),
+        ] {
+            state.bg_fill = fill;
+            state.weak_bg_fill = fill;
+            state.bg_stroke = stroke;
+            state.corner_radius = CornerRadius::same(4);
+            state.expansion = 0.0;
+        }
+        v
     }
 
     pub fn apply(ctx: &egui::Context, mode: ThemeMode) {
-        let use_dark = match mode {
-            ThemeMode::Dark => true,
-            ThemeMode::Light => false,
-            ThemeMode::System => !matches!(ctx.system_theme(), Some(egui::Theme::Light)),
-        };
-        ctx.set_visuals(if use_dark {
-            Self::dark()
-        } else {
-            Self::light()
+        // Both are styled, so a Windows theme change keeps RuScore's colors.
+        ctx.set_visuals_of(egui::Theme::Dark, Self::dark());
+        ctx.set_visuals_of(egui::Theme::Light, Self::light());
+        ctx.set_theme(match mode {
+            ThemeMode::Dark => egui::ThemePreference::Dark,
+            ThemeMode::Light => egui::ThemePreference::Light,
+            ThemeMode::System => egui::ThemePreference::System,
         });
+        ctx.all_styles_mut(|style| {
+            style.spacing.interact_size = egui::vec2(40.0, CONTROL_H);
+            style.spacing.button_padding = egui::vec2(10.0, 4.0);
+            for (name, size) in [
+                (egui::TextStyle::Heading, TEXT_TITLE),
+                (egui::TextStyle::Body, TEXT_BODY),
+                (egui::TextStyle::Button, TEXT_BODY),
+                (egui::TextStyle::Monospace, TEXT_HINT),
+                (egui::TextStyle::Small, TEXT_HINT),
+            ] {
+                if let Some(font) = style.text_styles.get_mut(&name) {
+                    font.size = size;
+                }
+            }
+        });
+    }
+
+    pub fn error_text(visuals: &egui::Visuals) -> Color32 {
+        if visuals.dark_mode {
+            Color32::from_rgb(242, 108, 108)
+        } else {
+            Color32::from_rgb(179, 38, 30)
+        }
     }
 
     pub fn accent() -> Color32 {
@@ -111,25 +166,15 @@ impl Theme {
         }
     }
 
-    /// Flatten the plain egui buttons in this scope: no resting fill, a soft fill on hover.
-    /// With `outline` the thin border stays, so buttons next to fields still read as controls.
-    pub fn flatten_buttons(ui: &mut egui::Ui, outline: bool) {
+    /// Flat buttons for toolbars and menus: no fill or border at rest, a soft fill on hover.
+    pub fn flatten_buttons(ui: &mut egui::Ui) {
         let hover = Self::ghost_hover(ui.visuals());
         let v = ui.visuals_mut();
         v.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+        v.widgets.inactive.bg_stroke = Stroke::NONE;
+        v.widgets.hovered.bg_stroke = Stroke::NONE;
         for state in [&mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
             state.weak_bg_fill = hover;
-        }
-        if outline {
-            let edge = Stroke::new(1.0, Self::border(v));
-            v.widgets.inactive.bg_stroke = edge;
-            v.widgets.hovered.bg_stroke = edge;
-            // Text fields look like the other fields, not greyed out.
-            v.text_edit_bg_color = Some(Color32::TRANSPARENT);
-        } else {
-            v.widgets.inactive.bg_stroke = Stroke::NONE;
-            v.widgets.hovered.bg_stroke = Stroke::NONE;
-            v.widgets.active.bg_stroke = Stroke::NONE;
         }
     }
 

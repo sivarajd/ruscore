@@ -40,6 +40,9 @@ pub struct ScoreContextRequest {
     pub pitch_index: Option<usize>,
 }
 
+/// How far one zoom in or out goes.
+pub const ZOOM_STEP: f32 = 0.05;
+
 /// Score canvas: renders a score SVG via resvg (Leland SMuFL font) into a reusable egui texture.
 ///
 /// Supports single click, Ctrl+Click (list selection), Shift+Click (range selection),
@@ -209,7 +212,7 @@ impl ScoreView {
                     self.rendered_revision = rev;
                 }
                 Err(e) => {
-                    ui.colored_label(Theme::ERROR_TEXT, format!("Render error: {e}"));
+                    ui.colored_label(Theme::error_text(ui.visuals()), format!("Render error: {e}"));
                     return;
                 }
             }
@@ -1156,7 +1159,8 @@ impl ScoreView {
     }
 
     pub fn adjust_zoom(&mut self, delta: f32) {
-        self.zoom = (self.zoom + delta).clamp(0.4, 3.0);
+        // Rounded so that repeated steps stay on whole percentages.
+        self.zoom = (((self.zoom + delta) * 100.0).round() / 100.0).clamp(0.4, 3.0);
     }
 
     pub fn reset_zoom(&mut self) {

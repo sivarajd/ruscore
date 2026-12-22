@@ -1,3 +1,4 @@
+use crate::widgets::controls::selected;
 use crate::icons::{icon_button, icon_text_button, Icon};
 use crate::{Backend, Theme};
 use super::palette_catalog::{Action, Art, Item, Section, Target, SECTIONS};
@@ -87,6 +88,7 @@ impl Palette {
         let mut actions = NoteInputToolbarActions::default();
 
         ui.horizontal_wrapped(|ui| {
+            Theme::flatten_buttons(ui);
             ui.spacing_mut().item_spacing.x = 4.0;
 
             if icon_button(
@@ -108,22 +110,8 @@ impl Palette {
             } else {
                 "Overwrite Mode (I): replaces beats in place without losing later notes"
             };
-            let ins_btn = egui::Button::new(
-                egui::RichText::new(ins_label)
-                    .small()
-                    .strong()
-                    .color(if self.insert_mode {
-                        egui::Color32::WHITE
-                    } else {
-                        Theme::muted_text(ui.visuals())
-                    }),
-            )
-            .fill(if self.insert_mode {
-                Theme::INSERT
-            } else {
-                egui::Color32::TRANSPARENT
-            })
-            .min_size(egui::vec2(38.0, 28.0));
+            let ins_btn = egui::Button::new(ins_label).min_size(egui::vec2(38.0, 28.0));
+            let ins_btn = selected(ins_btn, self.insert_mode);
             if ui.add(ins_btn).on_hover_text(ins_tip).clicked() {
                 actions.toggle_insert_mode = true;
             }
@@ -226,7 +214,7 @@ impl Palette {
             ui.add_enabled_ui(has_selection, |ui| {
                 ui.menu_button("Beam", |ui| {
                     if ui
-                        .button("Join Selected")
+                        .button("Join selected")
                         .on_hover_text("Connect selected 8th/16th notes under one beam (e.g. CDE)")
                         .clicked()
                     {
@@ -234,7 +222,7 @@ impl Palette {
                         ui.close();
                     }
                     if ui
-                        .button("Start New Beam Here")
+                        .button("Start new beam here")
                         .on_hover_text("Break previous beam and begin a new group at selected note")
                         .clicked()
                     {
@@ -242,7 +230,7 @@ impl Palette {
                         ui.close();
                     }
                     if ui
-                        .button("Reset to Auto")
+                        .button("Reset to auto")
                         .on_hover_text("Restore automatic beat-based beaming")
                         .clicked()
                     {
@@ -255,7 +243,7 @@ impl Palette {
             if icon_text_button(
                 ui,
                 Icon::Delete,
-                "Del",
+                "Delete",
                 false,
                 has_selection,
                 "Delete current note (Del) • Previous note (Backspace). In OVR: rest; in INS: remove & shift left",
@@ -317,8 +305,8 @@ impl Palette {
                 let arrow = egui::IdSalt::new("voice_menu_arrow");
                 let space = egui::Atom::custom(arrow, egui::vec2(8.0, 8.0));
                 let btn = egui::Button::new((format!("V{v_num}"), space))
-                    .selected(true)
                     .min_size(egui::vec2(28.0, 28.0));
+                let btn = selected(btn, true);
                 let drawn = btn.atom_ui(ui);
                 if let Some(rect) = drawn.rect(arrow) {
                     let c = rect.center();
@@ -392,17 +380,15 @@ impl Palette {
         ui.horizontal(|ui| {
             ui.heading("Palettes");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                Theme::flatten_buttons(ui, true);
                 section_menu(ui, backend);
             });
         });
         ui.add_space(4.0);
-        Theme::flatten_buttons(ui, true);
 
         let mut target = Target { notes: selected, heads, at, bar, text: String::new() };
         egui::ScrollArea::vertical().show(ui, |ui| {
             for palette in SECTIONS {
-                if backend.settings().hidden_palettes.iter().any(|t| t == palette.title) {
+                if is_hidden(&backend.settings().hidden_palettes, palette.title) {
                     continue;
                 }
                 section(ui, palette.title, palette.title, palette.open, |ui| {
@@ -484,6 +470,11 @@ impl Palette {
     }
 }
 
+/// Saved names ignore case, so settings written before titles changed case still apply.
+fn is_hidden(hidden: &[String], title: &str) -> bool {
+    hidden.iter().any(|t| t.eq_ignore_ascii_case(title))
+}
+
 /// The menu switching sections on and off. It stays open while boxes are ticked.
 fn section_menu(ui: &mut egui::Ui, backend: &mut Backend) {
     use egui::containers::menu::{MenuButton, MenuConfig};
@@ -491,9 +482,9 @@ fn section_menu(ui: &mut egui::Ui, backend: &mut Backend) {
     let (response, _) = MenuButton::new("Sections").config(config).ui(ui, |ui| {
         let mut settings = backend.settings().clone();
         for palette in SECTIONS {
-            let mut shown = !settings.hidden_palettes.iter().any(|t| t == palette.title);
+            let mut shown = !is_hidden(&settings.hidden_palettes, palette.title);
             if ui.checkbox(&mut shown, palette.title).changed() {
-                settings.hidden_palettes.retain(|t| t != palette.title);
+                settings.hidden_palettes.retain(|t| !t.eq_ignore_ascii_case(palette.title));
                 if !shown {
                     settings.hidden_palettes.push(palette.title.to_string());
                 }
@@ -563,11 +554,11 @@ fn tempo_field(ui: &mut egui::Ui, backend: &mut Backend, bar: usize) {
                 }
             });
         });
-        ui.label(egui::RichText::new("=").size(16.0));
+        ui.label(egui::RichText::new("=").size(crate::theme::TEXT_SECTION));
         let number = egui::DragValue::new(&mut new.per_minute).range(10..=400).speed(1);
         ui.spacing_mut().interact_size = egui::vec2(48.0, 28.0);
         ui.add(number).on_hover_text("Beats per minute");
-        ui.label(egui::RichText::new("BPM").size(14.0).color(Theme::muted_text(ui.visuals())));
+        ui.label(egui::RichText::new("BPM").size(crate::theme::TEXT_BODY).color(Theme::muted_text(ui.visuals())));
     });
     if new != now {
         backend.set_tempo(bar, new);

@@ -1,4 +1,5 @@
 use crate::icons::{icon_button, icon_text_button, icon_text_toggle_subtle, Icon};
+use crate::widgets::score_view::ZOOM_STEP;
 use crate::{Backend, LilyPondFormat, Theme};
 
 /// Actions requested from the main toolbar.
@@ -48,7 +49,7 @@ impl<'a> Toolbar<'a> {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 5.0;
             ui.spacing_mut().interact_size.y = 28.0;
-            Theme::flatten_buttons(ui, false);
+            Theme::flatten_buttons(ui);
 
             if icon_text_button(
                 ui,
@@ -112,7 +113,7 @@ impl<'a> Toolbar<'a> {
                     ui.close();
                 }
                 ui.separator();
-                if ui.button("LilyPond Source (.ly)").clicked() {
+                if ui.button("LilyPond source (.ly)").clicked() {
                     if let Some(path) = rfd::FileDialog::new()
                         .add_filter("LilyPond source", &["ly"])
                         .save_file()
@@ -176,10 +177,10 @@ impl<'a> Toolbar<'a> {
                 if icon_text_button(
                     ui,
                     Icon::AddBar,
-                    "Add Bar",
+                    "Add bar",
                     false,
                     true,
-                    "Append measure (Ctrl+B)",
+                    "Append bar (Ctrl+B)",
                 )
                 .clicked()
                 {
@@ -191,7 +192,7 @@ impl<'a> Toolbar<'a> {
                 if icon_button(ui, Icon::ZoomOut, 28.0, false, true, "Zoom out (Ctrl+-)")
                     .clicked()
                 {
-                    actions.zoom_delta = -0.15;
+                    actions.zoom_delta = -ZOOM_STEP;
                 }
                 if ui
                     .button(format!("{:.0}%", self.zoom * 100.0))
@@ -203,7 +204,7 @@ impl<'a> Toolbar<'a> {
                 if icon_button(ui, Icon::ZoomIn, 28.0, false, true, "Zoom in (Ctrl++)")
                     .clicked()
                 {
-                    actions.zoom_delta = 0.15;
+                    actions.zoom_delta = ZOOM_STEP;
                 }
 
                 ui.separator();
@@ -213,7 +214,7 @@ impl<'a> Toolbar<'a> {
                     Icon::Palettes,
                     "Palettes",
                     self.show_palettes,
-                    "Toggle Palettes panel (F9)",
+                    "Palettes panel (F9)",
                 )
                 .clicked()
                 {
@@ -225,7 +226,7 @@ impl<'a> Toolbar<'a> {
                     Icon::Properties,
                     "Properties",
                     self.show_inspector,
-                    "Toggle Properties/Inspector panel (F8)",
+                    "Properties panel (F8)",
                 )
                 .clicked()
                 {
@@ -235,18 +236,12 @@ impl<'a> Toolbar<'a> {
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(4.0);
-                if ui
-                    .button("Shortcuts")
-                    .on_hover_text("Keyboard shortcuts (F1)")
+                if icon_button(ui, Icon::Keyboard, 28.0, false, true, "Keyboard shortcuts (F1)")
                     .clicked()
                 {
                     actions.toggle_shortcuts = true;
                 }
-                if ui
-                    .button("Settings")
-                    .on_hover_text("Appearance & LilyPond path settings")
-                    .clicked()
-                {
+                if icon_button(ui, Icon::Settings, 28.0, false, true, "Settings").clicked() {
                     actions.toggle_settings = true;
                 }
                 if !self.show_start {

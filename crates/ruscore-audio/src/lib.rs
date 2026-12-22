@@ -2,6 +2,7 @@ mod timbre;
 
 use timbre::Voice;
 
+use oxisynth::{MidiEvent, SoundFont, Synth, SynthDescriptor};
 use rodio::{Decoder, OutputStream, Sink, Source};
 use ruscore_core::{
     percussion::DRUM_CHANNEL, tab::without_doubled_tabs, to_playback_events, written_score, MetronomeConfig, NoteAddr,
@@ -42,7 +43,7 @@ pub struct AudioEngine {
     _stream: OutputStream,
     sink: Sink,
     preview_sink: Sink,
-    soundfont: Mutex<Option<Arc<rustysynth::SoundFont>>>,
+    soundfont: Mutex<Option<SharedFont>>,
     soundfont_path: Mutex<Option<PathBuf>>,
     state: Arc<Mutex<PlaybackState>>,
 }
@@ -117,7 +118,7 @@ impl AudioEngine {
         )
     }
 
-    /// Load or clear an optional SoundFont (`.sf2`) used for synthesis.
+    /// Load or clear an optional SoundFont (`.sf2` or `.sf3`) used for synthesis.
     /// When `None`, playback falls back to the built-in synthesizer.
     pub fn set_soundfont(&self, path: Option<&Path>) -> Result<(), String> {
         let Some(p) = path.filter(|p| !p.as_os_str().is_empty()) else {
@@ -131,9 +132,9 @@ impl AudioEngine {
             return Ok(());
         }
         let mut file = File::open(p).map_err(|e| format!("Failed to open SoundFont: {e}"))?;
-        let sf = rustysynth::SoundFont::new(&mut file)
-            .map_err(|e| format!("Invalid SoundFont file: {e}"))?;
-        *self.soundfont.lock().unwrap() = Some(Arc::new(sf));
+        let sf = SoundFont::load(&mut file)
+            .map_err(|e| format!("Invalid SoundFont file: {e:?}"))?;
+        *self.soundfont.lock().unwrap() = Some(SharedFont::new(sf));
         *self.soundfont_path.lock().unwrap() = Some(p.to_path_buf());
         Ok(())
     }
@@ -538,11 +539,11 @@ impl Source for PlaybackSource {
 struct SfMidiEvent {
     sample: u64,
     is_on: bool,
-    channel: i32,
+    channel: u8,
     /// General MIDI program the channel must be set to, or `None` for drums and clicks.
-    program: Option<i32>,
-    key: i32,
-    velocity: i32,
+    program: Option<u8>,
+    key: u8,
+    velocity: u8,
 }
 
 /// Gives every (part, program) pair its own synthesizer channel, whatever channel numbers the
@@ -554,14 +555,14 @@ struct ChannelMap {
 
 impl ChannelMap {
     /// Channels wrap after fifteen pairs; the program is then reselected note by note.
-    fn channel_for(&mut self, part: usize, program: u8) -> i32 {
+    fn channel_for(&mut self, part: usize, program: u8) -> u8 {
         let pair = (part, program);
         let slot = self.pairs.iter().position(|p| *p == pair).unwrap_or_else(|| {
             self.pairs.push(pair);
             self.pairs.len() - 1
         });
-        let channel = (slot % 15) as i32;
-        if channel >= i32::from(DRUM_CHANNEL) {
+        let channel = (slot % 15) as u8;
+        if channel >= DRUM_CHANNEL {
             channel + 1
         } else {
             channel
@@ -569,13 +570,44 @@ impl ChannelMap {
     }
 }
 
-/// Optional SoundFont (`.sf2`) synthesizer `Source` backed by pure-Rust `rustysynth`.
+/// A loaded SoundFont shared by score playback and note previews. `oxisynth` fonts cannot be
+/// cloned and may hold hundreds of megabytes, so the one copy is lent to a synthesizer just
+/// while a note starts; sounding notes keep their own handle on the samples they need.
+#[derive(Clone)]
+struct SharedFont(Arc<Mutex<Option<SoundFont>>>);
+
+impl SharedFont {
+    fn new(font: SoundFont) -> Self {
+        Self(Arc::new(Mutex::new(Some(font))))
+    }
+
+    /// Start a note with `program`'s sound (a drum kit on the drum channel). A note the font has
+    /// no sound for is skipped, so the rest of the score still plays.
+    fn note_on(&self, synth: &mut Synth, channel: u8, program: u8, key: u8, vel: u8) {
+        let mut slot = self.0.lock().unwrap();
+        let Some(font) = slot.take() else {
+            return;
+        };
+        let id = synth.add_font(font, false);
+        let _ = synth.send_event(MidiEvent::ProgramChange {
+            channel,
+            program_id: program,
+        });
+        // `oxisynth` panics on a note for a channel without a preset.
+        if synth.channel_preset(channel).is_some() {
+            let _ = synth.send_event(MidiEvent::NoteOn { channel, key, vel });
+        }
+        *slot = synth.remove_font(id, false);
+    }
+}
+
+/// SoundFont synthesizer `Source`. `oxisynth` is used because it applies the font's modulators:
+/// some instruments, such as the MuseScore piano, are close to silent without them.
 struct SoundFontSource {
-    synth: rustysynth::Synthesizer,
+    synth: Synth,
+    font: SharedFont,
     events: Vec<SfMidiEvent>,
     next_event: usize,
-    /// Program currently selected on each synthesizer channel.
-    programs: [Option<i32>; 16],
     left: Vec<f32>,
     right: Vec<f32>,
     buf_pos: usize,
@@ -586,11 +618,16 @@ struct SoundFontSource {
 
 impl SoundFontSource {
     const BLOCK_SIZE: usize = 256;
+    /// Brings a typical General MIDI font to about the loudness of the built-in synthesizer.
+    const GAIN: f32 = 1.0;
 
-    fn new(soundfont: Arc<rustysynth::SoundFont>, playback_events: Vec<PlaybackEvent>) -> Self {
-        let settings = rustysynth::SynthesizerSettings::new(SAMPLE_RATE as i32);
-        let synth = rustysynth::Synthesizer::new(&soundfont, &settings)
-            .expect("valid soundfont synthesizer settings");
+    fn new(font: SharedFont, playback_events: Vec<PlaybackEvent>) -> Self {
+        let synth = Synth::new(SynthDescriptor {
+            sample_rate: SAMPLE_RATE as f32,
+            gain: Self::GAIN,
+            ..Default::default()
+        })
+        .expect("valid soundfont synthesizer settings");
         let sr = SAMPLE_RATE as f64;
         let mut events = Vec::with_capacity(playback_events.len() * 2);
         let mut max_end = 0u64;
@@ -603,16 +640,16 @@ impl SoundFontSource {
                 // GM percussion channel 9: high/low woodblock (76 / 77)
                 let key = if e.pitch_midi <= 76 { 76 } else { 77 };
                 let end = start + (0.08 * sr).ceil() as u64;
-                (end, i32::from(DRUM_CHANNEL), None, key, i32::from(e.velocity))
+                (end, DRUM_CHANNEL, None, key, e.velocity)
             } else {
                 let end = ((e.time_secs + e.duration_secs).max(0.0) * sr).ceil() as u64;
-                let key = i32::from(e.pitch_midi);
-                let velocity = i32::from(e.velocity);
+                let key = e.pitch_midi;
+                let velocity = e.velocity;
                 if e.channel == DRUM_CHANNEL {
-                    (end, i32::from(DRUM_CHANNEL), None, key, velocity)
+                    (end, DRUM_CHANNEL, None, key, velocity)
                 } else {
                     let channel = channels.channel_for(e.part_index, e.program);
-                    (end, channel, Some(i32::from(e.program)), key, velocity)
+                    (end, channel, Some(e.program), key, velocity)
                 }
             };
             if end <= start {
@@ -643,9 +680,9 @@ impl SoundFontSource {
 
         Self {
             synth,
+            font,
             events,
             next_event: 0,
-            programs: [None; 16],
             left: vec![0.0; Self::BLOCK_SIZE],
             right: vec![0.0; Self::BLOCK_SIZE],
             buf_pos: 0,
@@ -662,15 +699,13 @@ impl SoundFontSource {
                 break;
             }
             if ev.is_on {
-                let current = &mut self.programs[ev.channel as usize];
-                if ev.program.is_some() && *current != ev.program {
-                    *current = ev.program;
-                    self.synth
-                        .process_midi_message(ev.channel, 0xC0, ev.program.unwrap_or(0), 0);
-                }
-                self.synth.note_on(ev.channel, ev.key, ev.velocity);
+                self.font
+                    .note_on(&mut self.synth, ev.channel, ev.program.unwrap_or(0), ev.key, ev.velocity);
             } else {
-                self.synth.note_off(ev.channel, ev.key);
+                let _ = self.synth.send_event(MidiEvent::NoteOff {
+                    channel: ev.channel,
+                    key: ev.key,
+                });
             }
             self.next_event += 1;
         }
@@ -682,7 +717,7 @@ impl SoundFontSource {
         let to_ev = next_ev_sample.saturating_sub(now) as usize;
         let count = Self::BLOCK_SIZE.min(remaining).min(to_ev.max(1));
         self.synth
-            .render(&mut self.left[..count], &mut self.right[..count]);
+            .write((&mut self.left[..count], &mut self.right[..count]));
         self.buf_pos = 0;
         self.buf_len = count;
     }
@@ -774,7 +809,7 @@ mod tests {
     #[test]
     fn parts_get_separate_channels_that_skip_the_drum_channel() {
         let mut map = ChannelMap::default();
-        let channels: Vec<i32> = (0..15).map(|p| map.channel_for(p, 40)).collect();
+        let channels: Vec<u8> = (0..15).map(|p| map.channel_for(p, 40)).collect();
         assert!(!channels.contains(&9));
         assert_eq!(channels.iter().max(), Some(&15));
         assert_eq!(map.channel_for(3, 40), 3);
@@ -877,5 +912,113 @@ mod tests {
             engine.set_position_secs(0.5);
             assert!((engine.get_position_secs() - 0.5).abs() < 0.01);
         }
+    }
+
+    /// A one-instrument SoundFont whose low-pass filter starts almost closed and is opened by a
+    /// velocity modulator, as in the MuseScore General piano.
+    fn muffled_font() -> SharedFont {
+        fn chunk(id: &[u8], data: &[u8]) -> Vec<u8> {
+            let mut out = id.to_vec();
+            out.extend((data.len() as u32).to_le_bytes());
+            out.extend(data);
+            out.resize(out.len().next_multiple_of(2), 0);
+            out
+        }
+        fn list(id: &[u8], chunks: &[Vec<u8>]) -> Vec<u8> {
+            chunk(b"LIST", &[id.to_vec(), chunks.concat()].concat())
+        }
+        fn words(values: &[u16]) -> Vec<u8> {
+            values.iter().flat_map(|v| v.to_le_bytes()).collect()
+        }
+        fn name(text: &str) -> Vec<u8> {
+            let mut out = text.as_bytes().to_vec();
+            out.resize(20, 0);
+            out
+        }
+        const LEN: u32 = 44_100;
+        // Harmonics from 1 kHz up only, so a closed filter leaves next to nothing.
+        let wave: Vec<u16> = (0..LEN + 46)
+            .map(|i| if i < LEN && i % 44 < 22 { 12_000_i16 } else { -12_000 } as u16)
+            .collect();
+        let sample = |text: &str, end: u32| {
+            let mut out = name(text);
+            for v in [0, end, 0, end, SAMPLE_RATE] {
+                out.extend(v.to_le_bytes());
+            }
+            out.extend([60, 0]);
+            out.extend(words(&[0, u16::from(end > 0)]));
+            out
+        };
+        let preset = |text: &str, bag: u16| [name(text), words(&[0, 0, bag, 0, 0, 0, 0, 0, 0])].concat();
+        // Velocity (source 2, rising) to filter cutoff (generator 8), up to +12000 cents.
+        let opens_filter = words(&[2, 8, 12_000, 0, 0]);
+        let none = vec![0; 10];
+        let body = [
+            b"sfbk".to_vec(),
+            list(
+                b"INFO",
+                &[
+                    chunk(b"ifil", &words(&[2, 1])),
+                    chunk(b"isng", b"EMU8000\0"),
+                    chunk(b"INAM", b"Test\0\0"),
+                ],
+            ),
+            list(b"sdta", &[chunk(b"smpl", &words(&wave))]),
+            list(
+                b"pdta",
+                &[
+                    chunk(b"phdr", &[preset("Piano", 0), preset("EOP", 1)].concat()),
+                    chunk(b"pbag", &words(&[0, 0, 1, 0])),
+                    chunk(b"pmod", &none),
+                    chunk(b"pgen", &words(&[41, 0, 0, 0])),
+                    chunk(b"inst", &[name("Piano"), words(&[0]), name("EOI"), words(&[1])].concat()),
+                    chunk(b"ibag", &words(&[0, 0, 2, 1])),
+                    chunk(b"imod", &[opens_filter, none.clone()].concat()),
+                    chunk(b"igen", &words(&[8, 1500, 53, 0, 0, 0])),
+                    chunk(b"shdr", &[sample("Wave", LEN), sample("EOS", 0)].concat()),
+                ],
+            ),
+        ]
+        .concat();
+        let bytes = chunk(b"RIFF", &body);
+        SharedFont::new(SoundFont::load(&mut std::io::Cursor::new(bytes)).expect("test font loads"))
+    }
+
+    fn font_peak(font: &SharedFont, channel: u8, program: u8) -> f32 {
+        let mut ev = PlaybackEvent::default();
+        ev.duration_secs = 0.3;
+        ev.pitch_midi = 60;
+        ev.velocity = 90;
+        ev.channel = channel;
+        ev.program = program;
+        SoundFontSource::new(font.clone(), vec![ev]).fold(0.0, |m, s| m.max(s.abs()))
+    }
+
+    #[test]
+    fn soundfont_modulators_open_the_filter() {
+        let peak = font_peak(&muffled_font(), 0, 0);
+        assert!((0.02..=1.0).contains(&peak), "peaks at {peak}");
+    }
+
+    #[test]
+    fn a_soundfont_without_the_instrument_or_drums_does_not_crash() {
+        let font = muffled_font();
+        assert!(font_peak(&font, 0, 40) > 0.0, "falls back to the piano");
+        font_peak(&font, DRUM_CHANNEL, 0);
+        assert!(font_peak(&font, 0, 0) > 0.0, "still plays afterwards");
+    }
+
+    #[test]
+    fn playback_and_preview_share_one_soundfont() {
+        let font = muffled_font();
+        let source = || {
+            let mut ev = PlaybackEvent::default();
+            ev.duration_secs = 0.2;
+            ev.pitch_midi = 60;
+            ev.velocity = 90;
+            SoundFontSource::new(font.clone(), vec![ev])
+        };
+        let (a, b): (Vec<f32>, Vec<f32>) = source().zip(source()).unzip();
+        assert!(a.iter().any(|s| s.abs() > 0.02) && a == b);
     }
 }

@@ -4,6 +4,6 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+oxisynth = { version = "0.1.0", features = ["sf3"] }
 rodio = "0.19"
 ruscore-core = { path = "../ruscore-core" }
-rustysynth = "1.3"

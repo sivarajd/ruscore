@@ -556,7 +556,7 @@ impl eframe::App for RuScoreApp {
                 ui.add_space(16.0);
                 settings_heading(
                     ui,
-                    "SoundFont (.sf2)",
+                    "SoundFont (.sf2, .sf3)",
                     "Leave blank to use the built-in synthesizer.",
                 );
                 egui::Grid::new("settings_soundfont_grid")
@@ -572,11 +572,11 @@ impl eframe::App for RuScoreApp {
                             );
                             if ui
                                 .button("Browse...")
-                                .on_hover_text("Select a SoundFont (.sf2) file for richer playback")
+                                .on_hover_text("Select a SoundFont (.sf2 or .sf3) file for richer playback")
                                 .clicked()
                             {
                                 if let Some(path) = rfd::FileDialog::new()
-                                    .add_filter("SoundFont", &["sf2"])
+                                    .add_filter("SoundFont", &["sf2", "sf3"])
                                     .pick_file()
                                 {
                                     self.settings_draft_soundfont =

@@ -4,6 +4,7 @@ mod commands;
 pub mod editing;
 pub mod instruments;
 pub mod marks;
+pub mod passage;
 pub mod percussion;
 pub mod setup;
 pub mod signatures;
@@ -12,6 +13,7 @@ pub mod written;
 use commands::*;
 pub use editing::SelectionFilter;
 pub use marks::LineMark;
+pub use passage::{Passage, PassageLine};
 pub use signatures::{
     clef_at_note, clef_in_force, key_in_force, signature_source, tempo_in_force, time_in_force,
     SignatureAddr, SignatureKind, WrittenTempo,
@@ -573,50 +575,6 @@ impl AppScore {
         }
     }
 
-    /// Cross-bar ripple delete (used by Ctrl+Delete in Insert Mode): removes selected
-    /// slot(s) and pulls all downstream bars left across barlines atomically.
-    pub fn remove_notes_ripple_cross_bar(
-        &mut self,
-        addrs: &[NoteAddr],
-    ) -> Result<ChangeHint, acorde_core::Error> {
-        let sorted = dedup_sorted_desc(addrs);
-        let Some(first) = sorted.last() else {
-            return Err(acorde_core::Error::InvalidCommand("no notes to remove".into()));
-        };
-        let (part, staff, voice) = (first.part, first.staff, first.voice);
-        let start_measure = first.measure;
-
-        let score = &self.engine.score;
-        let (bars, _) = editing::flatten_voice_from(score, part, staff, voice, start_measure);
-        let mut stream = Vec::new();
-        for (offset, bar) in bars.into_iter().enumerate() {
-            let m_idx = start_measure + offset;
-            for (n_idx, note) in bar.into_iter().enumerate() {
-                let is_removed = sorted.iter().any(|a| {
-                    a.part == part
-                        && a.staff == staff
-                        && a.voice == voice
-                        && a.measure == m_idx
-                        && a.note == n_idx
-                });
-                if !is_removed {
-                    stream.push(note);
-                }
-            }
-        }
-        let packed = editing::pack_stream_across_measures(stream, score, part, staff, start_measure);
-        let cmd = editing::build_reflow_batch(
-            score,
-            part,
-            staff,
-            voice,
-            start_measure,
-            packed,
-            "Delete Time (Reflow)",
-        );
-        self.apply(cmd)
-    }
-
     /// Auto-hide rests in `voice` across measures where that voice has no pitched notes.
     pub fn hide_empty_voice_rests(
         &mut self,
@@ -1084,32 +1042,8 @@ impl AppScore {
         if notes.is_empty() {
             return Err(acorde_core::Error::InvalidCommand("clipboard empty".into()));
         }
-        let score = &self.engine.score;
-        let (bars, _) =
-            editing::flatten_voice_from(score, addr.part, addr.staff, addr.voice, addr.measure);
-        let mut stream = Vec::new();
-        for (i, bar) in bars.into_iter().enumerate() {
-            if i == 0 {
-                let pos = addr.note.min(bar.len());
-                stream.extend_from_slice(&bar[..pos]);
-                stream.extend(notes.iter().cloned());
-                stream.extend_from_slice(&bar[pos..]);
-            } else {
-                stream.extend(bar);
-            }
-        }
-        let packed =
-            editing::pack_stream_across_measures(stream, score, addr.part, addr.staff, addr.measure);
-        let cmd = editing::build_reflow_batch(
-            score,
-            addr.part,
-            addr.staff,
-            addr.voice,
-            addr.measure,
-            packed,
-            "Paste Notes (Insert)",
-        );
-        self.apply(cmd)
+        let line = PassageLine { staff: 0, voice: addr.voice, start: 0.0, notes };
+        self.paste_passage(addr, &Passage { lines: vec![line] }, true)
     }
 
     /// Paste a slice of notes starting at `addr` in Overwrite Mode (replacing the exact
@@ -1122,52 +1056,8 @@ impl AppScore {
         if notes.is_empty() {
             return Err(acorde_core::Error::InvalidCommand("clipboard empty".into()));
         }
-        let score = &self.engine.score;
-        let (bars, _) =
-            editing::flatten_voice_from(score, addr.part, addr.staff, addr.voice, addr.measure);
-        let first_bar = bars.first().cloned().unwrap_or_default();
-        let pos = addr.note.min(first_bar.len());
-        let paste_beats: f64 = notes.iter().map(Note::beats).sum();
-
-        let mut stream: Vec<Note> = first_bar.iter().take(pos).cloned().collect();
-        let start_beat: f64 = stream.iter().map(Note::beats).sum();
-        let end_beat = start_beat + paste_beats;
-        stream.extend(notes);
-
-        // Append remaining beats from the flattened tail starting past `end_beat`.
-        let mut cursor_beat = start_beat;
-        let mut tail = Vec::new();
-        for (b_idx, bar) in bars.into_iter().enumerate() {
-            let skip = if b_idx == 0 { pos } else { 0 };
-            for existing in bar.into_iter().skip(skip) {
-                let ex_end = cursor_beat + existing.beats();
-                if ex_end > end_beat + 1e-6 {
-                    if cursor_beat < end_beat - 1e-6 {
-                        let rem = ex_end - end_beat;
-                        let (_, right) =
-                            editing::split_note_at_boundary(&existing, existing.beats() - rem);
-                        tail.extend(right);
-                    } else {
-                        tail.push(existing);
-                    }
-                }
-                cursor_beat = ex_end;
-            }
-        }
-        stream.extend(tail);
-
-        let packed =
-            editing::pack_stream_across_measures(stream, score, addr.part, addr.staff, addr.measure);
-        let cmd = editing::build_reflow_batch(
-            score,
-            addr.part,
-            addr.staff,
-            addr.voice,
-            addr.measure,
-            packed,
-            "Paste Notes (Overwrite)",
-        );
-        self.apply(cmd)
+        let line = PassageLine { staff: 0, voice: addr.voice, start: 0.0, notes };
+        self.paste_passage(addr, &Passage { lines: vec![line] }, false)
     }
 
     /// Clear `voice` across every measure of `(part, staff)` in a single undoable batch.
@@ -2113,69 +2003,20 @@ impl AppScore {
             .map(|m| m.voices.clone())
             .ok_or_else(|| acorde_core::Error::InvalidCommand("invalid target measure".into()))?;
 
+        let room = self.score().parts[part].staves[staff]
+            .measure_beats(measure, &self.score().settings.time_signature);
         let mut commands = Vec::new();
-        for (v_idx, existing) in existing_voices.iter().enumerate() {
-            for n in existing.iter().rev() {
-                commands.push(build_delete_note_cmd(
-                    n.id.clone(),
-                    part,
-                    staff,
-                    measure,
-                    v_idx,
-                )?);
+        for voice in 0..existing_voices.len() {
+            let mut notes = voices.get(voice).cloned().unwrap_or_default();
+            if notes.iter().map(Note::beats).sum::<f64>() > room + 1e-6 {
+                return Err(acorde_core::Error::InvalidCommand(
+                    "the copied bar is longer than this one".into(),
+                ));
             }
-        }
-        for (v_idx, notes) in voices.iter().enumerate() {
-            for (n_idx, note) in notes.iter().enumerate() {
-                let target_addr = NoteAddr {
-                    part,
-                    staff,
-                    measure,
-                    voice: v_idx,
-                    note: n_idx,
-                };
-                let is_rest = note.is_rest || note.pitches.is_empty();
-                let mut add_cmd = AddNoteCmd::default();
-                add_cmd.part_index = part;
-                add_cmd.staff_index = staff;
-                add_cmd.measure_index = measure;
-                add_cmd.voice = v_idx;
-                add_cmd.position = n_idx;
-                add_cmd.duration = note.duration.clone();
-                add_cmd.dot_count = note.dot_count;
-                add_cmd.is_rest = is_rest;
-                add_cmd.pitch = if is_rest {
-                    None
-                } else {
-                    note.pitches.first().cloned()
-                };
-                add_cmd.tuplet = note.tuplet.clone();
-                commands.push(Command::AddNote(add_cmd));
-
-                if !is_rest {
-                    for extra in note.pitches.iter().skip(1) {
-                        commands.push(build_add_pitch_cmd(&target_addr, extra.clone())?);
-                    }
-                    if note.tie_start {
-                        commands.push(build_toggle_tie_cmd(&target_addr)?);
-                    }
-                    for art in &note.articulations {
-                        commands.push(build_toggle_articulation_cmd(&target_addr, art.clone())?);
-                    }
-                    if note.dynamic.is_some() {
-                        commands.push(build_set_dynamic_cmd(&target_addr, note.dynamic)?);
-                    }
-                    commands.extend(build_identity_cmds(
-                        &target_addr,
-                        note.is_unpitched,
-                        note.instrument_id.clone(),
-                        note.note_head.clone(),
-                    )?);
-                }
+            for note in &mut notes {
+                note.id = Note::rest(note.duration.clone()).id;
             }
-        }
-        if commands.is_empty() {
-            return Err(acorde_core::Error::InvalidCommand("empty measure paste".into()));
+            commands.push(editing::build_paste_voice_cmd(part, staff, measure, voice, notes)?);
         }
         self.apply(Command::Batch(BatchCmd {
             commands,

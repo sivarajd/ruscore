@@ -21,8 +21,19 @@ pub struct NoteInputToolbarActions {
     pub hide_empty_rests: bool,
     pub toggle_filter: bool,
     pub toggle_piano: bool,
+    /// Where the Filter button was drawn.
+    pub filter_button: Option<egui::Rect>,
     pub toggle_slur: bool,
     pub toggle_triplet: bool,
+}
+
+/// What the toolbar's panel buttons show as switched on.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PanelToggles {
+    pub filter_open: bool,
+    /// The filter leaves something out.
+    pub filter_active: bool,
+    pub piano_open: bool,
 }
 
 /// MuseScore-style Note Input state + Note Input toolbar + left Palettes panel.
@@ -71,7 +82,7 @@ impl Palette {
         &mut self,
         ui: &mut egui::Ui,
         has_selection: bool,
-        filter_active: bool,
+        panels: PanelToggles,
     ) -> NoteInputToolbarActions {
         let mut actions = NoteInputToolbarActions::default();
 
@@ -347,22 +358,22 @@ impl Palette {
 
             ui.separator();
 
-            let filter_label = if filter_active { "Filter*" } else { "Filter" };
-            let filter_btn = egui::Button::new(filter_label).selected(filter_active);
-            if ui
-                .add(filter_btn)
-                .on_hover_text("Toggle Selection Filter panel (F6)")
-                .clicked()
-            {
-                actions.toggle_filter = true;
+            let tip = if panels.filter_active {
+                "Selection filter (F6): some items are left out"
+            } else {
+                "Selection filter (F6)"
+            };
+            let on = panels.filter_open || panels.filter_active;
+            let filter = icon_button(ui, Icon::Filter, 28.0, on, true, tip);
+            if panels.filter_active {
+                let corner = filter.rect.right_top() + egui::vec2(-6.0, 6.0);
+                ui.painter().circle_filled(corner, 3.0, Theme::ACCENT);
             }
-            if ui
-                .add(egui::Button::new("Piano").min_size(egui::vec2(42.0, 28.0)))
-                .on_hover_text("Toggle on-screen virtual piano (P)")
-                .clicked()
-            {
-                actions.toggle_piano = true;
-            }
+            actions.filter_button = Some(filter.rect);
+            actions.toggle_filter = filter.clicked();
+            actions.toggle_piano =
+                icon_button(ui, Icon::Piano, 28.0, panels.piano_open, true, "On-screen piano (P)")
+                    .clicked();
         });
 
         actions
@@ -434,7 +445,7 @@ impl Palette {
 
     /// Legacy compact UI wrapper.
     pub fn ui(&mut self, ui: &mut egui::Ui) -> bool {
-        self.note_input_bar(ui, false, false).add_note
+        self.note_input_bar(ui, false, PanelToggles::default()).add_note
     }
 
     pub fn params(&self) -> (Step, i8, i8, Duration, u8, bool) {

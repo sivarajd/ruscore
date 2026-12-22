@@ -1333,6 +1333,29 @@ impl Backend {
         }
     }
 
+    /// Paste notes copied from several voices or staves.
+    pub fn paste_passage(
+        &mut self,
+        addr: &NoteAddr,
+        passage: &ruscore_core::Passage,
+        insert: bool,
+    ) -> bool {
+        match self.app.paste_passage(addr, passage, insert) {
+            Ok(_) => {
+                self.dirty = true;
+                self.score_revision = self.score_revision.wrapping_add(1);
+                let mode = if insert { " (insert)" } else { "" };
+                let voices = passage.lines.len();
+                self.set_status(format!("Pasted notes in {voices} voices{mode}"), false);
+                true
+            }
+            Err(e) => {
+                self.set_status(format!("Paste failed: {e}"), true);
+                false
+            }
+        }
+    }
+
     pub fn paste_notes_reflow(&mut self, addr: &NoteAddr, notes: Vec<ruscore_core::Note>) -> bool {
         let count = notes.len();
         match self.app.paste_notes_reflow(addr, notes) {

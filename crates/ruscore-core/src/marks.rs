@@ -21,7 +21,7 @@ pub enum LineMark {
 
 impl LineMark {
     /// Whether a line of this family starts on `note`, whatever its kind (8va or 8vb, say).
-    fn starts_on(self, note: &Note) -> bool {
+    pub(crate) fn starts_on(self, note: &Note) -> bool {
         match self {
             Self::Slur => note.slur_start,
             Self::Hairpin(_) => note.hairpin_start.is_some(),
@@ -41,7 +41,7 @@ impl LineMark {
         }
     }
 
-    fn ends_on(self, note: &Note) -> bool {
+    pub(crate) fn ends_on(self, note: &Note) -> bool {
         match self {
             Self::Slur => note.slur_end,
             Self::Hairpin(_) => note.hairpin_end,
@@ -52,7 +52,7 @@ impl LineMark {
         }
     }
 
-    fn set_start(self, note: &mut Note, on: bool) {
+    pub(crate) fn set_start(self, note: &mut Note, on: bool) {
         match self {
             Self::Slur => note.slur_start = on,
             Self::Hairpin(kind) => note.hairpin_start = on.then_some(kind),
@@ -63,7 +63,7 @@ impl LineMark {
         }
     }
 
-    fn set_end(self, note: &mut Note, on: bool) {
+    pub(crate) fn set_end(self, note: &mut Note, on: bool) {
         match self {
             Self::Slur => note.slur_end = on,
             Self::Hairpin(_) => note.hairpin_end = on,

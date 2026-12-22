@@ -747,7 +747,7 @@ fn tuplet_length(notes: &[Note]) -> f64 {
 }
 
 /// One of the tied notes a split note becomes. Marks stay on the first, line ends on the last.
-fn tied_piece(note: &Note, duration: Duration, dots: u8, first: bool, last: bool) -> Note {
+pub(crate) fn tied_piece(note: &Note, duration: Duration, dots: u8, first: bool, last: bool) -> Note {
     let mut piece = if first {
         note.clone()
     } else {

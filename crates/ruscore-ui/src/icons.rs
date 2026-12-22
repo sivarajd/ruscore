@@ -40,6 +40,8 @@ pub enum Icon {
     Sharp,
     Tie,
     Delete,
+    Filter,
+    Piano,
 }
 
 /// Paint an `Icon` centered inside `rect` using `color`.
@@ -337,6 +339,33 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 })
                 .collect();
             painter.add(Shape::line(arc, Stroke::new((s * 0.075).max(1.1), color)));
+        }
+        Icon::Filter => {
+            // Funnel
+            let at = |x: f32, y: f32| pos2(c.x + s * x, c.y + s * y);
+            let outline = vec![
+                at(-0.36, -0.32),
+                at(0.36, -0.32),
+                at(0.09, 0.03),
+                at(0.09, 0.26),
+                at(-0.09, 0.36),
+                at(-0.09, 0.03),
+            ];
+            painter.add(Shape::closed_line(outline, stroke));
+        }
+        Icon::Piano => {
+            // Three white keys and the two black ones between them
+            let body = Rect::from_center_size(c, vec2(s * 0.78, s * 0.70));
+            painter.rect_stroke(body, 1.5, stroke, egui::StrokeKind::Middle);
+            for side in [-1.0, 1.0] {
+                let x = c.x + side * body.width() / 6.0;
+                painter.line_segment([pos2(x, c.y), pos2(x, body.max.y)], thin);
+                let key = Rect::from_min_max(
+                    pos2(x - s * 0.085, body.min.y),
+                    pos2(x + s * 0.085, c.y + s * 0.08),
+                );
+                painter.rect_filled(key, 0.0, color);
+            }
         }
         Icon::Delete => {
             // Trash can outline

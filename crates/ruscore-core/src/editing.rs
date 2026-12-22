@@ -2,6 +2,8 @@ use acorde_core::{
     AddMeasureCmd, Articulation, BatchCmd, Command, Duration, Note, NoteAddr, PasteVoiceCmd, Score, SetHiddenCmd,
 };
 
+use crate::signatures::tied_piece;
+
 const EPS: f64 = 1e-6;
 
 /// What takes part in selections, and which marks are copied with the notes (F6).
@@ -172,35 +174,7 @@ pub fn decompose_beats(mut beats: f64) -> Vec<(Duration, u8)> {
     out
 }
 
-/// Clone a note with a fresh unique ID and a specific duration/dot count.
-fn clone_with_duration(template: &Note, duration: Duration, dot_count: u8) -> Note {
-    let mut n = if template.is_rest {
-        Note::rest(duration)
-    } else if let Some(first_pitch) = template.pitches.first() {
-        let mut built = Note::new(first_pitch.clone(), duration);
-        built.pitches = template.pitches.clone();
-        built
-    } else {
-        Note::rest(duration)
-    };
-    n.dot_count = dot_count;
-    n.is_unpitched = template.is_unpitched;
-    n.instrument_id = template.instrument_id.clone();
-    n.hidden = template.hidden;
-    n.is_cue = template.is_cue;
-    n.is_grace = template.is_grace;
-    n.dynamic = template.dynamic;
-    n.articulations = template.articulations.clone();
-    n.tab_position = template.tab_position.clone();
-    n.tab_positions = template.tab_positions.clone();
-    n.lyric = template.lyric.clone();
-    n.additional_lyrics = template.additional_lyrics.clone();
-    n.tie_start = template.tie_start;
-    n.tie_end = template.tie_end;
-    n
-}
-
-fn make_rest_segments(beats: f64) -> Vec<Note> {
+pub(crate) fn make_rest_segments(beats: f64) -> Vec<Note> {
     decompose_beats(beats)
         .into_iter()
         .map(|(dur, dots)| {
@@ -241,24 +215,11 @@ pub fn split_note_at_boundary(note: &Note, room: f64) -> (Vec<Note>, Vec<Note>) 
         .chain(right_parts)
         .enumerate()
     {
-        let mut seg = clone_with_duration(note, dur, dots);
-        if !note.is_rest {
-            seg.tie_end = if i == 0 { note.tie_end } else { true };
-            seg.tie_start = if i + 1 == total_segs {
-                note.tie_start
-            } else {
-                true
-            };
-            // Only carry lyrics/dynamics/articulations on their natural edges.
-            if i > 0 {
-                seg.dynamic = None;
-                seg.lyric = None;
-                seg.additional_lyrics.clear();
-            }
-            if i + 1 < total_segs {
-                seg.articulations.clear();
-            }
-        }
+        let mut seg = tied_piece(note, dur, dots, i == 0, i + 1 == total_segs);
+        // The pieces are plain note values.
+        seg.tuplet = None;
+        seg.tuplet_boundary = None;
+        seg.tuplet_display = None;
         if i < total_segs - right_note_count(total_segs, left_notes.len(), right_beats) {
             left_notes.push(seg);
         } else {

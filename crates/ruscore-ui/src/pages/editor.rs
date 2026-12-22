@@ -1,6 +1,6 @@
 use super::tab_input::{KeyPress, TabCursor};
 use crate::widgets::inspector::Inspector;
-use crate::widgets::palette::Palette;
+use crate::widgets::palette::{Palette, PanelToggles};
 use crate::widgets::score_view::ScoreView;
 use crate::widgets::toolbar::Toolbar;
 use crate::{Backend, Theme};
@@ -40,6 +40,10 @@ pub struct EditorPage {
     /// The selection before the filter, what it left, and the score it was made in.
     before_filter: Option<(Vec<NoteAddr>, Vec<NoteAddr>, u64)>,
     pub show_filter: bool,
+    /// Whether the filter window was open in the last frame.
+    filter_was_open: bool,
+    /// Where the toolbar's Filter button is.
+    filter_button: Option<egui::Rect>,
     pub show_piano: bool,
     pub show_palettes: bool,
     pub show_inspector: bool,
@@ -63,6 +67,8 @@ impl EditorPage {
             selection_filter: SelectionFilter::default(),
             before_filter: None,
             show_filter: false,
+            filter_was_open: false,
+            filter_button: None,
             show_piano: false,
             show_palettes: true,
             show_inspector: true,
@@ -153,10 +159,13 @@ impl EditorPage {
         // Top Note Input toolbar strip.
         egui::Panel::top("note_input_panel").show(ui, |ui| {
             let has_selection = !self.score_view.selected_items.is_empty();
-            let filter_active = !self.selection_filter.is_all_enabled();
-            let actions = self
-                .palette
-                .note_input_bar(ui, has_selection, filter_active);
+            let panels = PanelToggles {
+                filter_open: self.show_filter,
+                filter_active: !self.selection_filter.is_all_enabled(),
+                piano_open: self.show_piano,
+            };
+            let actions = self.palette.note_input_bar(ui, has_selection, panels);
+            self.filter_button = actions.filter_button;
 
             if actions.toggle_insert_mode {
                 self.palette.insert_mode = !self.palette.insert_mode;
@@ -344,7 +353,14 @@ impl EditorPage {
         let filter_before = self.selection_filter.clone();
         if self.show_filter {
             let mut open = self.show_filter;
-            egui::Window::new("Selection Filter (F6)")
+            let mut window = egui::Window::new("Selection Filter (F6)");
+            // Open below its button; after that it stays where it is dragged.
+            if !std::mem::replace(&mut self.filter_was_open, true) {
+                if let Some(button) = self.filter_button {
+                    window = window.current_pos(button.left_bottom() + egui::vec2(0.0, 6.0));
+                }
+            }
+            window
                 .open(&mut open)
                 .resizable(false)
                 .default_width(300.0)
@@ -407,6 +423,7 @@ impl EditorPage {
                 });
             self.show_filter = open;
         }
+        self.filter_was_open = self.show_filter;
         if self.selection_filter != filter_before {
             self.refilter_selection(backend);
         }
@@ -2278,7 +2295,7 @@ fn collect_all_note_addrs(score: &ruscore_core::Score) -> Vec<NoteAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ruscore_core::{deserialize_clipboard_notes, serialize_clipboard_notes};
+    use ruscore_core::deserialize_clipboard_notes;
 
     #[test]
     fn drum_letters_clicks_arrows_and_triplets_keep_kit_identity() {
@@ -2707,12 +2724,12 @@ mod tests {
         editor.selection_filter.ties = false;
         editor.score_view.set_multi_selection(vec![a0, a1], None);
 
-        let copied = editor.collect_clipboard_notes(&backend);
+        let payload = editor.clipboard_text(&backend).unwrap();
+        let copied = deserialize_clipboard_notes(&payload).unwrap();
         assert_eq!(copied.len(), 2);
         assert!(copied[0].dynamic.is_none());
         assert!(!copied[1].tie_start);
 
-        let payload = serialize_clipboard_notes(&copied).unwrap();
         let parsed = deserialize_clipboard_notes(&payload).unwrap();
         assert_eq!(parsed.len(), 2);
 
@@ -2722,6 +2739,35 @@ mod tests {
         let m1 = &backend.score().parts[0].staves[0].measures[1].voices[0];
         assert_eq!(m1[0].pitches[0].step, Step::C);
         assert_eq!(m1[1].pitches[0].step, Step::D);
+    }
+
+    #[test]
+    fn a_copied_bar_keeps_its_two_voices() {
+        let mut backend = Backend::new();
+        let mut editor = EditorPage::new();
+        editor.palette.set_duration(Duration::Quarter);
+        let at = |measure, voice, note| NoteAddr { part: 0, staff: 0, measure, voice, note };
+        for voice in 0..2 {
+            let steps = if voice == 0 { [Step::D, Step::C] } else { [Step::C, Step::D] };
+            editor.set_active_voice(voice);
+            editor.entry_cursor = at(0, voice, 0);
+            for step in steps {
+                enter_pitch(&mut editor, &mut backend, step);
+            }
+        }
+        let bar = vec![at(0, 0, 0), at(0, 0, 1), at(0, 1, 0), at(0, 1, 1)];
+        editor.score_view.set_multi_selection(bar, None);
+        let clip = editor.clipboard_text(&backend).unwrap();
+        for insert in [false, true] {
+            editor.palette.insert_mode = insert;
+            editor.entry_cursor = at(2, 0, 0);
+            editor.paste_from_text_or_internal(&mut backend, &clip);
+            let step = |voice, note| {
+                backend.app().note_at(&at(2, voice, note)).unwrap().pitches[0].step.clone()
+            };
+            assert_eq!([step(0, 0), step(0, 1)], [Step::D, Step::C]);
+            assert_eq!([step(1, 0), step(1, 1)], [Step::C, Step::D]);
+        }
     }
 
     #[test]

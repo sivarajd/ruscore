@@ -36,3 +36,4 @@ rust-analyzer/
 .agents/
 settings.local.json
 .claude/
+.impeccable/

@@ -19,3 +19,5 @@ pdf-writer = "0.12"
 arboard = "3.7"
 rfd = "0.13"
 ruscore-lilypond = { path = "../ruscore-lilypond" }
+ureq = { version = "3.6", default-features = false, features = ["native-tls-no-default"] }
+sha2 = "0.11"

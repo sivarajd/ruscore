@@ -14,7 +14,7 @@ use ruscore_core::{
 };
 use std::fs::File;
 use std::io::BufReader;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -51,7 +51,6 @@ pub struct AudioEngine {
     sink: Sink,
     preview_sink: Sink,
     soundfont: Mutex<Option<SharedFont>>,
-    soundfont_path: Mutex<Option<PathBuf>>,
     state: Arc<Mutex<PlaybackState>>,
     mix: SharedMix,
 }
@@ -96,7 +95,6 @@ impl AudioEngine {
             sink,
             preview_sink,
             soundfont: Mutex::new(None),
-            soundfont_path: Mutex::new(None),
             state: Arc::new(Mutex::new(PlaybackState {
                 playing: false,
                 volume: 1.0,
@@ -147,29 +145,10 @@ impl AudioEngine {
         )
     }
 
-    /// Load or clear an optional SoundFont (`.sf2` or `.sf3`) used for synthesis.
-    /// When `None`, playback falls back to the built-in synthesizer.
-    pub fn set_soundfont(&self, path: Option<&Path>) -> Result<(), String> {
-        let Some(p) = path.filter(|p| !p.as_os_str().is_empty()) else {
-            *self.soundfont.lock().unwrap() = None;
-            *self.soundfont_path.lock().unwrap() = None;
-            return Ok(());
-        };
-        if self.soundfont_path.lock().unwrap().as_deref() == Some(p)
-            && self.soundfont.lock().unwrap().is_some()
-        {
-            return Ok(());
-        }
-        let mut file = File::open(p).map_err(|e| format!("Failed to open SoundFont: {e}"))?;
-        let sf = SoundFont::load(&mut file)
-            .map_err(|e| format!("Invalid SoundFont file: {e:?}"))?;
-        *self.soundfont.lock().unwrap() = Some(SharedFont::new(sf));
-        *self.soundfont_path.lock().unwrap() = Some(p.to_path_buf());
-        Ok(())
-    }
-
-    pub fn has_soundfont(&self) -> bool {
-        self.soundfont.lock().unwrap().is_some()
+    /// Use a SoundFont from the next note or playback on. Without one, the built-in synthesizer
+    /// plays.
+    pub fn set_soundfont(&self, font: Option<LoadedSoundFont>) {
+        *self.soundfont.lock().unwrap() = font.map(|f| f.0);
     }
 
     /// Play a score with full options (tempo multiplier, metronome click track, start offset).
@@ -736,6 +715,20 @@ impl SharedFont {
             let _ = synth.send_event(MidiEvent::NoteOn { channel, key, vel });
         }
         *slot = synth.remove_font(id, false);
+    }
+}
+
+/// A SoundFont in memory, ready for [`AudioEngine::set_soundfont`].
+pub struct LoadedSoundFont(SharedFont);
+
+impl LoadedSoundFont {
+    /// Read a `.sf2` or `.sf3` file. A large or compressed one takes seconds, so do this away
+    /// from the interface; `oxisynth` panics on some damaged `.sf3` files.
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let mut file = File::open(path).map_err(|e| format!("Failed to open SoundFont: {e}"))?;
+        let font =
+            SoundFont::load(&mut file).map_err(|e| format!("Invalid SoundFont file: {e:?}"))?;
+        Ok(Self(SharedFont::new(font)))
     }
 }
 

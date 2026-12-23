@@ -1,4 +1,5 @@
-use ruscore_audio::{volume_gain, AudioEngine, MixLevels, ScorePlaybackConfig};
+use crate::soundfonts::{Download, FontChoice, CHOICES};
+use ruscore_audio::{volume_gain, AudioEngine, LoadedSoundFont, MixLevels, ScorePlaybackConfig};
 use ruscore_core::instruments::{add_instrument_with_tab_command, InstrumentPreset};
 use ruscore_core::mixer::{part_mix, StripMix, DEFAULT_VOLUME, MAX_LEVEL};
 use ruscore_core::percussion::{mark_kit_note, DRUM_CHANNEL};
@@ -43,6 +44,8 @@ pub(crate) fn app_data_dir() -> PathBuf {
 pub struct AppSettings {
     pub lilypond_path: String,
     pub soundfont_path: String,
+    /// The user has answered the offer to download a SoundFont.
+    pub soundfont_offered: bool,
     pub theme_mode: crate::ThemeMode,
     /// Titles of the palette sections switched off in the Palettes panel.
     pub hidden_palettes: Vec<String>,
@@ -60,6 +63,7 @@ impl Default for AppSettings {
         Self {
             lilypond_path: String::new(),
             soundfont_path: String::new(),
+            soundfont_offered: false,
             theme_mode: Default::default(),
             hidden_palettes: Vec::new(),
             piano_range: (47, 84), // B2 to C6
@@ -87,6 +91,7 @@ impl AppSettings {
                 match k.trim() {
                     "lilypond_path" => settings.lilypond_path = v.trim().to_string(),
                     "soundfont_path" => settings.soundfont_path = v.trim().to_string(),
+                    "soundfont_offered" => settings.soundfont_offered = v.trim() == "1",
                     "theme_mode" => settings.theme_mode = crate::ThemeMode::from_key(v),
                     "mute_entry" => settings.mute_entry = v.trim() == "1",
                     "master_volume" => {
@@ -128,10 +133,11 @@ impl AppSettings {
 
     fn to_text(&self) -> String {
         format!(
-            "theme_mode={}\nlilypond_path={}\nsoundfont_path={}\nhidden_palettes={}\npiano_range={}-{}\nmute_entry={}\nmaster_volume={}\nmetronome_volume={}\n",
+            "theme_mode={}\nlilypond_path={}\nsoundfont_path={}\nsoundfont_offered={}\nhidden_palettes={}\npiano_range={}-{}\nmute_entry={}\nmaster_volume={}\nmetronome_volume={}\n",
             self.theme_mode.as_str(),
             self.lilypond_path.trim(),
             self.soundfont_path.trim(),
+            u8::from(self.soundfont_offered),
             self.hidden_palettes.join(","),
             self.piano_range.0,
             self.piano_range.1,
@@ -149,6 +155,20 @@ pub struct OverwriteWarning {
     /// What would be lost, in words for the user.
     pub losses: Vec<String>,
 }
+
+/// The dialog that offers SoundFonts to download.
+#[derive(Debug, Clone, Default)]
+pub struct FontOffer {
+    /// Index of the marked choice in [`CHOICES`].
+    pub selected: usize,
+    /// Why the last download failed.
+    pub error: Option<String>,
+    /// Playback to start when the dialog is done, if Play opened it.
+    play: Option<PlayFrom>,
+}
+
+/// Where to start playing: a note, or the beginning.
+type PlayFrom = Option<NoteAddr>;
 
 /// Backend owning the score state, audio engine, and command dispatch.
 ///
@@ -170,6 +190,12 @@ pub struct Backend {
     playback_events: Vec<PlaybackEvent>,
     status_message: Option<(String, bool)>,
     bg_tasks: Vec<std::sync::mpsc::Receiver<(String, bool)>>,
+    /// The SoundFont being read in the background.
+    font_loading: Option<std::sync::mpsc::Receiver<Result<LoadedSoundFont, String>>>,
+    font_download: Option<Download>,
+    font_offer: Option<FontOffer>,
+    /// Playback that waits for the SoundFont.
+    play_when_loaded: Option<PlayFrom>,
     settings: AppSettings,
     last_autosave: std::time::Instant,
     /// Ids of the instruments switched to mute and solo in the mixer, for this session only.
@@ -184,22 +210,14 @@ pub struct Backend {
 impl Backend {
     pub fn new() -> Self {
         let settings = AppSettings::load();
-        let (audio, mut status_message) = match AudioEngine::new() {
+        let (audio, status_message) = match AudioEngine::new() {
             Ok(engine) => (Some(engine), None),
             Err(e) => (
                 None,
                 Some((format!("Audio unavailable: {e}"), true)),
             ),
         };
-        if let Some(engine) = &audio {
-            let sf = settings.soundfont_path.trim();
-            if !sf.is_empty() {
-                if let Err(e) = engine.set_soundfont(Some(Path::new(sf))) {
-                    status_message = Some((format!("SoundFont warning: {e}"), true));
-                }
-            }
-        }
-        Self {
+        let mut backend = Self {
             app: AppScore::default_score(),
             audio,
             dirty: false,
@@ -219,6 +237,157 @@ impl Backend {
             solo: HashSet::new(),
             dragged_mix: None,
             sent_levels: None,
+            font_loading: None,
+            font_download: None,
+            font_offer: None,
+            play_when_loaded: None,
+        };
+        backend.load_soundfont();
+        backend
+    }
+
+    /// Read the SoundFont named in the settings on a background thread, or go back to the
+    /// built-in synthesizer.
+    fn load_soundfont(&mut self) {
+        let path = self.settings.soundfont_path.trim();
+        self.font_loading = None;
+        let Some(audio) = &self.audio else {
+            return;
+        };
+        if path.is_empty() {
+            audio.set_soundfont(None);
+            return;
+        }
+        let path = PathBuf::from(path);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(LoadedSoundFont::open(&path));
+        });
+        self.font_loading = Some(rx);
+    }
+
+    fn poll_soundfont(&mut self) {
+        use std::sync::mpsc::TryRecvError;
+        if let Some(result) = self.font_download.as_mut().and_then(Download::poll) {
+            self.finish_download(result);
+        }
+        let Some(rx) = &self.font_loading else {
+            return;
+        };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err("The SoundFont file is damaged".into()),
+        };
+        self.font_loading = None;
+        let play = self.play_when_loaded.take();
+        let font = match result {
+            Ok(font) => Some(font),
+            Err(e) => {
+                self.set_status(format!("{e}. Using built-in sounds."), true);
+                None
+            }
+        };
+        let loaded = font.is_some();
+        if let Some(audio) = &self.audio {
+            audio.set_soundfont(font);
+        }
+        if let (Some(from), true) = (play, loaded) {
+            let _ = self.play_score_from(from.as_ref());
+        }
+    }
+
+    fn finish_download(&mut self, result: Result<(), String>) {
+        let Some(choice) = self.font_download.take().map(|d| d.choice) else {
+            return;
+        };
+        match result {
+            Ok(()) => self.use_font(choice),
+            Err(e) => match &mut self.font_offer {
+                Some(offer) => offer.error = Some(e),
+                None => self.set_status(format!("{} was not downloaded. {e}", choice.name), true),
+            },
+        }
+    }
+
+    /// Switch to a downloaded font and close the offer, going on to what Play asked for.
+    fn use_font(&mut self, choice: &FontChoice) {
+        self.settings.soundfont_path = choice.path().to_string_lossy().to_string();
+        self.settings.soundfont_offered = true;
+        self.settings.save();
+        // Even if the path is the same: the file may have been missing until now.
+        self.load_soundfont();
+        self.set_status(format!("Using {}", choice.name), false);
+        if let Some(from) = self.font_offer.take().and_then(|offer| offer.play) {
+            let _ = self.play_score_from(from.as_ref());
+        }
+    }
+
+    /// Whether something runs in the background whose end the window has to notice.
+    pub fn is_waiting(&self) -> bool {
+        self.font_loading.is_some() || self.font_download.is_some() || !self.bg_tasks.is_empty()
+    }
+
+    pub fn font_offer(&self) -> Option<&FontOffer> {
+        self.font_offer.as_ref()
+    }
+
+    /// Show the SoundFonts, with the one in use or on its way marked.
+    pub fn open_font_offer(&mut self) {
+        self.offer_fonts(None);
+    }
+
+    fn offer_fonts(&mut self, play: Option<PlayFrom>) {
+        let current = PathBuf::from(self.settings.soundfont_path.trim());
+        let downloading = self.font_download.as_ref().map(|d| d.choice);
+        let marked = |c: &FontChoice| downloading.map_or(c.path() == current, |d| d == c);
+        let selected = CHOICES.iter().position(marked).unwrap_or(0);
+        self.font_offer = Some(FontOffer { selected, error: None, play });
+    }
+
+    pub fn select_font(&mut self, index: usize) {
+        if let Some(offer) = &mut self.font_offer {
+            offer.selected = index;
+        }
+    }
+
+    /// Use the marked font, downloading it first if it is not here yet.
+    pub fn accept_font_offer(&mut self) {
+        let Some(offer) = &mut self.font_offer else {
+            return;
+        };
+        offer.error = None;
+        let choice = &CHOICES[offer.selected];
+        if choice.is_downloaded() {
+            self.use_font(choice);
+        } else {
+            self.font_download = Some(Download::start(choice));
+        }
+    }
+
+    /// Name and progress of the running download.
+    pub fn font_download(&self) -> Option<(&'static str, f32)> {
+        self.font_download.as_ref().map(|d| (d.choice.name, d.progress()))
+    }
+
+    pub fn cancel_font_download(&mut self) {
+        self.font_download = None;
+    }
+
+    /// Close the offer, which Play does not make again. A running download goes on.
+    pub fn close_font_offer(&mut self) {
+        let Some(offer) = self.font_offer.take() else {
+            return;
+        };
+        if !self.settings.soundfont_offered {
+            self.settings.soundfont_offered = true;
+            self.settings.save();
+        }
+        if let Some(from) = offer.play {
+            let _ = self.play_score_from(from.as_ref());
+        }
+        if let Some((name, _)) = self.font_download() {
+            self.set_status(format!("Downloading {name} in the background"), false);
         }
     }
 
@@ -357,24 +526,10 @@ impl Backend {
     pub fn set_settings(&mut self, settings: AppSettings) {
         let sf_changed = settings.soundfont_path.trim() != self.settings.soundfont_path.trim();
         settings.save();
-        if sf_changed {
-            if let Some(engine) = &self.audio {
-                let sf = settings.soundfont_path.trim();
-                let res = if sf.is_empty() {
-                    engine.set_soundfont(None)
-                } else {
-                    engine.set_soundfont(Some(Path::new(sf)))
-                };
-                if let Err(e) = res {
-                    self.set_status(format!("SoundFont error: {e}"), true);
-                } else if sf.is_empty() {
-                    self.set_status("Using built-in synthesizer", false);
-                } else {
-                    self.set_status("Loaded SoundFont", false);
-                }
-            }
-        }
         self.settings = settings;
+        if sf_changed {
+            self.load_soundfont();
+        }
     }
 
     /// Location of the periodic auto-save snapshot used for crash recovery.
@@ -1582,6 +1737,15 @@ impl Backend {
             self.set_status(err, true);
             return Err(err.into());
         };
+        if self.settings.soundfont_path.trim().is_empty() && !self.settings.soundfont_offered {
+            self.offer_fonts(Some(start_addr.cloned()));
+            return Ok(());
+        }
+        if self.font_loading.is_some() {
+            self.play_when_loaded = Some(start_addr.cloned());
+            self.set_status("Loading sounds...", false);
+            return Ok(());
+        }
         let events = AudioEngine::compute_events(
             self.app.score(),
             self.tempo_multiplier as f64,
@@ -1615,6 +1779,7 @@ impl Backend {
             audio.stop();
         }
         self.playback_events.clear();
+        self.play_when_loaded = None;
     }
 
     pub fn is_playing(&self) -> bool {
@@ -1858,6 +2023,7 @@ impl Backend {
     /// Poll finished background IO/compile tasks and surface their status message.
     pub fn poll_background_tasks(&mut self) {
         self.sync_mixer();
+        self.poll_soundfont();
         let mut finished = Vec::new();
         self.bg_tasks.retain(|rx| match rx.try_recv() {
             Ok(msg) => {
@@ -2046,6 +2212,67 @@ mod tests {
         let loud = AppSettings { master_volume: 120, metronome_volume: 0, ..Default::default() };
         assert_eq!(AppSettings::parse(&loud.to_text()), loud);
         assert_eq!(AppSettings::parse("master_volume=200"), AppSettings::default());
+    }
+
+    /// Poll as the window does until nothing runs in the background.
+    fn settle(backend: &mut Backend) {
+        for _ in 0..500 {
+            backend.poll_background_tasks();
+            if !backend.is_waiting() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("still waiting");
+    }
+
+    #[test]
+    fn answering_the_soundfont_offer_is_remembered() {
+        let mut backend = Backend::new();
+        backend.settings = AppSettings::default();
+        backend.open_font_offer();
+        assert_eq!(backend.font_offer().unwrap().selected, 0);
+        backend.close_font_offer();
+        assert!(backend.font_offer().is_none());
+        let settings = backend.settings();
+        assert!(settings.soundfont_offered && settings.soundfont_path.is_empty());
+        assert_eq!(&AppSettings::parse(&settings.to_text()), settings);
+    }
+
+    #[test]
+    fn a_failed_download_leaves_the_offer_open_with_the_reason() {
+        use crate::soundfonts::tests::serve;
+        let missing = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+        let mut backend = Backend::new();
+        backend.settings = AppSettings::default();
+        backend.open_font_offer();
+        backend.font_download = Some(Download::start_from(&serve(missing, false), &CHOICES[1]));
+        settle(&mut backend);
+        assert!(backend.font_offer().unwrap().error.as_ref().unwrap().contains("404"));
+        assert!(backend.settings().soundfont_path.is_empty());
+
+        // With the dialog closed, the status line says so instead.
+        backend.font_offer = None;
+        backend.font_download = Some(Download::start_from(&serve(missing, false), &CHOICES[1]));
+        settle(&mut backend);
+        let (text, is_error) = backend.status_message().unwrap();
+        assert!(is_error && text.contains("MuseScore General was not downloaded"), "{text}");
+    }
+
+    #[test]
+    fn a_damaged_soundfont_falls_back_to_the_built_in_sounds() {
+        let path = std::env::temp_dir().join(format!("ruscore_bad_{}.sf2", std::process::id()));
+        std::fs::write(&path, "not a font").unwrap();
+        let mut backend = Backend::new();
+        if backend.audio.is_none() {
+            return; // No sound card, as on the build servers.
+        }
+        backend.settings.soundfont_path = path.to_string_lossy().to_string();
+        backend.load_soundfont();
+        settle(&mut backend);
+        let (text, is_error) = backend.status_message().unwrap();
+        assert!(is_error && text.contains("Using built-in sounds"), "{text}");
+        std::fs::remove_file(&path).ok();
     }
 
     #[test]

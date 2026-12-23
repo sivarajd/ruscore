@@ -26,6 +26,7 @@ C:\Work\RuScore/
 - **Pitch & Editing**: `Up`/`Down` ±1 semitone, `Ctrl+Up`/`Ctrl+Down` ±1 octave, `Shift+A–G` stack chord pitch, `Alt+1–8` stack diatonic interval, `J` cycle enharmonic spelling, `Ctrl+C`/`X`/`V` multi-note JSON clipboard (respects `F6` filter & `INS`/`OVR`), `Del` deletes current note, `Backspace` deletes previous note (`OVR`: rest, `INS`: reflow across bars), `Ctrl+Del`/`Ctrl+Backspace` force-removes slot(s).
 - **Tablature**: Guitars, bass, and ukulele can be written as notation, tablature, or both (linked: editing one updates the other), with a choice of tunings and capo in the New Score wizard and Properties (`F8`). On a tab staff `0`–`24` types a fret on the current string (more strings build a chord), `Up`/`Down` picks the string, `Left`/`Right` moves on, `Shift+Up`/`Down` changes the fret, `Ctrl+Up`/`Down` moves the note to the next string at the same pitch, `Shift+1`–`7` sets the duration, `Shift+0` inserts a rest, and `Del` clears the string.
 - **Bottom Transport**: Rewind (`Home`), Play/Stop (`Space`, starts from selected note), `Metronome` click toggle, live playhead/note highlight, `M:SS.cc / M:SS.cc`, speed multiplier (`0.5×–2.0×`), status messages, and mode badges.
+- **Sounds**: the first Play offers three free SoundFonts (GeneralUser GS, MuseScore General, and MuseScore General compressed), or the built-in sounds. Settings changes the choice later and takes any `.sf2` or `.sf3` file.
 - **Left Palettes (`F9`)**: Clefs, Time Signatures, Key Signatures, Tempo, Dynamics, Articulations.
 - **Center Score Canvas**: White sheet on dark studio desk with click-to-select highlight and click-to-place in Note Input mode.
 - **Right Properties (`F8`)**: Selected note editing (duration, dot, tie, articulation, dynamic, delete), score settings, and persistent instrument/measure structure controls.
@@ -40,17 +41,17 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo build -p ruscore
 ```
 
-On Ubuntu and Debian, install the sound and file dialog libraries first:
+On Ubuntu and Debian, install the sound, file dialog and secure download libraries first:
 
 ```bash
-sudo apt install libasound2-dev libgtk-3-dev
+sudo apt install libasound2-dev libgtk-3-dev libssl-dev
 ```
 
 `.github/workflows/ci.yml` runs these checks on Windows, Linux and macOS, and keeps the built programs for 14 days. `deny.toml` lists the dependency licenses RuScore accepts.
 
 ## License
 
-RuScore is licensed under the [GNU General Public License, version 3](LICENSE). The bundled Leland fonts are under the [SIL Open Font License](crates/ruscore-ui/assets/fonts/Leland-LICENSE.txt).
+RuScore is licensed under the [GNU General Public License, version 3](LICENSE). The bundled Leland fonts are under the [SIL Open Font License](crates/ruscore-ui/assets/fonts/Leland-LICENSE.txt). The SoundFonts offered for download have [licenses of their own](crates/ruscore-ui/assets/soundfonts).
 
 ## Dev Runner (bacon)
 

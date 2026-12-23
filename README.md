@@ -49,9 +49,13 @@ sudo apt install libasound2-dev libgtk-3-dev libssl-dev
 
 `.github/workflows/ci.yml` runs these checks on Windows, Linux and macOS, and keeps the built programs for 14 days. `deny.toml` lists the dependency licenses RuScore accepts.
 
+## Branches
+
+Work goes to `dev`, where a push runs nothing on GitHub. When a batch is ready, a pull request from `dev` into `main` runs the checks on every system, so `main` always holds checked code. The checks can also be started by hand on any branch.
+
 ## Releases
 
-`.github/workflows/release.yml` makes the downloads with the scripts in `packaging/`: an installer and a portable `.zip` for Windows, a `.deb` and a `.tar.gz` for Linux, and a `.dmg` for macOS. Each contains the licenses of everything RuScore uses. Pushing a tag such as `v0.1.0`, which must match the version in `Cargo.toml`, puts them in a draft release on GitHub. Starting the workflow by hand only builds them.
+`.github/workflows/release.yml` makes the downloads with the scripts in `packaging/`: an installer and a portable `.zip` for Windows, a `.deb` and a `.tar.gz` for Linux, and a `.dmg` for macOS. Each contains the licenses of everything RuScore uses. Pushing a tag on `main` such as `v0.1.0`, which must match the version in `Cargo.toml`, puts them in a draft release on GitHub. Starting the workflow by hand only builds them.
 
 ## License
 

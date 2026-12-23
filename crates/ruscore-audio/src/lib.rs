@@ -1163,7 +1163,7 @@ mod tests {
             // Only look for a device: opening one keeps the sound system loaded by itself.
             let start = || {
                 keep_sound_system_loaded();
-                drop(rodio::cpal::default_host().default_output_device());
+                let _device = rodio::cpal::default_host().default_output_device();
             };
             std::thread::spawn(start).join().unwrap();
         }

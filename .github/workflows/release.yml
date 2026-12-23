@@ -33,7 +33,7 @@ jobs:
       - name: Install cargo-about
         if: steps.tool.outputs.cache-hit != 'true'
         run: cargo install cargo-about --version 0.9.3 --locked --features cli
-      - run: bash packaging/notices.sh THIRD-PARTY-LICENSES.html
+      - run: python3 packaging/notices.py THIRD-PARTY-LICENSES.html
       - uses: actions/upload-artifact@v7
         with:
           name: notices

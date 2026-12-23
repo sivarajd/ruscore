@@ -26,18 +26,29 @@ pub struct FontChoice {
     license: &'static str,
 }
 
+const GENERALUSER_LICENSE: &str = include_str!("../assets/soundfonts/GeneralUser-GS-LICENSE.txt");
 const MUSESCORE_LICENSE: &str = include_str!("../assets/soundfonts/MuseScore_General-LICENSE.txt");
 
 /// The first is the suggested one.
-pub static CHOICES: [FontChoice; 3] = [
+pub static CHOICES: [FontChoice; 4] = [
     FontChoice {
         name: "GeneralUser GS",
-        about: "Good sound for every instrument. The smallest download, and the lightest on memory.",
+        about: "Good sound for every instrument. A small download that loads at once.",
         license_name: "Free to use",
         file: "GeneralUser-GS.sf2",
         bytes: 32_319_396,
         sha256: "9575028c7a1f589f5770fccc8cff2734566af40cd26ed836944e9a5152688cfe",
-        license: include_str!("../assets/soundfonts/GeneralUser-GS-LICENSE.txt"),
+        license: GENERALUSER_LICENSE,
+    },
+    FontChoice {
+        name: "GeneralUser GS, compressed",
+        about: "Nearly the same sound in the smallest download. It takes about a second to load each \
+                time RuScore starts, and leaves out the extra variation sounds and drum kits.",
+        license_name: "Free to use",
+        file: "GeneralUser-GS-small.sf3",
+        bytes: 9_039_296,
+        sha256: "e5c5bf4098b774d47848a7e7c7ac8b585da173d2c588985aca6679d406e72663",
+        license: GENERALUSER_LICENSE,
     },
     FontChoice {
         name: "MuseScore General",

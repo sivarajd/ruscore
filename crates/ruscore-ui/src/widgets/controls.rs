@@ -94,6 +94,14 @@ pub fn dialog<R>(
         })
 }
 
+/// Focus `button` when nothing else is, so that Enter presses it. Not while Tab is pressed: on
+/// its way from the last control back to the first the focus is nowhere for a moment.
+pub fn focus_by_default(ui: &egui::Ui, button: &egui::Response) {
+    if ui.memory(|m| m.focused().is_none()) && !ui.input(|i| i.key_pressed(egui::Key::Tab)) {
+        button.request_focus();
+    }
+}
+
 /// A divider and the action row. `add` lays out from the right: primary first, then the
 /// others. A choice that destroys work goes in [`footer_left`].
 pub fn footer(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {

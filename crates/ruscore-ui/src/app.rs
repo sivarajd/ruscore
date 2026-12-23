@@ -1,6 +1,6 @@
 use crate::theme::TEXT_HINT;
 use crate::widgets::controls::{
-    dialog, field, footer, footer_left, primary_button, section_title, segmented, DIALOG_FORM,
+    dialog, field, focus_by_default, footer, footer_left, primary_button, section_title, segmented, DIALOG_FORM,
     DIALOG_QUESTION, DIALOG_WIDE,
 };
 use crate::soundfonts::CHOICES;
@@ -198,27 +198,10 @@ impl RuScoreApp {
                 return;
             };
 
-            if self.dialog_needs_focus {
-                save_resp.request_focus();
-                self.dialog_needs_focus = false;
-            }
-
-            // Keep Tab / Shift+Tab inside the three buttons, left to right.
-            let buttons = [&dont_save_resp, &cancel_resp, &save_resp];
-            let focused_idx = buttons.iter().position(|r| r.has_focus());
-            if let Some(idx) = focused_idx {
-                let (tab, shift) = ctx.input(|i| (i.key_pressed(egui::Key::Tab), i.modifiers.shift));
-                if tab {
-                    let next = if shift {
-                        (idx + buttons.len() - 1) % buttons.len()
-                    } else {
-                        (idx + 1) % buttons.len()
-                    };
-                    buttons[next].request_focus();
-                }
-            } else {
+            if std::mem::take(&mut self.dialog_needs_focus) {
                 save_resp.request_focus();
             }
+            focus_by_default(ui, &save_resp);
 
             if save_resp.clicked() && Toolbar::save_file_dialog(&mut self.backend) {
                 close_dialog = true;
@@ -268,9 +251,7 @@ impl RuScoreApp {
             ui.label("Save to a new file to keep the original as it is.");
             footer(ui, |ui| {
                 let primary = ui.add(primary_button("Save as..."));
-                if ui.memory(|m| m.focused().is_none()) {
-                    primary.request_focus();
-                }
+                focus_by_default(ui, &primary);
                 save_as = primary.clicked();
                 cancel |= ui.button("Cancel").on_hover_text("Esc").clicked();
                 footer_left(ui, |ui| overwrite = ui.button("Overwrite").clicked());
@@ -349,9 +330,7 @@ impl RuScoreApp {
                 let here = CHOICES[offer.selected].is_downloaded();
                 let label = if here { "Use" } else { "Download" };
                 let primary = ui.add(primary_button(label));
-                if ui.memory(|m| m.focused().is_none()) {
-                    primary.request_focus();
-                }
+                focus_by_default(ui, &primary);
                 accept = primary.clicked();
                 let keep = if self.backend.settings().soundfont_path.trim().is_empty() {
                     "Use built-in sounds"
@@ -825,6 +804,34 @@ mod tests {
             let modifiers = egui::Modifiers::NONE;
             frame(app, ctx, vec![egui::Event::PointerButton { pos, button, pressed, modifiers }]);
         }
+    }
+
+    #[test]
+    fn tab_goes_round_the_unsaved_changes_buttons() {
+        let mut backend = Backend::new();
+        backend.append_measure();
+        let mut app = RuScoreApp::with_backend(backend);
+        let ctx = egui::Context::default();
+        app.request_replace_action(PendingReplaceAction::NewScore, &ctx);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]); // The first frame of a dialog only measures it.
+        }
+        let mut press_tab = |shift: bool| -> String {
+            let modifiers = egui::Modifiers { shift, ..Default::default() };
+            let key = egui::Key::Tab;
+            let tab = egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+            frame(&mut app, &ctx, vec![tab]);
+            frame(&mut app, &ctx, vec![]); // A focus asked for now shows in the next frame.
+            let texts = frame(&mut app, &ctx, vec![]);
+            let id = ctx.memory(|m| m.focused()).expect("a button has the focus");
+            let rect = ctx.read_response(id).unwrap().rect;
+            texts.into_iter().rfind(|(_, pos)| rect.contains(*pos)).unwrap().0
+        };
+        let mut order: Vec<String> = (0..3).map(|_| press_tab(false)).collect();
+        assert_eq!(press_tab(false), order[0], "round and round");
+        assert_eq!(press_tab(true), order[2], "and back");
+        order.sort();
+        assert_eq!(order, ["Cancel", "Don't save", "Save"]);
     }
 
     #[test]

@@ -5,7 +5,7 @@ use ruscore_core::mixer::{part_mix, StripMix, DEFAULT_VOLUME, MAX_LEVEL};
 use ruscore_core::percussion::{mark_kit_note, DRUM_CHANNEL};
 use ruscore_core::setup::{delete_part_command, ScoreSetup};
 use ruscore_core::tab::{
-    add_tab_staff_command, is_doubled_tab, linked_partner, set_tuning_command, tab_config,
+    add_tab_staff_command, is_doubled_tab, is_tab_staff, linked_partner, set_tuning_command, tab_config,
     TabOptions,
 };
 use ruscore_core::{
@@ -2108,6 +2108,17 @@ impl Backend {
         ok
     }
 
+    /// Give a part another instrument, keeping the sound of its notes.
+    pub fn change_instrument(&mut self, part: usize, preset: &InstrumentPreset) -> bool {
+        let what = format!("Changed to {}", preset.name);
+        let ok = self.edit(&what, |app| app.change_instrument(part, preset));
+        let staves = self.score().parts.get(part).map_or(0, |p| p.staves.iter().filter(|s| !is_tab_staff(s)).count());
+        if ok && staves > preset.clefs.len() {
+            self.set_status(format!("{what}. Staves with notes were kept"), false);
+        }
+        ok
+    }
+
     pub fn delete_part(&mut self, part_index: usize) -> bool {
         self.apply_command(delete_part_command(self.app.score(), part_index))
     }
@@ -2327,6 +2338,23 @@ mod tests {
         backend.append_measure();
         assert!(backend.save_or_ask(&path));
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn changing_an_instrument_says_what_became_of_it() {
+        let preset = |id| ruscore_core::instruments::preset(id).unwrap();
+        let mut backend = Backend::new();
+        assert!(backend.change_instrument(0, preset("piano")));
+        let bass = NoteAddr { part: 0, staff: 1, measure: 0, voice: 0, note: 0 };
+        let note = ruscore_core::Note::new(ruscore_core::Pitch::new(ruscore_core::Step::C, 3), Duration::Whole);
+        assert!(backend.overwrite_note_at(&bass, note));
+        assert!(backend.change_instrument(0, preset("flute")));
+        assert_eq!(backend.score().parts[0].staves.len(), 2);
+        assert!(backend.status_message().is_some_and(|(text, _)| text.contains("were kept")));
+        assert!(!backend.change_instrument(0, preset("drum-kit")));
+        assert!(backend.undo() && backend.undo());
+        assert!(backend.change_instrument(0, preset("clarinet-bb")));
+        assert_eq!(backend.score().parts[0].staves.len(), 1);
     }
 
     #[test]

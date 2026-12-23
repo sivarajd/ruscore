@@ -7,7 +7,7 @@ use ruscore_core::tab::{
     tunings_for_part, TabOptions,
 };
 use ruscore_core::{
-    format_chord_symbol, parse_chord_symbol, Barline, Clef, NoteAddr, OttavaKind, TimeSignature,
+    change_refused, format_chord_symbol, parse_chord_symbol, Barline, Clef, NoteAddr, OttavaKind, TimeSignature,
 };
 
 /// Width of the label column in Properties rows, so every control lines up.
@@ -57,6 +57,24 @@ pub struct Inspector {
     meta_copyright: String,
     meta_revision: u64,
     meta_dirty: bool,
+}
+
+/// Every instrument by family; choosing one gives it to `part`.
+fn change_menu(ui: &mut egui::Ui, backend: &mut Backend, part: usize) {
+    for family in INSTRUMENTS.chunk_by(|a, b| a.family == b.family) {
+        ui.menu_button(family[0].family, |ui| {
+            for item in family {
+                let Some(old) = backend.score().parts.get(part) else { return };
+                let refused = change_refused(old, item);
+                let button = egui::Button::new(crate::fonts::ui_text(item.name));
+                let response = ui.add_enabled(refused.is_none(), button);
+                if response.on_disabled_hover_text(refused.unwrap_or_default()).clicked() {
+                    backend.change_instrument(part, item);
+                    ui.close();
+                }
+            }
+        });
+    }
 }
 
 impl Inspector {
@@ -112,6 +130,11 @@ impl Inspector {
                 });
         });
         let part = *part;
+        ui.horizontal(|ui| {
+            action_indent(ui);
+            let button = ui.menu_button("Change instrument...", |ui| change_menu(ui, backend, part));
+            button.response.on_hover_text("Turn this into another instrument. Its notes keep their sound");
+        });
         ui.horizontal(|ui| {
             prop_label(ui, "New staff");
             ui.menu_button("Add staff...", |ui| {

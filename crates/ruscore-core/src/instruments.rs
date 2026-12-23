@@ -109,7 +109,7 @@ pub fn preset(id: &str) -> Option<&'static InstrumentPreset> {
 /// Lowest MIDI channel no part uses yet, skipping the drum channel.
 ///
 /// Channels only matter for MIDI export; they wrap once all fifteen are taken.
-fn free_channel(score: &Score) -> u8 {
+pub(crate) fn free_channel(score: &Score) -> u8 {
     let mut channels = (0..16u8).filter(|c| *c != DRUM_CHANNEL);
     channels
         .find(|c| score.parts.iter().all(|p| p.midi_channel != *c))

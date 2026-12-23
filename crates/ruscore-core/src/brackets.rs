@@ -201,7 +201,7 @@ impl AppScore {
 }
 
 /// Bring the brackets of `part` in line after its staff `removed` is gone.
-fn drop_staff(part: &mut Part, removed: usize) {
+pub(crate) fn drop_staff(part: &mut Part, removed: usize) {
     part.staff_groups.retain_mut(|g| {
         if g.first_staff > removed {
             g.first_staff -= 1;

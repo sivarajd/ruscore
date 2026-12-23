@@ -29,7 +29,7 @@ C:\Work\RuScore/
 - **Sounds**: the first Play offers three free SoundFonts (GeneralUser GS, MuseScore General, and MuseScore General compressed), or the built-in sounds. Settings changes the choice later and takes any `.sf2` or `.sf3` file.
 - **Left Palettes (`F9`)**: Clefs, Time Signatures, Key Signatures, Tempo, Dynamics, Articulations.
 - **Center Score Canvas**: White sheet on dark studio desk with click-to-select highlight and click-to-place in Note Input mode.
-- **Right Properties (`F8`)**: Selected note editing (duration, dot, tie, articulation, dynamic, delete), score settings, and persistent instrument/measure structure controls.
+- **Right Properties (`F8`)**: Selected note editing (duration, dot, tie, articulation, dynamic, delete), score settings, and instrument/measure structure controls. **Change instrument...** gives a part another instrument in one step; its notes keep their sound.
 - **Bottom Transport**: Rewind (`Home`), Play/Stop (`Space`), live `M:SS.cc` position/duration, speed multiplier (`0.5×–2.0×`), status messages, and mode badge.
 
 ## Build & Tests

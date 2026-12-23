@@ -1,5 +1,6 @@
 pub use acorde_core::*;
 
+mod change_instrument;
 mod commands;
 pub mod brackets;
 pub mod editing;
@@ -13,6 +14,7 @@ pub mod signatures;
 pub mod tab;
 pub mod written;
 use commands::*;
+pub use change_instrument::change_refused;
 pub use editing::SelectionFilter;
 pub use marks::LineMark;
 pub use passage::{Passage, PassageLine};

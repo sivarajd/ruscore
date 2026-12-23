@@ -206,30 +206,7 @@ impl AppScore {
             let time = score.settings.time_signature.clone();
             let part = score.parts.get_mut(part).ok_or(Error::PartNotFound(part))?;
             let above = part.staves.last().ok_or(Error::StaffNotFound(0))?;
-            let mut staff = Staff::new(clef);
-            staff.transpose_semitones = above.transpose_semitones;
-            for (index, old) in above.measures.iter().enumerate() {
-                let meter = above.meter_at(index, &time);
-                let mut new = Measure::empty(meter.numerator, meter.denominator);
-                new.number = old.number;
-                new.time_sig.clone_from(&old.time_sig);
-                new.time_sig_hidden = old.time_sig_hidden;
-                new.time_symbol = old.time_symbol;
-                new.key_sig.clone_from(&old.key_sig);
-                new.barline_left = old.barline_left.clone();
-                new.barline_right = old.barline_right.clone();
-                new.volta.clone_from(&old.volta);
-                new.volta_hidden = old.volta_hidden;
-                new.navigation.clone_from(&old.navigation);
-                new.system_break = old.system_break;
-                new.page_break = old.page_break;
-                new.section_break = old.section_break;
-                if let Some(beats) = old.actual_length.as_ref().and_then(|l| l.beats()) {
-                    new.actual_length = old.actual_length;
-                    new.voices[0] = rests(beats).collect();
-                }
-                staff.measures.push(new);
-            }
+            let staff = empty_staff_like(above, clef, &time);
             part.staves.push(staff);
             Ok(())
         })
@@ -373,12 +350,41 @@ impl AppScore {
     }
 }
 
+/// A staff without notes whose bars have the lengths, keys and barlines of `above`.
+pub(crate) fn empty_staff_like(above: &Staff, clef: Clef, time: &TimeSignature) -> Staff {
+    let mut staff = Staff::new(clef);
+    staff.transpose_semitones = above.transpose_semitones;
+    for (index, old) in above.measures.iter().enumerate() {
+        let meter = above.meter_at(index, time);
+        let mut new = Measure::empty(meter.numerator, meter.denominator);
+        new.number = old.number;
+        new.time_sig.clone_from(&old.time_sig);
+        new.time_sig_hidden = old.time_sig_hidden;
+        new.time_symbol = old.time_symbol;
+        new.key_sig.clone_from(&old.key_sig);
+        new.barline_left = old.barline_left.clone();
+        new.barline_right = old.barline_right.clone();
+        new.volta.clone_from(&old.volta);
+        new.volta_hidden = old.volta_hidden;
+        new.navigation.clone_from(&old.navigation);
+        new.system_break = old.system_break;
+        new.page_break = old.page_break;
+        new.section_break = old.section_break;
+        if let Some(beats) = old.actual_length.as_ref().and_then(|l| l.beats()) {
+            new.actual_length = old.actual_length;
+            new.voices[0] = rests(beats).collect();
+        }
+        staff.measures.push(new);
+    }
+    staff
+}
+
 fn clef_before(staff: &Staff, measure: usize) -> Clef {
     let before = clef_in_force(staff, measure - 1);
     staff.measures[measure - 1].mid_clefs.last().map_or(before, |c| c.clef.clone())
 }
 
-fn put_clef(staff: &mut Staff, measure: usize, clef: Clef) {
+pub(crate) fn put_clef(staff: &mut Staff, measure: usize, clef: Clef) {
     if measure == 0 {
         if let Some(first) = staff.measures.first_mut() {
             first.clef = None;

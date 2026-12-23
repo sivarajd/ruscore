@@ -65,8 +65,28 @@ struct PlaybackState {
     total_duration_secs: f64,
 }
 
+/// Keep Windows from unloading its sound system when the thread that first used it ends: `cpal`
+/// goes on using an object it made there, which would then crash.
+fn keep_sound_system_loaded() {
+    #[cfg(windows)]
+    {
+        #[link(name = "ole32")]
+        extern "system" {
+            fn CoIncrementMTAUsage(cookie: *mut *mut std::ffi::c_void) -> i32;
+        }
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let mut cookie = std::ptr::null_mut();
+            // SAFETY: `cookie` is valid for the call. It is never given back, so this lasts
+            // until the program ends. If the call fails, things are as they were without it.
+            unsafe { CoIncrementMTAUsage(&mut cookie) };
+        });
+    }
+}
+
 impl AudioEngine {
     pub fn new() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        keep_sound_system_loaded();
         let (stream, stream_handle) = OutputStream::try_default()?;
         let sink = Sink::try_new(&stream_handle)?;
         let preview_sink = Sink::try_new(&stream_handle)?;
@@ -1133,6 +1153,20 @@ mod tests {
         let events = AudioEngine::compute_playback_events(&score);
         assert!(!events.is_empty());
         if let Ok(_engine) = AudioEngine::new() {}
+    }
+
+    /// Used to crash on Windows: the sound system was unloaded with the first thread.
+    #[test]
+    fn sound_can_start_again_after_the_thread_that_first_started_it_ends() {
+        use rodio::cpal::traits::HostTrait;
+        for _ in 0..5 {
+            // Only look for a device: opening one keeps the sound system loaded by itself.
+            let start = || {
+                keep_sound_system_loaded();
+                drop(rodio::cpal::default_host().default_output_device());
+            };
+            std::thread::spawn(start).join().unwrap();
+        }
     }
 
     #[test]

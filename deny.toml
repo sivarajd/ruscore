@@ -1,0 +1,48 @@
+# Checked by CI with `cargo deny check`.
+
+# The platforms RuScore is built for; crates only used elsewhere are left out.
+[graph]
+targets = [
+  "x86_64-pc-windows-msvc",
+  "aarch64-pc-windows-msvc",
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+  "aarch64-apple-darwin",
+]
+
+# Every license here can be combined with RuScore's own, GPL version 3.
+[licenses]
+allow = [
+  "GPL-3.0-only",
+  "0BSD",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "BSL-1.0",
+  "ISC",
+  "LGPL-2.1",
+  "MIT",
+  "MPL-2.0",
+  "Unicode-3.0",
+  "Unlicense",
+  "Zlib",
+]
+# The interface fonts bundled by egui.
+exceptions = [
+  { crate = "epaint_default_fonts", allow = ["OFL-1.1", "Ubuntu-font-1.0"] },
+]
+
+[advisories]
+# An abandoned crate is worth fixing only where RuScore picked it itself.
+unmaintained = "workspace"
+ignore = [
+  { id = "RUSTSEC-2026-0206", reason = "rustybuzz is unmaintained, not unsafe; harfrust is its replacement, and svg2pdf needs rustybuzz too" },
+]
+
+[bans]
+multiple-versions = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

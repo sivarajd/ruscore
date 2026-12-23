@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      # Pinned so that a new Rust release cannot break the lint check on its own.
+      RUSTUP_TOOLCHAIN: 1.98.1
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: windows-amd64, runner: windows-2025 }
+          - { name: windows-arm64, runner: windows-11-arm }
+          - { name: linux-amd64, runner: ubuntu-24.04 }
+          - { name: linux-arm64, runner: ubuntu-24.04-arm }
+          # Experimental: nobody has tried RuScore on a Mac yet.
+          - { name: macos-arm64, runner: macos-15 }
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Linux libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev libgtk-3-dev
+      - name: Install Rust
+        run: rustup toolchain install ${{ env.RUSTUP_TOOLCHAIN }} --profile minimal --component clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+      - name: Lint
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --locked --workspace
+      - name: Build
+        run: cargo build --locked --release -p ruscore
+      - name: Check that the program starts
+        run: ./target/release/ruscore --version
+        shell: bash
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ruscore-${{ matrix.name }}
+          path: |
+            target/release/ruscore
+            target/release/ruscore.exe
+          if-no-files-found: error
+          retention-days: 14
+
+  licenses:
+    name: Licenses and known vulnerabilities
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: EmbarkStudios/cargo-deny-action@v2

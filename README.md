@@ -40,6 +40,18 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo build -p ruscore
 ```
 
+On Ubuntu and Debian, install the sound and file dialog libraries first:
+
+```bash
+sudo apt install libasound2-dev libgtk-3-dev
+```
+
+`.github/workflows/ci.yml` runs these checks on Windows, Linux and macOS, and keeps the built programs for 14 days. `deny.toml` lists the dependency licenses RuScore accepts.
+
+## License
+
+RuScore is licensed under the [GNU General Public License, version 3](LICENSE). The bundled Leland fonts are under the [SIL Open Font License](crates/ruscore-ui/assets/fonts/Leland-LICENSE.txt).
+
 ## Dev Runner (bacon)
 
 `bacon.toml` configures live rebuild/check jobs:

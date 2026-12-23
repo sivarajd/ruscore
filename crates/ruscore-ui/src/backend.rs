@@ -26,14 +26,19 @@ pub(crate) fn app_data_dir() -> PathBuf {
     if cfg!(test) {
         return std::env::temp_dir().join(format!("ruscore_test_{}", std::process::id()));
     }
-    std::env::var_os("APPDATA")
-        .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
-        .or_else(|| std::env::var_os("HOME"))
-        .map_or_else(std::env::temp_dir, PathBuf::from)
-        .join("RuScore")
+    let folder = |name| std::env::var_os(name).filter(|f| !f.is_empty()).map(PathBuf::from);
+    let in_home = |inside| folder("HOME").map(|home| home.join(inside));
+    let base = if cfg!(target_os = "windows") {
+        folder("APPDATA")
+    } else if cfg!(target_os = "macos") {
+        in_home("Library/Application Support")
+    } else {
+        folder("XDG_CONFIG_HOME").or_else(|| in_home(".config"))
+    };
+    base.unwrap_or_else(std::env::temp_dir).join("RuScore")
 }
 
-/// Persisted application settings (`%APPDATA%/RuScore/settings.ini`).
+/// Persisted application settings (`settings.ini` in [`app_data_dir`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppSettings {
     pub lilypond_path: String,

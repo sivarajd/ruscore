@@ -196,7 +196,6 @@ pub fn render_with_lilypond_at(
     format: LilypondFormat,
     lilypond_bin: Option<&std::path::Path>,
 ) -> Result<std::path::PathBuf, Box<dyn std::error::Error + Send + Sync>> {
-    use std::process::Command;
 
     let output_dir = output_path
         .parent()
@@ -224,7 +223,7 @@ pub fn render_with_lilypond_at(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| std::path::Path::new("lilypond"));
 
-    let output = Command::new(program)
+    let output = quiet_command(program)
         .current_dir(output_dir)
         .arg(format_flag)
         .arg(format!("--output={stem}"))
@@ -272,9 +271,22 @@ pub fn render_with_lilypond_at(
     Ok(output_dir.join(format!("{stem}.{ext}")))
 }
 
+/// A command that does not flash a console window when the Windows app starts it.
+fn quiet_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    #[allow(unused_mut)]
+    let mut command = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
 /// Probe `PATH` and common install locations for a `lilypond` executable.
 pub fn detect_lilypond_path() -> Option<std::path::PathBuf> {
-    if std::process::Command::new("lilypond")
+    if quiet_command("lilypond")
         .arg("--version")
         .output()
         .is_ok_and(|o| o.status.success())

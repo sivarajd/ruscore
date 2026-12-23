@@ -1,3 +1,6 @@
+// Without this, Windows opens a console window behind the released app.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use std::path::PathBuf;
 
 use ruscore_ui::RuScoreApp;
@@ -48,7 +51,23 @@ fn app_icon() -> eframe::egui::IconData {
         .expect("the bundled icon is a valid PNG")
 }
 
+/// Let a released Windows app, which has no console of its own, print to the terminal it was
+/// started from. Does nothing when there is none.
+#[cfg(windows)]
+fn use_parent_console() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn AttachConsole(process_id: u32) -> i32;
+    }
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    // SAFETY: the call takes no pointers, and failing only means there is no console.
+    unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+}
+
 fn main() -> eframe::Result {
+    #[cfg(windows)]
+    use_parent_console();
+
     let args: Vec<String> = std::env::args().skip(1).collect();
     let score = match parse_cli(&args) {
         Ok(Cli::Help) => {
@@ -65,12 +84,6 @@ fn main() -> eframe::Result {
             std::process::exit(2);
         }
     };
-    if let Some(path) = &score {
-        if !path.is_file() {
-            eprintln!("ruscore: no such score file: {}", path.display());
-            std::process::exit(1);
-        }
-    }
 
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
@@ -87,6 +100,7 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             let mut app = RuScoreApp::new(cc);
             if let Some(path) = &score {
+                // The start page shows the message too.
                 if let Err(message) = app.open_at_startup(path) {
                     eprintln!("ruscore: could not open {}: {message}", path.display());
                 }

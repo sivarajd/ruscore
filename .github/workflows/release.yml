@@ -1,0 +1,174 @@
+# Makes the downloads. A tag such as v0.1.0 also puts them in a draft release, which only becomes
+# public when someone publishes it. Started by hand, it only makes them, to try them out.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTUP_TOOLCHAIN: 1.98.1
+
+jobs:
+  notices:
+    name: License notices
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check that the tag matches the version
+        if: github.ref_type == 'tag'
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - name: Install Rust
+        run: rustup toolchain install ${{ env.RUSTUP_TOOLCHAIN }} --profile minimal
+      - uses: actions/cache@v6
+        id: tool
+        with:
+          path: ~/.cargo/bin/cargo-about
+          key: cargo-about-0.9.3
+      - name: Install cargo-about
+        if: steps.tool.outputs.cache-hit != 'true'
+        run: cargo install cargo-about --version 0.9.3 --locked --features cli
+      - run: bash packaging/notices.sh THIRD-PARTY-LICENSES.html
+      - uses: actions/upload-artifact@v7
+        with:
+          name: notices
+          path: THIRD-PARTY-LICENSES.html
+          if-no-files-found: error
+
+  build:
+    name: ${{ matrix.name }}
+    needs: notices
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: windows-x64, runner: windows-2025 }
+          - { name: windows-arm64, runner: windows-11-arm }
+          # Programs built on an old Ubuntu also run on newer systems, not the other way round.
+          - { name: linux-x64, runner: ubuntu-22.04 }
+          - { name: linux-arm64, runner: ubuntu-22.04-arm }
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Linux libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev libgtk-3-dev libssl-dev
+      - name: Install Rust
+        run: rustup toolchain install ${{ env.RUSTUP_TOOLCHAIN }} --profile minimal
+      - name: Build
+        run: cargo build --locked --release -p ruscore
+      - uses: actions/download-artifact@v8
+        with:
+          name: notices
+      - name: Package for Linux
+        if: runner.os == 'Linux'
+        run: |
+          bash packaging/linux/package.sh target/release/ruscore THIRD-PARTY-LICENSES.html dist
+          sudo apt-get install -y ./dist/*.deb
+          ruscore --version
+      - name: Hand over the Windows program
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          ./target/release/ruscore --version
+          ! grep -aqi "vcruntime140" target/release/ruscore.exe
+          mkdir dist && cp target/release/ruscore.exe dist/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ runner.os == 'Windows' && 'program' || 'package' }}-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  # On its own, so that a shortage of Macs at GitHub does not hold up the others.
+  macos:
+    name: macos-arm64
+    needs: notices
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: rustup toolchain install ${{ env.RUSTUP_TOOLCHAIN }} --profile minimal
+      - name: Build
+        run: cargo build --locked --release -p ruscore
+      - uses: actions/download-artifact@v8
+        with:
+          name: notices
+      - name: Package
+        run: |
+          bash packaging/macos/package.sh target/release/ruscore THIRD-PARTY-LICENSES.html dist
+          hdiutil attach -quiet -mountpoint /tmp/ruscore dist/*.dmg
+          /tmp/ruscore/RuScore.app/Contents/MacOS/ruscore --version
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package-macos
+          path: dist/*
+          if-no-files-found: error
+
+  # Both installers are made on one machine, which has Inno Setup.
+  windows:
+    name: Windows installers
+    needs: build
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+      - name: Install Inno Setup if it is missing
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --version 6.7.3 -y --no-progress
+          }
+      - name: Package
+        run: |
+          foreach ($arch in "x64", "arm64") {
+            packaging\windows\package.ps1 -Program "program-windows-$arch\ruscore.exe" `
+              -Notices notices\THIRD-PARTY-LICENSES.html -Arch $arch -Out dist
+          }
+      - name: Install, start and uninstall
+        run: |
+          $setup = (Get-Item dist\*-x64-setup.exe).FullName
+          Start-Process $setup "/VERYSILENT /SUPPRESSMSGBOXES /DIR=C:\RuScoreTest" -Wait
+          $started = Start-Process C:\RuScoreTest\ruscore.exe "--version" -Wait -PassThru
+          if ($started.ExitCode -ne 0) { throw "the installed program does not start" }
+          Start-Process C:\RuScoreTest\unins000.exe "/VERYSILENT /SUPPRESSMSGBOXES" -Wait
+          Start-Sleep 3
+          if (Test-Path C:\RuScoreTest\ruscore.exe) { throw "uninstalling left the program behind" }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package-windows
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Draft release
+    # Without the macOS download if that failed; it can be added to the draft later.
+    if: ${{ !cancelled() && github.ref_type == 'tag' && needs.windows.result == 'success' }}
+    needs: [windows, macos]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: package-*
+          merge-multiple: true
+          path: dist
+      - name: Write checksums
+        working-directory: dist
+        run: sha256sum RuScore-* | tee SHA256SUMS.txt
+      - name: Make the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag
+          --draft --prerelease --title "RuScore ${GITHUB_REF_NAME#v} beta" --generate-notes

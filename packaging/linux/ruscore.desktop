@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=RuScore
+GenericName=Score Editor
+Comment=Write, play and print sheet music
+Exec=ruscore %f
+Icon=ruscore
+Terminal=false
+Categories=AudioVideo;Audio;Music;
+Keywords=music;notation;score;sheet;MuseScore;MusicXML;
+MimeType=application/x-musescore;application/x-musescore+xml;application/vnd.recordare.musicxml;application/vnd.recordare.musicxml+xml;
+StartupWMClass=ruscore

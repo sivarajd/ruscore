@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Third-party licenses in RuScore</title>
+<style>
+body { font: 16px/1.5 system-ui, sans-serif; max-width: 50rem; margin: 2rem auto; padding: 0 1rem; }
+pre { white-space: pre-wrap; background: #f3f4f6; color: #111; padding: 1rem; }
+</style>
+<h1>Third-party licenses in RuScore</h1>
+<p>RuScore itself is under the GNU General Public License, version 3. It contains the work below,
+under the licenses shown. The source code of each Rust package is at the address beside its name;
+RuScore uses all of them unchanged. Where a license text names no copyright holder, the package gives
+none; its authors are listed instead.</p>
+<!-- FONTS -->
+{{#each licenses}}
+<h2>{{name}}</h2>
+<ul>
+{{#each used_by}}
+<li><a href="{{#if crate.repository}}{{crate.repository}}{{else}}https://crates.io/crates/{{crate.name}}{{/if}}">{{crate.name}}</a> {{crate.version}} (<a href="https://crates.io/crates/{{crate.name}}/{{crate.version}}">source</a>){{#if crate.authors}}, by {{#each crate.authors}}{{#unless @first}}, {{/unless}}{{this}}{{/each}}{{/if}}</li>
+{{/each}}
+</ul>
+<pre>{{text}}</pre>
+{{/each}}
+</html>

@@ -1,0 +1,3 @@
+# Windows programs carry the C runtime with them: a fresh Windows has no vcruntime140.dll.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

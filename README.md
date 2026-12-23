@@ -49,6 +49,10 @@ sudo apt install libasound2-dev libgtk-3-dev libssl-dev
 
 `.github/workflows/ci.yml` runs these checks on Windows, Linux and macOS, and keeps the built programs for 14 days. `deny.toml` lists the dependency licenses RuScore accepts.
 
+## Releases
+
+`.github/workflows/release.yml` makes the downloads with the scripts in `packaging/`: an installer and a portable `.zip` for Windows, a `.deb` and a `.tar.gz` for Linux, and a `.dmg` for macOS. Each contains the licenses of everything RuScore uses. Pushing a tag such as `v0.1.0`, which must match the version in `Cargo.toml`, puts them in a draft release on GitHub. Starting the workflow by hand only builds them.
+
 ## License
 
 RuScore is licensed under the [GNU General Public License, version 3](LICENSE). The bundled Leland fonts are under the [SIL Open Font License](crates/ruscore-ui/assets/fonts/Leland-LICENSE.txt). The SoundFonts offered for download have [licenses of their own](crates/ruscore-ui/assets/soundfonts).

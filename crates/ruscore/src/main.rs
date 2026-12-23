@@ -91,6 +91,8 @@ fn main() -> eframe::Result {
             .with_min_inner_size([960.0, 620.0])
             // The size above is what leaving full view goes back to.
             .with_maximized(true)
+            // Linux desktops find the name and icon in `ruscore.desktop` by this.
+            .with_app_id("ruscore")
             .with_icon(app_icon()),
         ..Default::default()
     };

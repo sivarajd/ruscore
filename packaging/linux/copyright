@@ -1,0 +1,13 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: RuScore
+Source: https://github.com/sivarajd/ruscore
+
+Files: *
+Copyright: Sivaraj D
+License: GPL-3
+ RuScore is free software under the GNU General Public License, version 3. On
+ Debian systems its text is in /usr/share/common-licenses/GPL-3. It comes
+ without any warranty.
+ .
+ The licenses of the work RuScore contains are in THIRD-PARTY-LICENSES.html,
+ next to this file.

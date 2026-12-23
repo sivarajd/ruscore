@@ -1,4 +1,4 @@
-//! Rebuild `assets/icon.png` and `assets/icon.ico` from the SVG drawings:
+//! Rebuild `assets/icon.png`, `icon.ico` and `icon.icns` from the SVG drawings:
 //! `cargo run -p ruscore --example app_icon`
 use resvg::{tiny_skia, usvg};
 use std::path::Path;
@@ -23,8 +23,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         images.push((size, data));
     }
     std::fs::write(assets.join("icon.ico"), ico(&images))?;
+    std::fs::write(assets.join("icon.icns"), icns(&load("icon.svg")?)?)?;
     std::fs::write(assets.join("icon.png"), draw(&large, 256)?.encode_png()?)?;
     Ok(())
+}
+
+/// The macOS icon: a PNG for each size, with the space Apple's own icons leave around them.
+fn icns(tree: &usvg::Tree) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    const KINDS: [(&[u8; 4], u32); 8] = [
+        (b"ic11", 32),
+        (b"ic12", 64),
+        (b"ic07", 128),
+        (b"ic13", 256),
+        (b"ic08", 256),
+        (b"ic14", 512),
+        (b"ic09", 512),
+        (b"ic10", 1024),
+    ];
+    let mut body = Vec::new();
+    for (kind, size) in KINDS {
+        let mut pixmap = tiny_skia::Pixmap::new(size, size).ok_or("empty icon size")?;
+        let margin = size as f32 * 100.0 / 1024.0;
+        let scale = (size as f32 - 2.0 * margin) / tree.size().width();
+        let transform = tiny_skia::Transform::from_scale(scale, scale).post_translate(margin, margin);
+        resvg::render(tree, transform, &mut pixmap.as_mut());
+        let png = pixmap.encode_png()?;
+        body.extend(kind);
+        body.extend((png.len() as u32 + 8).to_be_bytes());
+        body.extend(png);
+    }
+    let mut out = b"icns".to_vec();
+    out.extend((body.len() as u32 + 8).to_be_bytes());
+    out.extend(body);
+    Ok(out)
 }
 
 fn draw(tree: &usvg::Tree, size: u32) -> Result<tiny_skia::Pixmap, &'static str> {

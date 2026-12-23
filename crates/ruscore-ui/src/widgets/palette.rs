@@ -46,7 +46,8 @@ pub struct Palette {
     pub active_voice: usize,
     step: Step,
     octave: i8,
-    accidental: i8, // -1 flat, 0 natural, 1 sharp
+    /// -1 flat, 0 natural, 1 sharp. Without one, notes follow the key signature.
+    accidental: Option<i8>,
     duration: Duration,
     dot_count: u8,
     is_rest: bool,
@@ -64,7 +65,7 @@ impl Default for Palette {
             active_voice: 0,
             step: Step::C,
             octave: 4,
-            accidental: 0,
+            accidental: None,
             duration: Duration::Quarter,
             dot_count: 0,
             is_rest: false,
@@ -177,8 +178,8 @@ impl Palette {
                 (0i8, Icon::Natural, "Natural (=)"),
                 (1i8, Icon::Sharp, "Sharp (+)"),
             ] {
-                if icon_button(ui, icon, 28.0, self.accidental == alt, true, tip).clicked() {
-                    self.accidental = alt;
+                if icon_button(ui, icon, 28.0, self.accidental == Some(alt), true, tip).clicked() {
+                    self.toggle_accidental(alt);
                 }
             }
 
@@ -443,7 +444,7 @@ impl Palette {
         self.note_input_bar(ui, false, PanelToggles::default()).add_note
     }
 
-    pub fn params(&self) -> (Step, i8, i8, Duration, u8, bool) {
+    pub fn params(&self) -> (Step, i8, Option<i8>, Duration, u8, bool) {
         (
             self.step.clone(),
             self.octave,
@@ -462,8 +463,9 @@ impl Palette {
         self.duration = duration;
     }
 
-    pub fn set_accidental(&mut self, alter: i8) {
-        self.accidental = alter.clamp(-2, 2);
+    /// Choose the accidental of the next notes; choosing it again takes it off.
+    pub fn toggle_accidental(&mut self, alter: i8) {
+        self.accidental = (self.accidental != Some(alter)).then_some(alter);
     }
 
     pub fn toggle_dot(&mut self) {

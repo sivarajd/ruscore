@@ -265,7 +265,7 @@ impl StartPage {
                     ("Up / Down", "Pitch ±1 semitone (head or chord)"),
                     ("Ctrl+Up / Down", "Pitch ±1 octave"),
                     ("J", "Cycle enharmonic (F# <-> Gb)"),
-                    ("- / = / +", "Flat / Natural / Sharp"),
+                    ("- / = / +", "Flat / Natural / Sharp, again to clear"),
                 ],
             ),
             (

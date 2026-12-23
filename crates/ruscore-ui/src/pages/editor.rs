@@ -14,7 +14,7 @@ use ruscore_core::percussion::{
 };
 use ruscore_core::tab::is_doubled_tab;
 use ruscore_core::{
-    written_key_fifths, Duration, Note, NoteAddr, Pitch, SelectionFilter, SignatureKind, Step,
+    entry_alter, written_key_fifths, Duration, Note, NoteAddr, Pitch, SelectionFilter, SignatureKind, Step,
 };
 
 /// Inline lyric editor state anchored directly beneath the active note on the score canvas.
@@ -1000,9 +1000,22 @@ impl EditorPage {
                 alter: 0,
                 microtone_cents: 0,
             });
-        pitch.alter = alter;
+        pitch.alter = self.alter_for(backend, &addr, alter, &pitch.step, pitch.octave);
 
         self.insert_note_and_advance(backend, addr, Some(pitch), duration, dot_count, is_rest);
+    }
+
+    /// The chosen accidental, or what the key signature and the bar so far ask for.
+    fn alter_for(
+        &self,
+        backend: &Backend,
+        addr: &NoteAddr,
+        chosen: Option<i8>,
+        step: &Step,
+        octave: i8,
+    ) -> i8 {
+        let addr = NoteAddr { voice: self.palette.active_voice, ..addr.clone() };
+        chosen.unwrap_or_else(|| entry_alter(backend.score(), &addr, step, octave))
     }
 
     fn add_note_from_palette(&mut self, backend: &mut Backend, addr: NoteAddr) {
@@ -1019,6 +1032,7 @@ impl EditorPage {
                 return;
             }
         }
+        let alter = self.alter_for(backend, &addr, alter, &step, octave);
         let pitch = Pitch {
             step,
             octave,
@@ -1862,10 +1876,10 @@ impl EditorPage {
                         self.palette.toggle_rest();
                     }
                 }
-                egui::Key::Minus => self.palette.set_accidental(-1),
-                egui::Key::Equals if modifiers.shift => self.palette.set_accidental(1),
-                egui::Key::Plus => self.palette.set_accidental(1),
-                egui::Key::Equals => self.palette.set_accidental(0),
+                egui::Key::Minus => self.palette.toggle_accidental(-1),
+                egui::Key::Equals if modifiers.shift => self.palette.toggle_accidental(1),
+                egui::Key::Plus => self.palette.toggle_accidental(1),
+                egui::Key::Equals => self.palette.toggle_accidental(0),
                 egui::Key::T => {
                     if !self.score_view.selected_items.is_empty() && self.selection_filter.ties {
                         let items = self.filtered_selection(backend);
@@ -1935,7 +1949,7 @@ impl EditorPage {
     }
 
     fn chord_pitch_for_note(&self, backend: &Backend, addr: &NoteAddr, step: Step) -> Pitch {
-        let (_, palette_oct, alter, _, _, _) = self.palette.params();
+        let (_, palette_oct, chosen, _, _, _) = self.palette.params();
         let drum = backend
             .score()
             .parts
@@ -1944,38 +1958,22 @@ impl EditorPage {
         if let Some(pitch) = drum.and_then(|p| kit_note(p, Duration::Quarter).pitches.pop()) {
             return pitch;
         }
-        let Some(note) = backend.app().note_at(addr) else {
-            return Pitch {
-                step,
-                octave: palette_oct,
-                alter,
-                microtone_cents: 0,
-            };
-        };
-        let Some(top) = note.pitches.iter().max_by_key(|p| p.to_midi()) else {
-            return Pitch {
-                step,
-                octave: palette_oct,
-                alter,
-                microtone_cents: 0,
-            };
-        };
-        // Place stacked chord pitch above the current top pitch (same octave if higher step, else +1).
-        let candidate_same = Pitch {
+        let pitch = |octave: i8| Pitch {
             step: step.clone(),
-            octave: top.octave,
-            alter,
+            octave,
+            alter: chosen.unwrap_or_else(|| entry_alter(backend.score(), addr, &step, octave)),
             microtone_cents: 0,
         };
-        if candidate_same.to_midi() > top.to_midi() {
-            candidate_same
+        let note = backend.app().note_at(addr);
+        let Some(top) = note.and_then(|n| n.pitches.iter().max_by_key(|p| p.to_midi())) else {
+            return pitch(palette_oct);
+        };
+        // Place stacked chord pitch above the current top pitch (same octave if higher step, else +1).
+        let same = pitch(top.octave);
+        if same.to_midi() > top.to_midi() {
+            same
         } else {
-            Pitch {
-                step,
-                octave: (top.octave + 1).clamp(0, 8),
-                alter,
-                microtone_cents: 0,
-            }
+            pitch((top.octave + 1).clamp(0, 8))
         }
     }
 
@@ -2531,6 +2529,47 @@ mod tests {
             .filter(|n| !n.is_rest)
             .filter_map(|n| n.pitches.first().map(|p| p.step.to_char()))
             .collect()
+    }
+
+    #[test]
+    fn typed_notes_follow_the_key_unless_an_accidental_is_chosen() {
+        let mut backend = Backend::new();
+        assert!(backend.set_key_signature(0, 1));
+        let mut editor = EditorPage::new();
+        editor.palette.note_input_active = true;
+        let ctx = egui::Context::default();
+        let press = |editor: &mut EditorPage, backend: &mut Backend, keys: &[egui::Key]| {
+            for &key in keys {
+                let modifiers = egui::Modifiers::NONE;
+                let event = egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+                let input = egui::RawInput { events: vec![event], ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| editor.handle_keyboard_input(ui.ctx(), backend));
+                out.textures_delta.clear();
+            }
+        };
+        let bar = |backend: &Backend, bar: usize| -> Vec<(char, i8)> {
+            let notes = &backend.score().parts[0].staves[0].measures[bar].voices[0];
+            notes.iter().flat_map(|n| &n.pitches).map(|p| (p.step.to_char(), p.alter)).collect()
+        };
+        use egui::Key::{Equals, Minus, Plus, C, F, G};
+
+        // The key signature gives F sharp.
+        press(&mut editor, &mut backend, &[F, G, C, F]);
+        assert_eq!(bar(&backend, 0), [('F', 1), ('G', 0), ('C', 0), ('F', 1)]);
+
+        // A natural counts for the rest of the bar, also after it is switched off.
+        press(&mut editor, &mut backend, &[Equals, F, Equals, F, Plus, C, Plus, C]);
+        assert_eq!(bar(&backend, 1), [('F', 0), ('F', 0), ('C', 1), ('C', 1)]);
+
+        // The next bar starts over. One accidental replaces another.
+        press(&mut editor, &mut backend, &[F, C, Plus, Minus, G, Minus, G]);
+        assert_eq!(bar(&backend, 2), [('F', 1), ('C', 0), ('G', -1), ('G', -1)]);
+        assert_eq!(editor.palette.params().2, None);
+
+        // Stacking a note on a chord follows the key as well.
+        let first = NoteAddr { measure: 3, ..default_addr() };
+        press(&mut editor, &mut backend, &[C]);
+        assert_eq!(editor.chord_pitch_for_note(&backend, &first, Step::F).alter, 1);
     }
 
     #[test]

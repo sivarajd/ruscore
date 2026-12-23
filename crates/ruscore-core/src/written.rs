@@ -42,6 +42,54 @@ pub fn written_key_fifths(score: &Score, part: usize, staff: usize, measure: usi
         .map_or_else(|| derived_key(score, p, s).fifths, |k| k.fifths)
 }
 
+/// How a key signature of `fifths` alters the notes of a letter.
+pub(crate) fn key_alter(fifths: i8, step: &Step) -> i8 {
+    const SHARPS: [Step; 7] = [Step::F, Step::C, Step::G, Step::D, Step::A, Step::E, Step::B];
+    let Some(place) = SHARPS.iter().position(|s| s == step).map(|i| i as i8) else {
+        return 0;
+    };
+    // Flats come in the opposite order.
+    if place < fifths {
+        1
+    } else if 6 - place < -fifths {
+        -1
+    } else {
+        0
+    }
+}
+
+/// The alteration a note without an accidental has when it is entered at `addr`: that of the
+/// last note on the same line or space earlier in the bar, or else the key signature's.
+pub fn entry_alter(score: &Score, addr: &NoteAddr, step: &Step, octave: i8) -> i8 {
+    let by_key = key_alter(written_key_fifths(score, addr.part, addr.staff, addr.measure), step);
+    let bar = score
+        .parts
+        .get(addr.part)
+        .and_then(|p| p.staves.get(addr.staff))
+        .and_then(|s| s.measures.get(addr.measure));
+    let Some(bar) = bar else {
+        return by_key;
+    };
+    let beats = |notes: &[Note]| notes.iter().map(Note::beats).sum::<f64>();
+    let own = bar.voices.get(addr.voice).map_or(&[][..], |v| &v[..addr.note.min(v.len())]);
+    let start = beats(own);
+    let mut last = (f64::NEG_INFINITY, by_key);
+    for voice in &bar.voices {
+        let mut at = 0.0;
+        for note in voice {
+            if at >= start - 1e-6 {
+                break;
+            }
+            let same = note.pitches.iter().find(|p| p.step == *step && p.octave == octave);
+            if let Some(pitch) = same.filter(|_| !note.is_rest && at >= last.0) {
+                last = (at, pitch.alter);
+            }
+            at += note.beats();
+        }
+    }
+    last.1
+}
+
 /// The score as it should be drawn, exported, and played: derived keys filled in, and every
 /// note of a drum part tied to a kit piece.
 pub fn written_score(score: &Score) -> Cow<'_, Score> {
@@ -250,6 +298,23 @@ mod tests {
             app.apply(cmd).unwrap();
         }
         app
+    }
+
+    #[test]
+    fn letters_follow_the_key_signature() {
+        let altered = |fifths: i8| -> String {
+            let steps = [Step::C, Step::D, Step::E, Step::F, Step::G, Step::A, Step::B];
+            let sign = if fifths < 0 { -1 } else { 1 };
+            let on = steps.iter().filter(|s| key_alter(fifths, s) == sign);
+            on.map(Step::to_char).collect()
+        };
+        assert_eq!(altered(0), "");
+        assert_eq!(altered(1), "F");
+        assert_eq!(altered(3), "CFG");
+        assert_eq!(altered(7), "CDEFGAB");
+        assert_eq!(altered(-1), "B");
+        assert_eq!(altered(-3), "EAB");
+        assert_eq!(altered(-7), "CDEFGAB");
     }
 
     #[test]

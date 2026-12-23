@@ -21,7 +21,8 @@ pub use signatures::{
     SignatureAddr, SignatureKind, WrittenTempo,
 };
 pub use written::{
-    engraved_score, normalize_loaded_score, page_title, written_key_fifths, written_score,
+    engraved_score, entry_alter, normalize_loaded_score, page_title, written_key_fifths,
+    written_score,
 };
 
 /// Application-level wrapper around the score engine.
@@ -2073,17 +2074,7 @@ fn step_diatonic_with_key(pitch: &Pitch, diatonic_steps: i32, fifths: i8) -> Pit
     let next_step = STEPS[next_idx].clone();
     let next_oct = (pitch.octave as i32 + oct_delta).clamp(0, 8) as i8;
 
-    // Default accidental for the target step in the active major key signature.
-    let sharps: &[Step] = &[Step::F, Step::C, Step::G, Step::D, Step::A, Step::E, Step::B];
-    let flats: &[Step] = &[Step::B, Step::E, Step::A, Step::D, Step::G, Step::C, Step::F];
-    let alter = if fifths > 0 && sharps.iter().take(fifths.min(7) as usize).any(|s| s == &next_step)
-    {
-        1
-    } else if fifths < 0 && flats.iter().take((-fifths).min(7) as usize).any(|s| s == &next_step) {
-        -1
-    } else {
-        0
-    };
+    let alter = written::key_alter(fifths, &next_step);
 
     Pitch {
         step: next_step,

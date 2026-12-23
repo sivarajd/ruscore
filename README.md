@@ -20,7 +20,7 @@ C:\Work\RuScore/
 
 ## MuseScore-Compatible Layout & Shortcuts
 
-- **Top Toolbar**: Home, New (`Ctrl+N`), Open (`Ctrl+O`), Save (`Ctrl+S`), Export (`MusicXML`, `MIDI`, `LilyPond`), Undo/Redo (`Ctrl+Z` / `Ctrl+Y`), `+ Bar` (`Ctrl+B`), Zoom (`Ctrl+-` / `Ctrl+0` / `Ctrl++`), Palettes (`F9`), Properties (`F8`).
+- **Top Toolbar**: Home, New (`Ctrl+N`), Open (`Ctrl+O`), Save (`Ctrl+S`, asks before dropping anything from a MuseScore file), Save as (`Ctrl+Shift+S`), Export (`MusicXML`, `MIDI`, `LilyPond`), Undo/Redo (`Ctrl+Z` / `Ctrl+Y`), `+ Bar` (`Ctrl+B`), Zoom (`Ctrl+-` / `Ctrl+0` / `Ctrl++`), Palettes (`F9`), Properties (`F8`).
 - **Note Input Toolbar**: `N` toggle, `INS`/`OVR` (`I`) Dorico-style Insert Mode with cross-bar reflow & auto-ties, durations `1`–`7` (`1`=64th, `2`=32nd, `3`=16th, `4`=8th, `5`=Quarter, `6`=Half, `7`=Whole), `.` dot, `0` insert rest, `-`/`=`/`+` flat/natural/sharp, `T` tie, `Del`/`Ctrl+Del`, `V1`–`V4` voice switcher (`Ctrl+Alt+1–4`), `Hide Rests`, `Filter` (`F6`).
 - **Selection**: `Click` single, `Ctrl+Click` list toggle, `Shift+Click` / `Shift+Drag` / `Shift+Left/Right` range & rectangular marquee, `Ctrl+A` select all, `F6` Selection Filter (notes, rests, dynamics, articulations, ties, voices 1–4).
 - **Pitch & Editing**: `Up`/`Down` ±1 semitone, `Ctrl+Up`/`Ctrl+Down` ±1 octave, `Shift+A–G` stack chord pitch, `Alt+1–8` stack diatonic interval, `J` cycle enharmonic spelling, `Ctrl+C`/`X`/`V` multi-note JSON clipboard (respects `F6` filter & `INS`/`OVR`), `Del` deletes current note, `Backspace` deletes previous note (`OVR`: rest, `INS`: reflow across bars), `Ctrl+Del`/`Ctrl+Backspace` force-removes slot(s).

@@ -339,6 +339,7 @@ impl StartPage {
                     ("Space", "Play / Stop from selection"),
                     ("Home", "Stop & rewind"),
                     ("Ctrl+N / O / S", "New / Open / Save score"),
+                    ("Ctrl+Shift+S", "Save to a new file"),
                     ("F1", "Toggle shortcuts guide"),
                 ],
             ),

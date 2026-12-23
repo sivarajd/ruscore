@@ -1,33 +1,37 @@
+mod losses;
 mod mscx_marks;
 mod mscx_mix;
 mod mscx_tab;
 
 pub use acorde_io::*;
+pub use losses::overwrite_losses;
 
 use ruscore_core::tab::without_doubled_tabs;
 use ruscore_core::{normalize_loaded_score, written_score, AppScore, Score};
 use std::path::Path;
 
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+fn extension(path: &Path) -> String {
+    path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase()
+}
+
 /// Import a score from a MusicXML (`.xml`, `.musicxml`, `.mxl`), MuseScore (`.mscx`, `.mscz`), or MIDI file.
 ///
 /// Format is detected from the file extension.
-pub fn import_score(path: &Path) -> Result<Score, Box<dyn std::error::Error + Send + Sync>> {
-    let extension = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_lowercase();
+pub fn import_score(path: &Path) -> Result<Score> {
+    import_bytes(&std::fs::read(path)?, &extension(path))
+}
 
-    let bytes = std::fs::read(path)?;
-
-    let mut score = match extension.as_str() {
-        "mxl" => acorde_io::parse_mxl(&bytes)?,
+fn import_bytes(bytes: &[u8], extension: &str) -> Result<Score> {
+    let mut score = match extension {
+        "mxl" => acorde_io::parse_mxl(bytes)?,
         "xml" | "musicxml" => {
-            let text = acorde_io::decode_xml_text(&bytes)?;
+            let text = acorde_io::decode_xml_text(bytes)?;
             acorde_io::parse_musicxml(&text)?
         }
         "mscx" => {
-            let text = acorde_io::decode_xml_text(&bytes)?;
+            let text = acorde_io::decode_xml_text(bytes)?;
             let mut score = acorde_io::parse_mscx(&text)?;
             mscx_tab::restore(&mut score, &text);
             mscx_marks::restore(&mut score, &text);
@@ -35,14 +39,14 @@ pub fn import_score(path: &Path) -> Result<Score, Box<dyn std::error::Error + Se
             score
         }
         "mscz" => {
-            let mut score = acorde_io::parse_mscz(&bytes)?;
-            let text = mscx_tab::mscx_text(&bytes)?;
+            let mut score = acorde_io::parse_mscz(bytes)?;
+            let text = mscx_tab::mscx_text(bytes)?;
             mscx_tab::restore(&mut score, &text);
             mscx_marks::restore(&mut score, &text);
-            mscx_mix::restore(&mut score, &text, mscx_tab::audio_settings(&bytes).as_deref());
+            mscx_mix::restore(&mut score, &text, mscx_tab::audio_settings(bytes).as_deref());
             score
         }
-        "mid" | "midi" => acorde_io::parse_midi(&bytes)?,
+        "mid" | "midi" => acorde_io::parse_midi(bytes)?,
         ext => return Err(format!("unsupported file extension: {ext}").into()),
     };
 
@@ -52,35 +56,29 @@ pub fn import_score(path: &Path) -> Result<Score, Box<dyn std::error::Error + Se
 
 /// Export a score to a file in the given format.
 ///
-/// Format is detected from the file extension.
-pub fn export_score(
-    score: &Score,
-    path: &Path,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let extension = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_lowercase();
+/// Format is detected from the file extension. A file already there is replaced only once the
+/// new one is complete, so a failure leaves it as it was.
+pub fn export_score(score: &Score, path: &Path) -> Result<()> {
+    replace_file(path, &export_bytes(score, &extension(path))?)?;
+    Ok(())
+}
 
+fn export_bytes(score: &Score, extension: &str) -> Result<Vec<u8>> {
     let written = written_score(score);
     let score = written.as_ref();
-    match extension.as_str() {
-        "xml" | "musicxml" => {
-            let xml = acorde_io::serialize_musicxml(score)?;
-            std::fs::write(path, xml)?;
-        }
+    Ok(match extension {
+        "xml" | "musicxml" => acorde_io::serialize_musicxml(score)?.into(),
         "mscx" => {
             let score = with_opening_signatures(score);
             let mut xml = mscx_tab::serialize(&score)?;
             mscx_marks::write(&mut xml, &score);
             mscx_mix::write(&mut xml, &score);
-            std::fs::write(path, xml)?;
+            xml.into()
         }
         "mscz" => {
             let score = with_opening_signatures(score);
             let mixed = mscx_mix::needed(&score);
-            let bytes = if mixed || mscx_tab::has_tab(&score) || mscx_marks::needed(&score) {
+            if mixed || mscx_tab::has_tab(&score) || mscx_marks::needed(&score) {
                 let mut xml = mscx_tab::serialize(&score)?;
                 mscx_marks::write(&mut xml, &score);
                 mscx_mix::write(&mut xml, &score);
@@ -88,23 +86,46 @@ pub fn export_score(
                 mscx_tab::pack_mscz(&xml, settings.as_deref())?
             } else {
                 acorde_io::serialize_mscz(&score)?
-            };
-            std::fs::write(path, bytes)?;
+            }
         }
-        "mid" | "midi" => {
-            let bytes = acorde_io::serialize_midi(&without_doubled_tabs(score))?;
-            std::fs::write(path, bytes)?;
-        }
+        "mid" | "midi" => acorde_io::serialize_midi(&without_doubled_tabs(score))?,
         ext => return Err(format!("unsupported file extension: {ext}").into()),
-    }
-
-    Ok(())
+    })
 }
 
-/// Copy of `score` with the opening key, and a meter written C or cut C, on every staff.
+/// Write `bytes` beside `path`, then move them into its place in one step.
+fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    // Through a link, so that the link itself stays.
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let permissions = std::fs::metadata(&target).ok().map(|m| m.permissions());
+    if permissions.as_ref().is_some_and(|p| p.readonly()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "the file is read-only",
+        ));
+    }
+    let name = target.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let draft = target.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    let written = (|| {
+        let mut file = std::fs::File::create(&draft)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        if let Some(permissions) = permissions {
+            std::fs::set_permissions(&draft, permissions)?;
+        }
+        std::fs::rename(&draft, &target)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&draft);
+    }
+    written
+}
+/// Copy of `score` with the opening key and time signature on every staff.
 ///
 /// The MuseScore writer only stores those found on measures, so a score whose key lives in its
-/// settings would otherwise reopen in C major, and C as 4/4.
+/// settings would otherwise reopen in C major, and 4/4 would not be shown at all.
 fn with_opening_signatures(score: &Score) -> Score {
     let mut out = score.clone();
     let key = out.settings.key_signature.clone();
@@ -113,10 +134,9 @@ fn with_opening_signatures(score: &Score) -> Score {
     for staff in out.parts.iter_mut().flat_map(|p| &mut p.staves) {
         if let Some(first) = staff.measures.first_mut() {
             first.key_sig.get_or_insert_with(|| key.clone());
-            if symbol.is_some() {
-                first.time_sig.get_or_insert_with(|| time.clone());
-                first.time_symbol = symbol;
-            }
+            first.time_sig.get_or_insert_with(|| time.clone());
+            first.time_symbol = symbol;
+
         }
     }
     out
@@ -125,7 +145,7 @@ fn with_opening_signatures(score: &Score) -> Score {
 /// Load a score into an `AppScore` from a file.
 pub fn load_app_score(
     path: &Path,
-) -> Result<AppScore, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<AppScore> {
     let score = import_score(path)?;
     Ok(AppScore::new_with_score(score))
 }
@@ -134,7 +154,7 @@ pub fn load_app_score(
 pub fn save_app_score(
     app: &AppScore,
     path: &Path,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<()> {
     export_score(app.score(), path)
 }
 
@@ -312,6 +332,44 @@ mod tests {
             read.set_tempo_from(0, tempo(Duration::Quarter, 0, 72)).unwrap();
             assert_eq!(tempo_in_force(read.score(), 1).per_minute, 72, "{extension}");
         }
+    }
+
+    #[test]
+    fn a_failed_save_leaves_the_old_file_and_no_draft() {
+        let dir = std::env::temp_dir().join(format!("ruscore_safe_save_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("song.mscz");
+        export_score(&sample_score(), &path).unwrap();
+        let good = std::fs::read(&path).unwrap();
+        // A second save replaces the first.
+        export_score(&sample_score(), &path).unwrap();
+
+        let set_readonly = |on| {
+            let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+            permissions.set_readonly(on);
+            std::fs::set_permissions(&path, permissions).unwrap();
+        };
+        set_readonly(true);
+        assert!(export_score(&sample_score(), &path).is_err());
+        #[allow(clippy::permissions_set_readonly_false)]
+        set_readonly(false);
+
+        // A folder in the way makes the last step fail, after the draft is written.
+        let blocked = dir.join("folder.mscz");
+        std::fs::create_dir_all(blocked.join("inside")).unwrap();
+        assert!(export_score(&sample_score(), &blocked).is_err());
+
+        assert_eq!(std::fs::read(&path).unwrap().len(), good.len());
+        assert!(import_score(&path).is_ok());
+        let left = std::fs::read_dir(&dir).unwrap().count();
+        assert_eq!(left, 2, "no draft is left behind");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn four_four_is_written_for_musescore_to_show() {
+        let text = String::from_utf8(export_bytes(&sample_score(), "mscx").unwrap()).unwrap();
+        assert!(text.contains("<sigN>4</sigN><sigD>4</sigD>"), "{text}");
     }
 
     #[test]

@@ -12,7 +12,7 @@ use ruscore_core::{
     Duration, Dynamic, NoteAddr, PlaybackEvent, Score,     SetPartNameCmd, SetTransposeCmd,
     SignatureAddr, SignatureKind, TimeSignature, TimeSymbol, WrittenTempo,
 };
-use ruscore_io::{load_app_score, save_app_score};
+use ruscore_io::{load_app_score, overwrite_losses, save_app_score};
 use ruscore_lilypond::{render_with_lilypond_at, to_ly};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -137,6 +137,14 @@ impl AppSettings {
     }
 }
 
+/// A MuseScore file that saving would strip of things RuScore cannot keep.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverwriteWarning {
+    pub path: PathBuf,
+    /// What would be lost, in words for the user.
+    pub losses: Vec<String>,
+}
+
 /// Backend owning the score state, audio engine, and command dispatch.
 ///
 /// Tracks `score_revision` so views reliably re-render on every mutation,
@@ -147,6 +155,10 @@ pub struct Backend {
     dirty: bool,
     score_revision: u64,
     current_path: Option<PathBuf>,
+    /// The file this session wrote last, which holds nothing RuScore would drop.
+    own_file: Option<PathBuf>,
+    /// Shown as a question until the user decides.
+    overwrite_warning: Option<OverwriteWarning>,
     tempo_multiplier: f32,
     metronome_enabled: bool,
     bars_per_line: usize,
@@ -188,6 +200,8 @@ impl Backend {
             dirty: false,
             score_revision: 1,
             current_path: None,
+            own_file: None,
+            overwrite_warning: None,
             tempo_multiplier: 1.0,
             metronome_enabled: false,
             bars_per_line: 4,
@@ -1674,6 +1688,7 @@ impl Backend {
                 self.app = app;
                 self.forget_mute_and_solo();
                 self.current_path = Some(path.to_path_buf());
+                self.own_file = None;
                 self.dirty = false;
                 self.score_revision = self.score_revision.wrapping_add(1);
                 Self::clear_recovery_file();
@@ -1694,10 +1709,54 @@ impl Backend {
         }
     }
 
+    /// The open file, if saving can go straight to it. A MIDI file cannot hold a whole score,
+    /// and compressed MusicXML can only be read.
+    pub fn save_path(&self) -> Option<&Path> {
+        let kept = |path: &&Path| {
+            let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+            ["mscz", "mscx", "musicxml", "xml"].iter().any(|e| extension.eq_ignore_ascii_case(e))
+        };
+        self.current_path().filter(kept)
+    }
+
+    /// Save to `path`, unless that would drop things from a MuseScore file there: then nothing
+    /// is written and [`Self::overwrite_warning`] asks the user. Returns whether it was saved.
+    pub fn save_or_ask(&mut self, path: &Path) -> bool {
+        if self.own_file.as_deref() != Some(path) {
+            let losses = overwrite_losses(path);
+            if !losses.is_empty() {
+                self.overwrite_warning = Some(OverwriteWarning { path: path.to_path_buf(), losses });
+                return false;
+            }
+        }
+        self.save_score(path).is_ok()
+    }
+
+    pub fn overwrite_warning(&self) -> Option<&OverwriteWarning> {
+        self.overwrite_warning.as_ref()
+    }
+
+    pub fn dismiss_overwrite_warning(&mut self) {
+        self.overwrite_warning = None;
+    }
+
+    /// Write a copy in another format. The open file, unsaved changes and the recovery
+    /// snapshot stay as they are.
+    pub fn export_copy(&mut self, path: &Path) -> bool {
+        let result = save_app_score(&self.app, path);
+        match &result {
+            Ok(()) => self.set_status(format!("Exported to {}", path.display()), false),
+            Err(e) => self.set_status(format!("Export failed: {e}"), true),
+        }
+        result.is_ok()
+    }
+
     pub fn save_score(&mut self, path: &Path) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         match save_app_score(&self.app, path) {
             Ok(()) => {
                 self.current_path = Some(path.to_path_buf());
+                self.own_file = self.current_path.clone();
+                self.overwrite_warning = None;
                 self.dirty = false;
                 Self::clear_recovery_file();
                 crate::pages::start::record_recent_score(path);
@@ -1982,6 +2041,60 @@ mod tests {
         let loud = AppSettings { master_volume: 120, metronome_volume: 0, ..Default::default() };
         assert_eq!(AppSettings::parse(&loud.to_text()), loud);
         assert_eq!(AppSettings::parse("master_volume=200"), AppSettings::default());
+    }
+
+    #[test]
+    fn exporting_leaves_the_open_file_and_unsaved_changes_alone() {
+        let dir = std::env::temp_dir().join(format!("ruscore_export_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let song = dir.join("song.mscz");
+        let mut backend = Backend::new();
+        assert!(backend.save_or_ask(&song));
+        backend.append_measure();
+        assert!(backend.is_dirty());
+        for name in ["song.mid", "song.musicxml"] {
+            assert!(backend.export_copy(&dir.join(name)));
+            assert!(dir.join(name).exists());
+            assert_eq!(backend.current_path(), Some(song.as_path()), "{name}");
+            assert!(backend.is_dirty(), "{name}");
+        }
+        // Saving still goes to the score.
+        let saved = std::fs::read(&song).unwrap();
+        let path = backend.save_path().unwrap().to_path_buf();
+        assert!(backend.save_or_ask(&path));
+        assert_ne!(std::fs::read(&song).unwrap(), saved);
+        assert!(!backend.is_dirty());
+
+        // An opened MIDI file is not a place to save a score.
+        backend.current_path = Some(dir.join("song.mid"));
+        assert_eq!(backend.save_path(), None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_musescore_file_is_not_stripped_without_asking() {
+        let path = std::env::temp_dir().join(format!("ruscore_ask_{}.mscx", std::process::id()));
+        let mut backend = Backend::new();
+        assert!(backend.save_or_ask(&path));
+        let plain = std::fs::read_to_string(&path).unwrap();
+        let styled = plain.replace("<Score>", "<Score><Style><pageWidth>5.8</pageWidth></Style>");
+        std::fs::write(&path, &styled).unwrap();
+
+        backend.load_score(&path).unwrap();
+        backend.append_measure();
+        assert!(!backend.save_or_ask(&path));
+        let warning = backend.overwrite_warning().unwrap();
+        assert_eq!(warning.path, path);
+        assert_eq!(warning.losses.len(), 1, "{:?}", warning.losses);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), styled, "nothing written yet");
+        assert!(backend.is_dirty());
+
+        // Once the user agrees, it is not asked again.
+        backend.save_score(&path).unwrap();
+        assert!(backend.overwrite_warning().is_none());
+        backend.append_measure();
+        assert!(backend.save_or_ask(&path));
+        std::fs::remove_file(&path).ok();
     }
 
     #[test]

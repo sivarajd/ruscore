@@ -1685,6 +1685,9 @@ impl EditorPage {
                             .unwrap_or_else(|| self.entry_cursor.clone());
                         self.open_lyric_editor(backend, addr);
                     }
+                    egui::Key::S if shift => {
+                        Toolbar::save_as_dialog(backend);
+                    }
                     egui::Key::S => {
                         Toolbar::save_file_dialog(backend);
                     }

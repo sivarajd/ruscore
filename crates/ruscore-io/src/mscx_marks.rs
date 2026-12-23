@@ -115,9 +115,6 @@ fn restore_tempos(score: &mut Score, root: Node) {
             let Some(tempo) = words.and_then(|n| tempo_of_text(child(n, "text")?)) else {
                 continue;
             };
-            if tempo.unit == Duration::Quarter && tempo.dots == 0 {
-                continue; // The number alone says it.
-            }
             bar.metronome_mark = Some(tempo.mark());
             if (index, b) == (0, 0) {
                 opening = bar.tempo.take();

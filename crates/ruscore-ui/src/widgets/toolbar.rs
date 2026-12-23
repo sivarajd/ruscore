@@ -82,6 +82,13 @@ impl<'a> Toolbar<'a> {
             {
                 Self::save_file_dialog(self.backend);
             }
+            if ui
+                .button("Save as...")
+                .on_hover_text("Save to a new file (Ctrl+Shift+S)")
+                .clicked()
+            {
+                Self::save_as_dialog(self.backend);
+            }
 
             ui.menu_button("Export", |ui| {
                 if ui.button("PDF (.pdf)").clicked() {
@@ -99,7 +106,7 @@ impl<'a> Toolbar<'a> {
                         .add_filter("MusicXML", &["musicxml", "xml"])
                         .save_file()
                     {
-                        let _ = self.backend.save_score(&path);
+                        self.backend.export_copy(&path);
                     }
                     ui.close();
                 }
@@ -108,7 +115,7 @@ impl<'a> Toolbar<'a> {
                         .add_filter("MIDI", &["mid", "midi"])
                         .save_file()
                     {
-                        let _ = self.backend.save_score(&path);
+                        self.backend.export_copy(&path);
                     }
                     ui.close();
                 }
@@ -288,20 +295,53 @@ impl<'a> Toolbar<'a> {
         }
     }
 
+    /// Save to the open file, or ask for one. Returns whether the score is saved; if not, the
+    /// user cancelled, it failed, or `Backend::overwrite_warning` has a question.
     pub fn save_file_dialog(backend: &mut Backend) -> bool {
-        if let Some(path) = backend.current_path().map(|p| p.to_path_buf()) {
-            return backend.save_score(&path).is_ok();
+        match backend.save_path().map(|p| p.to_path_buf()) {
+            Some(path) => backend.save_or_ask(&path),
+            None => Self::save_as_dialog(backend),
         }
-        if let Some(path) = rfd::FileDialog::new()
+    }
+
+    /// Ask where to save the score, and go on with that file.
+    pub fn save_as_dialog(backend: &mut Backend) -> bool {
+        let mut dialog = rfd::FileDialog::new()
             .add_filter("MuseScore MSCZ", &["mscz"])
             .add_filter("MuseScore MSCX", &["mscx"])
-            .add_filter("MusicXML", &["musicxml", "xml"])
-            .add_filter("MIDI", &["mid", "midi"])
-            .save_file()
-        {
-            backend.save_score(&path).is_ok()
-        } else {
-            false
+            .add_filter("MusicXML", &["musicxml", "xml"]);
+        if let Some(path) = backend.current_path() {
+            if let Some(folder) = path.parent() {
+                dialog = dialog.set_directory(folder);
+            }
+            dialog = dialog.set_file_name(copy_name(path));
         }
+        dialog.save_file().is_some_and(|path| backend.save_or_ask(&path))
+    }
+}
+
+/// A name for a new file beside `path`, so that accepting it leaves the original alone.
+fn copy_name(path: &std::path::Path) -> String {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let free = |name: &String| !path.with_file_name(name).exists();
+    let names = std::iter::once(format!("{stem}.mscz"))
+        .chain(std::iter::once(format!("{stem} (RuScore).mscz")))
+        .chain((2..100).map(|n| format!("{stem} (RuScore {n}).mscz")));
+    names.into_iter().find(free).unwrap_or_else(|| format!("{stem} (RuScore).mscz"))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_suggested_name_never_points_at_an_existing_file() {
+        let dir = std::env::temp_dir().join(format!("ruscore_names_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let midi = dir.join("song.mid");
+        assert_eq!(super::copy_name(&midi), "song.mscz");
+        for next in ["song (RuScore).mscz", "song (RuScore 2).mscz"] {
+            std::fs::write(dir.join(super::copy_name(&midi)), "").unwrap();
+            assert_eq!(super::copy_name(&dir.join("song.mscz")), next);
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

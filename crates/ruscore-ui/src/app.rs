@@ -41,8 +41,11 @@ impl RuScoreApp {
         // Ctrl+plus and Ctrl+minus zoom the score only, not the whole window as well.
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let backend = Backend::new();
-        let initial_theme = backend.settings().theme_mode;
-        Theme::apply(&cc.egui_ctx, initial_theme);
+        Theme::apply(&cc.egui_ctx, backend.settings().theme_mode);
+        Self::with_backend(backend)
+    }
+
+    fn with_backend(backend: Backend) -> Self {
         let draft_lily = backend.settings().lilypond_path.clone();
         let draft_sf = backend.settings().soundfont_path.clone();
         let show_recovery = Backend::has_recovery_file();
@@ -123,6 +126,7 @@ impl RuScoreApp {
             || self.show_shortcuts
             || self.show_settings
             || self.show_recovery
+            || self.backend.overwrite_warning().is_some()
     }
 
     fn show_new_score_wizard(&mut self, ctx: &egui::Context) {
@@ -156,6 +160,9 @@ impl RuScoreApp {
         let Some(action) = self.pending_action.clone() else {
             return;
         };
+        if self.backend.overwrite_warning().is_some() {
+            return; // That question comes first; this one waits for its answer.
+        }
 
         let prompt = match &action {
             PendingReplaceAction::NewScore => {
@@ -233,6 +240,59 @@ impl RuScoreApp {
         }
         if run_action {
             self.execute_replace_action(action, ctx);
+        }
+    }
+
+    /// Ask before saving over a MuseScore file that holds more than RuScore can keep.
+    fn show_overwrite_dialog(&mut self, ctx: &egui::Context) {
+        let Some(warning) = self.backend.overwrite_warning().cloned() else {
+            return;
+        };
+        let (mut save_as, mut overwrite) = (false, false);
+        let mut cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let title = "Keep the original file?";
+        let modal = dialog(ctx, "overwrite_modal", title, DIALOG_FORM, |ui| {
+            let name = warning.path.file_name().unwrap_or_default().to_string_lossy();
+            ui.label(format!("RuScore cannot keep everything in {name}. Saving over it would remove:"));
+            ui.add_space(8.0);
+            egui::ScrollArea::vertical()
+                .max_height((ctx.content_rect().height() - 280.0).max(80.0))
+                .show(ui, |ui| {
+                    for loss in &warning.losses {
+                        ui.label(format!("\u{2022} {loss}"));
+                    }
+                });
+            ui.add_space(8.0);
+            ui.label("Save to a new file to keep the original as it is.");
+            footer(ui, |ui| {
+                let primary = ui.add(primary_button("Save as..."));
+                if ui.memory(|m| m.focused().is_none()) {
+                    primary.request_focus();
+                }
+                save_as = primary.clicked();
+                cancel |= ui.button("Cancel").on_hover_text("Esc").clicked();
+                footer_left(ui, |ui| overwrite = ui.button("Overwrite").clicked());
+            });
+        });
+        cancel |= modal.should_close();
+
+        let saved = if save_as {
+            self.backend.dismiss_overwrite_warning();
+            Toolbar::save_as_dialog(&mut self.backend)
+        } else if overwrite {
+            self.backend.dismiss_overwrite_warning();
+            self.backend.save_score(&warning.path).is_ok()
+        } else {
+            if cancel {
+                self.backend.dismiss_overwrite_warning();
+            }
+            false
+        };
+        // Go on with what the user was doing when asked to save.
+        if saved {
+            if let Some(action) = self.pending_action.take() {
+                self.execute_replace_action(action, ctx);
+            }
         }
     }
 }
@@ -619,6 +679,7 @@ impl eframe::App for RuScoreApp {
 
         self.show_new_score_wizard(ui.ctx());
         self.show_unsaved_dialog(ui.ctx());
+        self.show_overwrite_dialog(ui.ctx());
     }
 }
 
@@ -631,4 +692,79 @@ fn settings_heading(ui: &mut egui::Ui, title: &str, hint: &str) {
             .color(Theme::muted_text(ui.visuals())),
     );
     ui.add_space(6.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Show the save questions once, and say where each text on screen is.
+    fn frame(app: &mut RuScoreApp, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<(String, egui::Pos2)> {
+        let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0)));
+        let raw = egui::RawInput { events, screen_rect, ..Default::default() };
+        let mut out = ctx.run_ui(raw, |ui| {
+            app.show_unsaved_dialog(ui.ctx());
+            app.show_overwrite_dialog(ui.ctx());
+        });
+        out.textures_delta.clear();
+        let mut texts = Vec::new();
+        for clipped in out.shapes.drain(..) {
+            if let egui::Shape::Text(text) = clipped.shape {
+                texts.push((text.galley.text().to_string(), text.visual_bounding_rect().center()));
+            }
+        }
+        texts
+    }
+
+    fn click(app: &mut RuScoreApp, ctx: &egui::Context, label: &str) {
+        frame(app, ctx, vec![]); // The first frame of a dialog only measures it.
+        let texts = frame(app, ctx, vec![]);
+        let pos = texts.iter().find(|(text, _)| text == label).unwrap_or_else(|| panic!("{label}: {texts:?}")).1;
+        frame(app, ctx, vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            let button = egui::PointerButton::Primary;
+            let modifiers = egui::Modifiers::NONE;
+            frame(app, ctx, vec![egui::Event::PointerButton { pos, button, pressed, modifiers }]);
+        }
+    }
+
+    #[test]
+    fn saving_before_closing_still_asks_about_a_lossy_overwrite() {
+        let path = std::env::temp_dir().join(format!("ruscore_close_{}.mscx", std::process::id()));
+        let mut backend = Backend::new();
+        assert!(backend.save_or_ask(&path));
+        let plain = std::fs::read_to_string(&path).unwrap();
+        let styled = plain.replace("<Score>", "<Score><Style><pageWidth>5.8</pageWidth></Style>");
+        std::fs::write(&path, &styled).unwrap();
+        backend.load_score(&path).unwrap();
+        backend.append_measure();
+
+        let ctx = egui::Context::default();
+        let mut app = RuScoreApp::with_backend(backend);
+        app.request_replace_action(PendingReplaceAction::CloseApp, &ctx);
+
+        // Save leads to the second question, and Esc back to the first, closing nothing.
+        click(&mut app, &ctx, "Save");
+        assert!(app.backend.overwrite_warning().is_some());
+        let key = egui::Key::Escape;
+        let modifiers = egui::Modifiers::NONE;
+        let escape = egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+        frame(&mut app, &ctx, vec![escape]);
+        assert!(app.backend.overwrite_warning().is_none());
+        assert_eq!(app.pending_action, Some(PendingReplaceAction::CloseApp));
+
+        click(&mut app, &ctx, "Save");
+        click(&mut app, &ctx, "Cancel");
+        assert!(app.backend.overwrite_warning().is_none());
+        assert!(app.pending_action.is_some() && app.backend.is_dirty() && !app.allow_close);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), styled, "still untouched");
+
+        // Overwriting saves, and then the window may close.
+        click(&mut app, &ctx, "Save");
+        click(&mut app, &ctx, "Overwrite");
+        assert!(!app.backend.is_dirty() && app.allow_close);
+        assert_eq!(app.pending_action, None);
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("pageWidth"));
+        std::fs::remove_file(&path).ok();
+    }
 }

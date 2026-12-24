@@ -850,7 +850,7 @@ mod tests {
 
         let ctx = egui::Context::default();
         click(&mut app, &ctx, "MuseScore General");
-        assert_eq!(app.backend.font_offer().unwrap().selected, 1);
+        assert_eq!(app.backend.font_offer().unwrap().selected, 2);
         app.backend.set_status("Playing clears this", false);
         click(&mut app, &ctx, "Use built-in sounds");
         assert!(!app.modal_open());

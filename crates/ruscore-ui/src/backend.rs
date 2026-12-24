@@ -2257,14 +2257,14 @@ mod tests {
         let mut backend = Backend::new();
         backend.settings = AppSettings::default();
         backend.open_font_offer();
-        backend.font_download = Some(Download::start_from(&serve(missing, false), &CHOICES[1]));
+        backend.font_download = Some(Download::start_from(&serve(missing, false), &CHOICES[2]));
         settle(&mut backend);
         assert!(backend.font_offer().unwrap().error.as_ref().unwrap().contains("404"));
         assert!(backend.settings().soundfont_path.is_empty());
 
         // With the dialog closed, the status line says so instead.
         backend.font_offer = None;
-        backend.font_download = Some(Download::start_from(&serve(missing, false), &CHOICES[1]));
+        backend.font_download = Some(Download::start_from(&serve(missing, false), &CHOICES[2]));
         settle(&mut backend);
         let (text, is_error) = backend.status_message().unwrap();
         assert!(is_error && text.contains("MuseScore General was not downloaded"), "{text}");

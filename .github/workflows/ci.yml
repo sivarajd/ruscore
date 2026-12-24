@@ -40,7 +40,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libasound2-dev libgtk-3-dev libssl-dev
+          sudo apt-get install -y --no-install-recommends libasound2-dev libgtk-3-dev
       - name: Install Rust
         run: rustup toolchain install ${{ env.RUSTUP_TOOLCHAIN }} --profile minimal --component clippy
       - uses: Swatinem/rust-cache@v2

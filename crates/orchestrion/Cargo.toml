@@ -1,0 +1,12 @@
+[package]
+name = "orchestrion"
+version = "0.1.0"
+description = "A small General MIDI synthesizer that needs no SoundFont"
+edition.workspace = true
+license = "MIT"
+publish.workspace = true
+
+[features]
+default = ["built-in"]
+# Puts the sound data, about 7 MB, into the program.
+built-in = []

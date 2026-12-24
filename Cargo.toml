@@ -6,6 +6,7 @@ members = [
   "crates/ruscore-layout",
   "crates/ruscore-render",
   "crates/ruscore-lilypond",
+  "crates/orchestrion",
   "crates/ruscore-audio",
   "crates/ruscore-ui",
   "crates/ruscore",

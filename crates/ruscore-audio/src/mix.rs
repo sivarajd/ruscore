@@ -41,15 +41,6 @@ pub fn volume_gain(volume: u8) -> f32 {
     (f32::from(volume.min(127)) / f32::from(DEFAULT_VOLUME)).powi(2)
 }
 
-/// Left and right gains of a strip, both 1.0 at the defaults.
-pub(crate) fn stereo_gains(mix: StripMix) -> (f32, f32) {
-    let side = f32::from(mix.pan.min(127)) - f32::from(DEFAULT_PAN);
-    let side = (side / if side < 0.0 { 64.0 } else { 63.0 }).clamp(-1.0, 1.0);
-    let angle = (side + 1.0) * std::f32::consts::FRAC_PI_4;
-    let gain = volume_gain(mix.volume) * std::f32::consts::SQRT_2;
-    (gain * angle.cos(), gain * angle.sin())
-}
-
 pub(crate) type SharedMix = Arc<Mutex<MixLevels>>;
 
 /// Sound made one left and right pair at a time.

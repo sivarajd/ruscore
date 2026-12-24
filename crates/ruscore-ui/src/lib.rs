@@ -3,7 +3,6 @@ mod backend;
 mod fonts;
 mod icons;
 mod pages;
-mod soundfonts;
 mod theme;
 mod widgets;
 

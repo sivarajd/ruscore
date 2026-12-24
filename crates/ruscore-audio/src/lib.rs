@@ -1,22 +1,25 @@
 mod mix;
+mod output;
 mod timbre;
 
 pub use mix::{volume_gain, MixLevels};
 
 use mix::{stereo_gains, Frames, SharedMix, Stereo, Strip};
+use output::{DefaultDevice, Output};
 use timbre::Voice;
 
 use oxisynth::{MidiEvent, SoundFont, Synth, SynthDescriptor};
-use rodio::{Decoder, OutputStream, Sink, Source};
+use rodio::{Decoder, Source};
 use ruscore_core::{
     mixer::StripMix, percussion::DRUM_CHANNEL, tab::without_doubled_tabs, to_playback_events, written_score, MetronomeConfig, NoteAddr,
     PlaybackEvent, PlaybackOptions, Score,
 };
+use std::cell::{Cell, RefCell};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const SAMPLE_RATE: u32 = 44100;
 /// Frames between two looks at the mixer in the built-in synthesizer.
@@ -47,9 +50,12 @@ impl Default for ScorePlaybackConfig {
 /// Handles play/pause/stop/volume, tempo multiplier, optional metronome clicks,
 /// and play-from-offset with accurate score-timeline position reporting.
 pub struct AudioEngine {
-    _stream: OutputStream,
-    sink: Sink,
-    preview_sink: Sink,
+    output: RefCell<Output>,
+    default_device: DefaultDevice,
+    /// When a new device was last looked for, not to try all the time while there is none.
+    looked: Cell<Option<Instant>>,
+    /// The score being played or paused, to go on with on another device.
+    events: RefCell<Option<Arc<Vec<PlaybackEvent>>>>,
     soundfont: Mutex<Option<SharedFont>>,
     state: Arc<Mutex<PlaybackState>>,
     mix: SharedMix,
@@ -86,14 +92,14 @@ fn keep_sound_system_loaded() {
 impl AudioEngine {
     pub fn new() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         keep_sound_system_loaded();
-        let (stream, stream_handle) = OutputStream::try_default()?;
-        let sink = Sink::try_new(&stream_handle)?;
-        let preview_sink = Sink::try_new(&stream_handle)?;
+        let output = Output::open()?;
+        let default_device = DefaultDevice::watch(output.device());
 
         Ok(Self {
-            _stream: stream,
-            sink,
-            preview_sink,
+            output: RefCell::new(output),
+            default_device,
+            looked: Cell::new(None),
+            events: RefCell::new(None),
             soundfont: Mutex::new(None),
             state: Arc::new(Mutex::new(PlaybackState {
                 playing: false,
@@ -107,15 +113,45 @@ impl AudioEngine {
         })
     }
 
+    /// Move to the current default device if the one in use is gone or no longer the default,
+    /// going on with the score where it was.
+    fn follow_device(&self) {
+        if !self.output.borrow().is_outdated(self.default_device.name().as_deref()) {
+            return;
+        }
+        if self.looked.get().is_some_and(|at| at.elapsed() < Duration::from_millis(500)) {
+            return;
+        }
+        self.looked.set(Some(Instant::now()));
+        let Ok(new) = Output::open() else { return };
+        self.default_device.set(new.device());
+        let secs = self.position_secs();
+        let was_playing = self.state.lock().unwrap().playing;
+        let nothing_to_play = self.output.replace(new).sink.empty();
+        if nothing_to_play {
+            return;
+        }
+        let events = self.events.borrow().clone();
+        let resumed = events.is_some_and(|events| self.start_events(&events, secs).is_ok());
+        if !resumed {
+            self.stop();
+        } else if !was_playing {
+            self.pause();
+        }
+    }
+
     /// Play an audio file from disk.
     pub fn play(&self, path: &Path) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        self.sink.stop();
+        self.stop();
+        self.follow_device();
         let file = File::open(path)?;
         let reader = BufReader::new(file);
         let source = Decoder::new(reader)?;
         let dur = source.total_duration().map_or(0.0, |d| d.as_secs_f64());
-        self.sink.append(source);
-        self.sink.play();
+        let mut output = self.output.borrow_mut();
+        let sink = output.renew_sink()?;
+        sink.set_volume(self.volume());
+        sink.append(source);
         let mut state = self.state.lock().unwrap();
         state.playing = true;
         state.paused_offset_secs = 0.0;
@@ -157,16 +193,25 @@ impl AudioEngine {
         score: &Score,
         cfg: ScorePlaybackConfig,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        self.sink.stop();
-        let events = Self::compute_events(score, cfg.tempo_multiplier, cfg.metronome);
+        self.stop();
+        self.follow_device();
+        let events = Arc::new(Self::compute_events(score, cfg.tempo_multiplier, cfg.metronome));
+        self.start_events(&events, cfg.start_secs)?;
+        *self.events.borrow_mut() = Some(events);
+        Ok(())
+    }
+
+    /// Play `events` from `start_secs` on, instead of what was playing.
+    fn start_events(&self, events: &[PlaybackEvent], start_secs: f64) -> Result<(), rodio::PlayError> {
         let total_score_secs = events
             .iter()
             .map(|e| e.time_secs + e.duration_secs)
             .fold(0.0_f64, f64::max);
 
-        let origin = cfg.start_secs.max(0.0).min(total_score_secs);
+        let origin = start_secs.max(0.0).min(total_score_secs);
         let shifted: Vec<PlaybackEvent> = events
-            .into_iter()
+            .iter()
+            .cloned()
             .filter_map(|mut e| {
                 let end = e.time_secs + e.duration_secs;
                 if end <= origin {
@@ -184,20 +229,21 @@ impl AudioEngine {
             .collect();
 
         let sf_opt = self.soundfont.lock().unwrap().clone();
-        self.sink.set_volume(self.state.lock().unwrap().volume);
+        let mut output = self.output.borrow_mut();
+        let sink = output.renew_sink()?;
+        sink.set_volume(self.volume());
         let mix = self.mix.clone();
         let remaining_secs = if let Some(sf) = sf_opt {
             let source = Stereo::new(SoundFontSource::new(sf, shifted, mix));
             let secs = source.total_duration().map_or(0.0, |d| d.as_secs_f64());
-            self.sink.append(source);
+            sink.append(source);
             secs
         } else {
             let source = Stereo::new(PlaybackSource::new(shifted, mix));
             let secs = source.total_duration().map_or(0.0, |d| d.as_secs_f64());
-            self.sink.append(source);
+            sink.append(source);
             secs
         };
-        self.sink.play();
 
         let mut state = self.state.lock().unwrap();
         state.playing = remaining_secs > 0.01;
@@ -209,7 +255,8 @@ impl AudioEngine {
     }
 
     pub fn stop(&self) {
-        self.sink.stop();
+        self.output.borrow().sink.stop();
+        *self.events.borrow_mut() = None;
         let mut state = self.state.lock().unwrap();
         state.playing = false;
         state.start_time = None;
@@ -224,16 +271,18 @@ impl AudioEngine {
                 state.paused_offset_secs += start.elapsed().as_secs_f64();
             }
             state.playing = false;
-            self.sink.pause();
+            self.output.borrow().sink.pause();
         }
     }
 
     pub fn resume(&self) {
+        self.follow_device();
+        let output = self.output.borrow();
         let mut state = self.state.lock().unwrap();
-        if !state.playing && !self.sink.empty() {
+        if !state.playing && !output.sink.empty() {
             state.playing = true;
             state.start_time = Some(Instant::now());
-            self.sink.play();
+            output.sink.play();
         }
     }
 
@@ -245,8 +294,9 @@ impl AudioEngine {
     /// Loudness of everything together, 1.0 as written.
     pub fn set_volume(&self, volume: f32) {
         let v = volume.clamp(0.0, 2.0);
-        self.sink.set_volume(v);
-        self.preview_sink.set_volume(v);
+        let output = self.output.borrow();
+        output.sink.set_volume(v);
+        output.preview.set_volume(v);
         self.state.lock().unwrap().volume = v;
     }
 
@@ -254,9 +304,11 @@ impl AudioEngine {
         self.state.lock().unwrap().volume
     }
 
+    /// Also moves to another sound device if needed, so ask often while playing.
     pub fn is_playing(&self) -> bool {
+        self.follow_device();
         let mut state = self.state.lock().unwrap();
-        if state.playing && self.sink.empty() {
+        if state.playing && self.output.borrow().sink.empty() {
             state.playing = false;
             state.start_time = None;
             state.paused_offset_secs = 0.0;
@@ -267,8 +319,13 @@ impl AudioEngine {
 
     /// Returns the estimated playback position in seconds on the full score timeline.
     pub fn get_position_secs(&self) -> f64 {
+        self.follow_device();
+        self.position_secs()
+    }
+
+    fn position_secs(&self) -> f64 {
         let mut state = self.state.lock().unwrap();
-        if state.playing && self.sink.empty() {
+        if state.playing && self.output.borrow().sink.empty() {
             state.playing = false;
             state.start_time = None;
             state.paused_offset_secs = 0.0;
@@ -311,14 +368,15 @@ impl AudioEngine {
         let sf_opt = self.soundfont.lock().unwrap().clone();
         // The events carry no part, so they are all the first strip's.
         let mix = Arc::new(Mutex::new(MixLevels { parts: vec![level], ..Default::default() }));
-        self.preview_sink.stop();
-        self.preview_sink.set_volume(self.state.lock().unwrap().volume);
+        self.follow_device();
+        let mut output = self.output.borrow_mut();
+        let Ok(sink) = output.renew_preview() else { return };
+        sink.set_volume(self.volume());
         if let Some(sf) = sf_opt {
-            self.preview_sink.append(Stereo::new(SoundFontSource::new(sf, events, mix)));
+            sink.append(Stereo::new(SoundFontSource::new(sf, events, mix)));
         } else {
-            self.preview_sink.append(Stereo::new(PlaybackSource::new(events, mix)));
+            sink.append(Stereo::new(PlaybackSource::new(events, mix)));
         }
-        self.preview_sink.play();
     }
 
     pub fn set_position_secs(&self, secs: f64) {
@@ -1160,6 +1218,80 @@ mod tests {
             };
             std::thread::spawn(start).join().unwrap();
         }
+    }
+
+    /// Run `test` on a silent engine, and fail if it freezes.
+    fn on_silent_engine(test: impl FnOnce(AudioEngine) + Send + 'static) {
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // Without a sound device there is nothing to test.
+            if let Ok(engine) = AudioEngine::new() {
+                engine.set_volume(0.0);
+                test(engine);
+            }
+            done.send(()).unwrap();
+        });
+        wait.recv_timeout(std::time::Duration::from_secs(20)).expect("failed or froze");
+    }
+
+    /// Used to freeze the app: the second sound waited for the first to end on a dead device.
+    #[test]
+    fn unplugging_the_sound_device_does_not_freeze() {
+        on_silent_engine(|engine| {
+            let score = score_with_notes();
+            engine.play_score(&score).unwrap();
+            engine.output.borrow_mut().unplug();
+            // As if no other device was there to move to.
+            engine.looked.set(Some(Instant::now() + std::time::Duration::from_secs(60)));
+            for _ in 0..3 {
+                engine.play_score(&score).unwrap();
+                engine.play_preview(&[60], 0, 0, StripMix::default());
+                engine.pause();
+                engine.resume();
+                engine.stop();
+            }
+        });
+    }
+
+    #[test]
+    fn playback_goes_on_after_the_sound_device_is_unplugged() {
+        on_silent_engine(|engine| {
+            let score = score_with_notes();
+            for paused in [false, true] {
+                let cfg = ScorePlaybackConfig { start_secs: 0.3, ..Default::default() };
+                engine.play_score_with_config(&score, cfg).unwrap();
+                if paused {
+                    engine.pause();
+                }
+                engine.output.borrow_mut().unplug();
+                engine.looked.set(None);
+                assert_eq!(engine.is_playing(), !paused);
+                assert!(!engine.output.borrow().is_outdated(None), "still on the old device");
+                let at = engine.get_position_secs();
+                assert!((0.3..1.0).contains(&at), "went on at {at}");
+                engine.resume();
+                assert!(engine.is_playing());
+                // The new device really plays it to the end.
+                let end = Instant::now() + std::time::Duration::from_secs(9);
+                while engine.is_playing() && Instant::now() < end {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                assert!(!engine.is_playing());
+            }
+        });
+    }
+
+    #[test]
+    fn another_default_device_is_followed() {
+        on_silent_engine(|engine| {
+            engine.play_score(&score_with_notes()).unwrap();
+            let device = engine.output.borrow().device();
+            assert!(!engine.output.borrow().is_outdated(device.as_deref()));
+            assert!(engine.output.borrow().is_outdated(Some("Other headphones")));
+            engine.default_device.set(Some("Other headphones".into()));
+            assert!(engine.is_playing());
+            assert_eq!(engine.default_device.name(), device);
+        });
     }
 
     #[test]

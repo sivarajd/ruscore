@@ -58,7 +58,7 @@ fn notes_are_as_loud_as_in_the_experiments() {
             }
             let mut block = SILENCE;
             if voice.active {
-                voice.mix(&mut block, 0, BLOCK, &bank().noise);
+                voice.mix(1.0, &mut block, 0, BLOCK, &bank().noise);
             }
             sound[0].extend(block[0]);
             sound[1].extend(block[1]);

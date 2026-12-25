@@ -162,5 +162,6 @@ Recordings of the four scores, prototype against library, are in `.local/synth-r
 - Both SoundFont downloads are gone, with the code and packages only they needed. A SoundFont file of your own still works.
 - The third-party notices include the MuseScore General license.
 - The four scores played through RuScore's own code match the approved library recordings; the difference is only rounding.
-- Not done: sustain pedal marks in a score do not sound yet. The library has the pedal, but RuScore does not pass it on; it did not before either.
+- **Sustain pedal (added after milestone 2).** Notes ring until the pedal goes up, on every staff of the part, with the built-in synth and with a SoundFont. `ruscore_core::pedal` takes the press and release times from `acorde_core`'s offline render events and lengthens the notes, so neither player needs pedal messages. A line drawn from note to note lasts to the end of its last note. A pedal that never goes up is ignored. Pedalling stored in MIDI files (controller 64) counts too. Half-pedalling is not handled.
+- **Volume, expression and pitch bend (added with the MIDI import).** `Synth::set_expression` and `Synth::set_bend` change notes while they sound. `ruscore_core::moves` reads them from MIDI controllers 7 and 11 and from pitch bends, with the bend range the file sets.
 - Tried by the user in a test copy, which works well.

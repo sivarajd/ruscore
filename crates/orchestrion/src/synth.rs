@@ -31,7 +31,10 @@ pub enum Program {
 struct Channel {
     program: Program,
     volume: u8,
+    expression: u8,
     pan: u8,
+    /// Times the pitch of its notes.
+    bend: f32,
     pedal: bool,
     /// Levels of the left and right side at the start of the block, and for the next one.
     gains: [f32; 2],
@@ -45,7 +48,9 @@ impl Channel {
         let mut channel = Self {
             program: Program::Melodic(0),
             volume: DEFAULT_VOLUME,
+            expression: 127,
             pan: CENTRE,
+            bend: 1.0,
             pedal: false,
             gains: [0.0; 2],
             next_gains: [0.0; 2],
@@ -58,7 +63,8 @@ impl Channel {
 
     /// Levels as MIDI defines them, both 1 for the default volume in the centre.
     fn wanted_gains(&self) -> [f32; 2] {
-        let volume = (f32::from(self.volume) / f32::from(DEFAULT_VOLUME)).powi(2) * std::f32::consts::SQRT_2;
+        let volume = f32::from(self.volume) / f32::from(DEFAULT_VOLUME) * f32::from(self.expression) / 127.0;
+        let volume = volume.powi(2) * std::f32::consts::SQRT_2;
         let side = f32::from(self.pan) - f32::from(CENTRE);
         let side = side / if side < 0.0 { 64.0 } else { 63.0 };
         let (right, left) = ((side + 1.0) * std::f32::consts::FRAC_PI_4).sin_cos();
@@ -131,6 +137,20 @@ impl Synth {
     pub fn set_volume(&mut self, channel: usize, volume: u8) {
         if let Some(channel) = self.channels.get_mut(channel) {
             channel.volume = volume.min(127);
+        }
+    }
+
+    /// Expression from 0 to 127, the start: a player's changes within the volume.
+    pub fn set_expression(&mut self, channel: usize, expression: u8) {
+        if let Some(channel) = self.channels.get_mut(channel) {
+            channel.expression = expression.min(127);
+        }
+    }
+
+    /// Bend all notes of a channel by so many cents, also those sounding. Drums stay as they are.
+    pub fn set_bend(&mut self, channel: usize, cents: f32) {
+        if let Some(channel) = self.channels.get_mut(channel).filter(|_| cents.is_finite()) {
+            channel.bend = (cents.clamp(-4800.0, 4800.0) / 1200.0).exp2();
         }
     }
 
@@ -280,7 +300,8 @@ impl Synth {
         for voice in self.voices.iter_mut().filter(|v| v.active) {
             let channel = &mut self.channels[voice.channel];
             channel.sounding = true;
-            voice.mix(&mut channel.block, at, frames, &self.bank.noise);
+            let bend = if channel.program == Program::Drums { 1.0 } else { channel.bend };
+            voice.mix(bend, &mut channel.block, at, frames, &self.bank.noise);
         }
 
         let [mut dry_left, mut dry_right, mut send] = SILENCE;

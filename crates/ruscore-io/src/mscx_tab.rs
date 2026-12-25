@@ -33,9 +33,20 @@ const AUDIO_SETTINGS: &str = "audiosettings.json";
 
 /// The mixer settings MuseScore 4 puts in an `.mscz` archive.
 pub fn audio_settings(archive: &[u8]) -> Option<String> {
+    member(archive, AUDIO_SETTINGS)
+}
+
+const STYLE_FILE: &str = "score_style.mss";
+
+/// The style file in an `.mscz` archive.
+pub fn style(archive: &[u8]) -> Option<String> {
+    member(archive, STYLE_FILE)
+}
+
+fn member(archive: &[u8], name: &str) -> Option<String> {
     let mut archive = ZipArchive::new(Cursor::new(archive)).ok()?;
     let mut text = String::new();
-    let file = archive.by_name(AUDIO_SETTINGS).ok()?;
+    let file = archive.by_name(name).ok()?;
     file.take(MAX_MSCX_BYTES).read_to_string(&mut text).ok()?;
     Some(text)
 }
@@ -54,11 +65,12 @@ pub fn mscx_text(archive: &[u8]) -> Result<String> {
     Err("no score in the MuseScore file".into())
 }
 
-pub fn pack_mscz(text: &str, audio_settings: Option<&str>) -> Result<Vec<u8>> {
+pub fn pack_mscz(text: &str, audio_settings: Option<&str>, style: Option<&str>) -> Result<Vec<u8>> {
     let mut archive = ZipWriter::new(Cursor::new(Vec::new()));
     let settings = audio_settings.map(|settings| (AUDIO_SETTINGS, settings));
     let files = [("score.mscx", text), ("META-INF/container.xml", CONTAINER)];
-    for (name, content) in files.into_iter().chain(settings) {
+    let style = style.map(|style| (STYLE_FILE, style));
+    for (name, content) in files.into_iter().chain(settings).chain(style) {
         archive.start_file(name, SimpleFileOptions::default())?;
         archive.write_all(content.as_bytes())?;
     }

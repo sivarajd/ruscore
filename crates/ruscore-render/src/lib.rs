@@ -1,5 +1,9 @@
+mod colors;
 mod connectors;
+mod dynamics;
 mod lines;
+mod opening;
+mod long_rests;
 mod rows;
 mod signatures;
 mod svg;
@@ -13,6 +17,7 @@ pub use lines::{sheet_layout, wide_sheet_layout};
 pub use rows::{only_systems, systems, System};
 pub use signatures::{signature_bounds, SignatureBounds};
 
+use ruscore_core::tempo::without_notes;
 use ruscore_core::Score;
 use ruscore_layout::{compute_layout, LayoutConfig, LayoutResult};
 
@@ -63,7 +68,7 @@ fn sheet_config(bars_per_line: usize, wider: f32) -> SvgRenderConfig {
 
 /// Render a score to an SVG string, computing layout first.
 pub fn render_svg(score: &Score) -> Result<String, acorde_render_svg::RenderError> {
-    acorde_render_svg::render_svg(score, &default_sheet_options())
+    acorde_render_svg::render_svg(&without_notes(score), &default_sheet_options())
 }
 
 /// Render a score to SVG using a precomputed layout result.
@@ -71,7 +76,7 @@ pub fn render_svg_with_layout(
     score: &Score,
     layout: &LayoutResult,
 ) -> Result<String, acorde_render_svg::RenderError> {
-    acorde_render_svg::render_svg_with_layout(score, layout, &default_sheet_options())
+    acorde_render_svg::render_svg_with_layout(&without_notes(score), layout, &default_sheet_options())
 }
 
 /// Render a score to SVG using a precomputed layout result and explicit options.
@@ -80,7 +85,7 @@ pub fn render_svg_with_layout_options(
     layout: &LayoutResult,
     options: &SvgRenderOptions,
 ) -> Result<String, acorde_render_svg::RenderError> {
-    acorde_render_svg::render_svg_with_layout(score, layout, options)
+    acorde_render_svg::render_svg_with_layout(&without_notes(score), layout, options)
 }
 
 /// Render a score to SVG using a precomputed layout result and explicit `SvgRenderConfig`.
@@ -92,6 +97,7 @@ pub fn render_svg_with_layout_config(
     layout: &LayoutResult,
     config: &SvgRenderConfig,
 ) -> Result<String, acorde_render_svg::RenderError> {
+    let score = &*opening::make_room(score, layout);
     Ok(engrave(&voices::align(score, layout, config), layout, config)?.0)
 }
 
@@ -101,9 +107,10 @@ pub fn render_page(
     layout: &LayoutResult,
     config: &SvgRenderConfig,
 ) -> Result<(String, RenderMetadata), RenderError> {
+    let score = &*opening::make_room(score, layout);
     let score = &*voices::align(score, layout, config);
     let (svg, shifts, added) = engrave(score, layout, config)?;
-    let mut metadata = acorde_render_svg::render_svg_metadata_with_config(score, layout, config)?;
+    let mut metadata = acorde_render_svg::render_svg_metadata_with_config(&without_notes(score), layout, config)?;
     let rows = rows::Rows::read(&svg);
     let shift = |measure| rows.of_measure(measure).and_then(|r| shifts.get(r)).copied().unwrap_or(0.0);
     for bound in &mut metadata.address_bounds {
@@ -122,12 +129,15 @@ fn engrave(
     layout: &LayoutResult,
     config: &SvgRenderConfig,
 ) -> Result<(String, Vec<f32>, f32), RenderError> {
-    let svg = acorde_render_svg::render_svg_with_layout_config(score, layout, config)?;
+    let svg = acorde_render_svg::render_svg_with_layout_config(&without_notes(score), layout, config)?;
     let space = config.options().staff_size;
+    let svg = colors::color_notes(svg, score);
     // A line joining staves is named like the lines of a staff, which every step looks for.
     let svg = svg.replace("<path class=\"acorde-staff-line\"", "<path class=\"acorde-staff-rule\"");
+    let svg = long_rests::draw(&svg, score, space);
     let svg = enlarge_metronome_marks(&svg);
     let svg = tab::engrave_tablature(&svg, score, space);
+    let svg = dynamics::lower(svg, space);
     let svg = texts::lower_lyrics(&svg, space);
     let svg = texts::place_words(&svg, score, space);
     let (svg, shifts) = rows::spread(&svg, space);
@@ -176,7 +186,7 @@ pub fn render_svg_metadata(
     score: &Score,
     layout: &LayoutResult,
 ) -> Result<acorde_render_svg::RenderMetadata, acorde_render_svg::RenderError> {
-    acorde_render_svg::render_svg_metadata(score, layout, &default_sheet_options())
+    acorde_render_svg::render_svg_metadata(&without_notes(score), layout, &default_sheet_options())
 }
 
 /// Get render metadata using explicit options.
@@ -185,7 +195,7 @@ pub fn render_svg_metadata_with_options(
     layout: &LayoutResult,
     options: &SvgRenderOptions,
 ) -> Result<acorde_render_svg::RenderMetadata, acorde_render_svg::RenderError> {
-    acorde_render_svg::render_svg_metadata(score, layout, options)
+    acorde_render_svg::render_svg_metadata(&without_notes(score), layout, options)
 }
 
 /// Get render metadata using explicit `SvgRenderConfig` (e.g. SMuFL).

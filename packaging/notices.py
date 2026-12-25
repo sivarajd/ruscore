@@ -16,6 +16,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 FONTS = ROOT / "crates/ruscore-ui/assets/fonts/Leland-LICENSE.txt"
+SOUNDS = ROOT / "crates/orchestrion/data/MuseScore_General-LICENSE.txt"
 
 COPYRIGHT = re.compile(r"^(copyright\b|\(c\)|©|portions copyright\b).*(\d{4}|\(c\)|©|by |author|contributor|developer)", re.I)
 # The gaps in a license text that its user was meant to fill in.
@@ -89,6 +90,7 @@ def package(crate, holders):
 
 def main(out):
     page = [HEAD, section("Leland and Leland Text fonts", pre(FONTS.read_text("utf-8")))]
+    page.append(section("Built-in instrument sounds", "<p>Measured from MuseScore General.</p>\n" + pre(SOUNDS.read_text("utf-8"))))
     # The interface fonts are inside a crate, each with a license file of its own.
     crates = run("cargo", "metadata", "--locked", "--format-version", "1")["packages"]
     manifest = next(c["manifest_path"] for c in crates if c["name"] == "epaint_default_fonts")

@@ -2,6 +2,7 @@
 //! what they did, so for each beat the plainest rhythm that explains its notes is taken, and
 //! notes are written as long as is easy to read.
 
+use ruscore_core::details::{NoteDetails, PLAIN_LOUDNESS};
 use ruscore_core::{Articulation, Duration, Measure, Note, Pitch, TimeSignature, TupletBoundary, TupletInfo};
 use std::collections::BTreeMap;
 
@@ -15,6 +16,7 @@ pub struct Hit {
     pub start: f64,
     pub length: f64,
     pub key: u8,
+    pub loudness: u8,
 }
 
 struct Beat {
@@ -458,15 +460,18 @@ struct Chord {
     /// Sounds on while other notes are played.
     held: bool,
     keys: Vec<u8>,
+    /// How loud each key is.
+    loudness: Vec<u8>,
 }
 
 impl Chord {
-    fn new(start: u32, notes: &[(u8, f64)], held: bool) -> Self {
+    fn new(start: u32, notes: &[Sound], held: bool) -> Self {
         let mut lengths: Vec<f64> = notes.iter().map(|note| note.1).collect();
         lengths.sort_by(f64::total_cmp);
         let length = lengths[lengths.len() / 2];
         let keys = notes.iter().map(|note| note.0).collect();
-        Chord { start, end: start, sounds_until: f64::from(start) + length, held, keys }
+        let loudness = notes.iter().map(|note| note.2).collect();
+        Chord { start, end: start, sounds_until: f64::from(start) + length, held, keys, loudness }
     }
 
     /// Whether the chord sounds for no more than half of what is written.
@@ -475,14 +480,17 @@ impl Chord {
     }
 }
 
-/// Keys and lengths of the notes at each time.
-fn at_once(notes: &[Hit]) -> BTreeMap<u32, Vec<(u8, f64)>> {
-    let mut times: BTreeMap<u32, Vec<(u8, f64)>> = BTreeMap::new();
+/// Key, length and loudness of a note.
+type Sound = (u8, f64, u8);
+
+/// The notes at each time.
+fn at_once(notes: &[Hit]) -> BTreeMap<u32, Vec<Sound>> {
+    let mut times: BTreeMap<u32, Vec<Sound>> = BTreeMap::new();
     for note in notes {
         let chord = times.entry(note.start as u32).or_default();
         match chord.iter_mut().find(|other| other.0 == note.key) {
-            Some(other) => other.1 = other.1.max(note.length),
-            None => chord.push((note.key, note.length)),
+            Some(other) => (other.1, other.2) = (other.1.max(note.length), other.2.max(note.loudness)),
+            None => chord.push((note.key, note.length, note.loudness)),
         }
     }
     times.values_mut().for_each(|chord| chord.sort_by_key(|note| note.0));
@@ -492,7 +500,7 @@ fn at_once(notes: &[Hit]) -> BTreeMap<u32, Vec<(u8, f64)>> {
 /// Share notes between two voices. The second is only used while a note sounds on through
 /// others; notes that merely run into the next one are not meant to.
 fn in_voices(notes: &[Hit]) -> [Vec<Chord>; 2] {
-    let times: Vec<(u32, Vec<(u8, f64)>)> = at_once(notes).into_iter().collect();
+    let times: Vec<(u32, Vec<Sound>)> = at_once(notes).into_iter().collect();
     let mut voices: [Vec<Chord>; 2] = Default::default();
     for (i, (start, notes)) in times.iter().enumerate() {
         let next = |n: usize| times.get(i + n).map(|time| f64::from(time.0 - start));
@@ -619,6 +627,9 @@ fn written(chord: Option<&Chord>, value: Duration, dots: u8) -> Note {
         Some(chord) => {
             let mut note = Note::new(Pitch::from_midi(chord.keys[0], false), value);
             note.pitches.extend(chord.keys[1..].iter().map(|key| Pitch::from_midi(*key, false)));
+            if chord.loudness.iter().any(|l| *l != PLAIN_LOUDNESS) {
+                NoteDetails { loudness: chord.loudness.clone(), ..Default::default() }.put(&mut note);
+            }
             note
         }
         None => Note::rest(value),
@@ -638,7 +649,7 @@ mod tests {
         let time = TimeSignature { numerator: time.0, denominator: time.1 };
         let mut timeline = Timeline::new(&measures, &time).unwrap();
         let quarter = f64::from(QUARTER);
-        let hits = notes.iter().map(|&(start, length, key)| Hit { start: start * quarter, length: length * quarter, key });
+        let hits = notes.iter().map(|&(start, length, key)| Hit { start: start * quarter, length: length * quarter, key, loudness: 64 });
         let mut hits: Vec<(Hit, usize)> = hits.map(|hit| (hit, 0)).collect();
         timeline.fit(&mut hits);
         let hits: Vec<Hit> = hits.into_iter().map(|(hit, _)| hit).collect();
@@ -752,7 +763,7 @@ mod tests {
             let mut timeline = Timeline::new(&measures, &time).unwrap();
             let quarter = f64::from(QUARTER);
             let mut hits: Vec<(Hit, usize)> =
-                notes.iter().map(|n| (Hit { start: n.0 * quarter, length: n.1 * quarter, key: n.2 }, 0)).collect();
+                notes.iter().map(|n| (Hit { start: n.0 * quarter, length: n.1 * quarter, key: n.2, loudness: 64 }, 0)).collect();
             timeline.fit(&mut hits);
             let hits: Vec<Hit> = hits.into_iter().map(|(hit, _)| hit).collect();
             timeline.write(&hits, &mut measures);

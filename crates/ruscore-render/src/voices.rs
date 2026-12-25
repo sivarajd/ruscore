@@ -7,6 +7,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
+use ruscore_core::tempo::without_notes;
 use ruscore_core::{clef_at_note, Clef, Duration, Measure, Note, Score, Step};
 use ruscore_layout::{LayoutConfig, LayoutResult};
 
@@ -137,7 +138,7 @@ fn catch_up(
     let space = config.options().staff_size;
     for _ in 0..2 {
         let Ok(metadata) =
-            acorde_render_svg::render_svg_metadata_with_config(score, layout, config)
+            acorde_render_svg::render_svg_metadata_with_config(&without_notes(score), layout, config)
         else {
             return;
         };
@@ -235,7 +236,7 @@ fn renderer_gaps(
         &LayoutConfig { measures_per_row: per_row, ..Default::default() },
     );
     let Ok(metadata) =
-        acorde_render_svg::render_svg_metadata_with_config(&probe, &layout, config)
+        acorde_render_svg::render_svg_metadata_with_config(&without_notes(&probe), &layout, config)
     else {
         return gaps;
     };

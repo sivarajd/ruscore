@@ -8,6 +8,7 @@ use crate::Backend;
 use egui::{pos2, vec2, Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke};
 use ruscore_core::brackets::{bracket_on, bracket_span, BracketSpan};
 use ruscore_core::tab::is_tab_staff;
+use ruscore_core::tempo::{gradual_word, tempo_words_at, Place};
 use ruscore_core::{
     clef_in_force, key_in_force, parse_chord_symbol, tempo_in_force, time_in_force, Articulation, Barline, BeamState, Clef, Dynamic, HairpinKind, LineMark,
     Measure, NoteAddr, NoteHead, OttavaKind, PartGroupSymbol, Score, SignatureAddr, Staff,
@@ -62,7 +63,11 @@ pub enum Action {
     /// 4/4 written C or 2/2 written as a cut C.
     TimeSymbol(TimeSymbol),
     Key(i8),
-    Tempo(u16),
+    /// A tempo word with its usual speed.
+    Tempo(&'static str, u16),
+    /// A change of tempo bit by bit, by MuseScore's name for it.
+    Gradual(&'static str),
+    ATempo,
     Accidental(i8),
     Dynamic(Dynamic),
     Articulation(Articulation),
@@ -175,20 +180,20 @@ pub static SECTIONS: &[Section] = &[
         title: "Tempo",
         open: true,
         items: &[
-            item(Label("Largo"), "60 BPM", A::Tempo(60)),
-            item(Label("Andante"), "84 BPM", A::Tempo(84)),
-            item(Label("Moderato"), "108 BPM", A::Tempo(108)),
-            item(Label("Allegro"), "132 BPM", A::Tempo(132)),
-            item(Label("Presto"), "168 BPM", A::Tempo(168)),
-            extra(Label("Grave"), "40 BPM", A::Tempo(40)),
-            extra(Label("Adagio"), "72 BPM", A::Tempo(72)),
-            extra(Label("Allegretto"), "116 BPM", A::Tempo(116)),
-            extra(Label("Vivace"), "152 BPM", A::Tempo(152)),
-            extra(Label("Prestissimo"), "200 BPM", A::Tempo(200)),
-            extra(Label("rit."), "Write rit. (text only)", A::Phrase(TextStyle::Generic, "rit.")),
-            extra(Label("rall."), "Write rall. (text only)", A::Phrase(TextStyle::Generic, "rall.")),
-            extra(Label("accel."), "Write accel. (text only)", A::Phrase(TextStyle::Generic, "accel.")),
-            extra(Label("a tempo"), "Write a tempo (text only)", A::Phrase(TextStyle::Generic, "a tempo")),
+            item(Label("Largo"), "Largo, 60 BPM", A::Tempo("Largo", 60)),
+            item(Label("Andante"), "Andante, 84 BPM", A::Tempo("Andante", 84)),
+            item(Label("Moderato"), "Moderato, 108 BPM", A::Tempo("Moderato", 108)),
+            item(Label("Allegro"), "Allegro, 132 BPM", A::Tempo("Allegro", 132)),
+            item(Label("Presto"), "Presto, 168 BPM", A::Tempo("Presto", 168)),
+            extra(Label("Grave"), "Grave, 40 BPM", A::Tempo("Grave", 40)),
+            extra(Label("Adagio"), "Adagio, 72 BPM", A::Tempo("Adagio", 72)),
+            extra(Label("Allegretto"), "Allegretto, 116 BPM", A::Tempo("Allegretto", 116)),
+            extra(Label("Vivace"), "Vivace, 152 BPM", A::Tempo("Vivace", 152)),
+            extra(Label("Prestissimo"), "Prestissimo, 200 BPM", A::Tempo("Prestissimo", 200)),
+            extra(Label("rit."), "Slow down over the selected notes, or to the end of the bar", A::Gradual("ritardando")),
+            extra(Label("rall."), "Slow down (rallentando) over the selected notes, or to the end of the bar", A::Gradual("rallentando")),
+            extra(Label("accel."), "Speed up over the selected notes, or to the end of the bar", A::Gradual("accelerando")),
+            extra(Label("a tempo"), "Go back to the earlier tempo at the selected note", A::ATempo),
         ],
     },
     Section {
@@ -473,6 +478,12 @@ impl Target<'_> {
         }
     }
 
+    /// Where the selected notes start and how long they last; one note reaches to the end of
+    /// its bar.
+    fn time(&self, app: &ruscore_core::AppScore) -> Option<(Place, f64)> {
+        app.time_of_notes(if self.notes.is_empty() { std::slice::from_ref(&self.at) } else { self.notes })
+    }
+
     /// First and last selected note of every voice; a lone note reaches to the next one.
     fn spans(&self, score: &Score) -> Vec<(NoteAddr, NoteAddr)> {
         let mut notes = self.notes.to_vec();
@@ -508,8 +519,9 @@ impl Action {
     /// Why the item cannot be used right now, if it cannot.
     pub fn blocked(&self, score: &Score, target: &Target) -> Option<&'static str> {
         match self {
-            Self::Clef(_) | Self::Tablature | Self::Time(..) | Self::TimeSymbol(_) | Self::Key(_) | Self::Tempo(_) | Self::Barline(_)
-            | Self::Break(_) | Self::Volta(_) | Self::Jump(_) | Self::Phrase(..) => None,
+            Self::Clef(_) | Self::Tablature | Self::Time(..) | Self::TimeSymbol(_) | Self::Key(_) | Self::Tempo(..) | Self::Barline(_)
+            | Self::Break(_) | Self::Volta(_) | Self::Jump(_) | Self::Phrase(..)
+            | Self::Gradual(_) | Self::ATempo => None,
             Self::Typed(Typed::Rehearsal) => None,
             Self::Typed(_) if target.text.trim().is_empty() => Some("Type the text first"),
             Self::Typed(Typed::Staff | Typed::Expression) => None,
@@ -537,7 +549,12 @@ impl Action {
                 time_in_force(score, target.bar) == (TimeSignature { numerator: *n, denominator: *d }, None)
             }
             Self::TimeSymbol(symbol) => time_in_force(score, target.bar).1 == Some(*symbol),
-            Self::Tempo(bpm) => tempo_in_force(score, target.bar).per_minute == *bpm,
+            Self::Tempo(word, bpm) => {
+                tempo_words_at(score, target.bar) == *word
+                    && tempo_in_force(score, target.bar).per_minute == *bpm
+            }
+            Self::Gradual(kind) => target.time(app).is_some_and(|(at, _)| app.has_gradual_at(at, kind)),
+            Self::ATempo => target.time(app).is_some_and(|(at, _)| app.has_a_tempo_at(at)),
             Self::Dynamic(dynamic) => app.all_notes(target.notes, |n| n.dynamic == Some(*dynamic)),
             Self::Articulation(mark) => app.all_notes(target.notes, |n| n.articulations.contains(mark)),
             Self::Line(line) => target.notes.iter().min_by_key(|a| (a.part, a.staff, a.measure, a.note))
@@ -570,7 +587,7 @@ impl Action {
         let (notes, at, bar) = (target.notes, &target.at, target.bar);
         let sets_state = matches!(
             self,
-            Self::Clef(_) | Self::Tablature | Self::Time(..) | Self::TimeSymbol(_) | Self::Key(_) | Self::Tempo(_)
+            Self::Clef(_) | Self::Tablature | Self::Time(..) | Self::TimeSymbol(_) | Self::Key(_) | Self::Tempo(..)
         );
         if on && sets_state {
             return false; // Already so; there is nothing to switch off.
@@ -587,10 +604,23 @@ impl Action {
                 backend.set_time_signature(bar, time, Some(*symbol))
             }
             Self::Key(fifths) => backend.set_key_signature(bar, *fifths),
-            Self::Tempo(bpm) => {
+            Self::Tempo(word, bpm) => {
                 // Counted in the note already chosen for the tempo.
                 let now = tempo_in_force(backend.score(), bar);
-                backend.set_tempo(bar, WrittenTempo { per_minute: *bpm, ..now })
+                let what = format!("{word} from bar {}", bar + 1);
+                backend.edit(&what, |app| app.set_tempo_mark(bar, word, WrittenTempo { per_minute: *bpm, ..now }))
+            }
+            Self::Gradual(kind) => {
+                let Some((from, beats)) = target.time(backend.app()) else { return false };
+                let (word, place) = (gradual_word(kind), from.0 + 1);
+                let done = if on { format!("{word} removed") } else { format!("{word} added in bar {place}") };
+                backend.edit(&done, |app| app.toggle_gradual(from, beats, kind))
+            }
+            Self::ATempo => {
+                let Some((from, _)) = target.time(backend.app()) else { return false };
+                let place = from.0 + 1;
+                let done = if on { "a tempo removed".into() } else { format!("a tempo added in bar {place}") };
+                backend.edit(&done, |app| app.toggle_a_tempo(from))
             }
             Self::Accidental(alter) => backend.edit(what, |app| app.set_accidentals(&target.heads, *alter)),
             Self::Dynamic(dynamic) => backend.set_notes_dynamic(notes, (!on).then_some(*dynamic)),
@@ -632,6 +662,10 @@ impl Action {
                 let Ok(span) = target.bracket(backend.score()) else {
                     return false;
                 };
+                if backend.shown_part().is_some() && matches!(span, BracketSpan::Parts { .. }) {
+                    backend.set_status("Brackets that join instruments are set in the full score", true);
+                    return false;
+                }
                 let done = match (on, span) {
                     (true, _) => "Bracket removed".to_string(),
                     (false, BracketSpan::Parts { first, last }) => {
@@ -1041,7 +1075,7 @@ mod tests {
                 item.action,
                 Action::Dynamic(_) | Action::Articulation(_) | Action::Line(_) | Action::Arpeggio(_)
                     | Action::Grace(_) | Action::Finger(_) | Action::Break(_) | Action::Volta(_)
-                    | Action::Jump(_) | Action::Bracket(_)
+                    | Action::Jump(_) | Action::Bracket(_) | Action::Gradual(_) | Action::ATempo
             );
             if !toggles {
                 continue;
@@ -1065,6 +1099,38 @@ mod tests {
             item.action.apply(&mut backend, &target, item.tip);
             assert!(!item.action.is_on(&backend, &target), "{} stays lit", item.tip);
         }
+    }
+
+    #[test]
+    fn a_tempo_is_lit_only_when_its_word_and_speed_are_there() {
+        let mut backend = Backend::new();
+        backend.edit("load", |app| {
+            app.engine_mut().replace_score(fixture());
+            app.set_tempo_words(0, "")
+        });
+        let notes = [at(0, 1)];
+        let target = Target {
+            heads: Vec::new(),
+            at: notes[0].clone(),
+            bar: 0,
+            notes: &notes,
+            signs: &[],
+            picked: None,
+            text: String::new(),
+        };
+        let (largo, rit) = (Action::Tempo("Largo", 60), Action::Gradual("ritardando"));
+        assert!(largo.apply(&mut backend, &target, "") && largo.is_on(&backend, &target));
+        assert_eq!(backend.score().parts[0].staves[0].measures[0].tempo_text.as_deref(), Some("Largo"));
+        backend.edit("words", |app| app.set_tempo_words(0, "Very slow"));
+        assert!(!largo.is_on(&backend, &target));
+        assert!(rit.apply(&mut backend, &target, ""));
+        assert!(rit.is_on(&backend, &target));
+        assert!(!Action::Gradual("accelerando").is_on(&backend, &target));
+        for _ in 0..3 {
+            backend.undo();
+        }
+        assert!(!rit.is_on(&backend, &target) && !largo.is_on(&backend, &target));
+        assert!(tempo_words_at(backend.score(), 0).is_empty());
     }
 
     #[test]

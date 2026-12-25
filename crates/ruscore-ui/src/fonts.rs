@@ -1,3 +1,4 @@
+use ruscore_core::paper::Paper;
 use std::sync::{Arc, OnceLock};
 
 /// MuseScore 4's Leland SMuFL engraving font (SIL Open Font License 1.1).
@@ -79,7 +80,7 @@ pub fn pdf_usvg_options() -> svg2pdf::usvg::Options<'static> {
     }
 }
 
-/// Export `score` directly to a standalone multi-page A4 vector PDF using `svg2pdf` +
+/// Export `score` directly to a standalone multi-page vector PDF using `svg2pdf` +
 /// `pdf-writer` and the embedded `Leland` SMuFL font.
 #[allow(dead_code)]
 pub fn export_score_pdf(
@@ -89,9 +90,31 @@ pub fn export_score_pdf(
     export_score_pdf_with_bars(score, path, None)
 }
 
-/// Export `score` to a multi-page A4 vector PDF with this many bars on a line, or as many as fit.
+/// Export `score` to a multi-page vector PDF with this many bars on a line, or as many as fit.
 pub fn export_score_pdf_with_bars(
     score: &ruscore_core::Score,
+    path: &std::path::Path,
+    bars_per_line: Option<usize>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    export_pages(score, None, Paper::of(score), path, bars_per_line)
+}
+
+/// Export the music of one instrument the same way, with its name on the first page.
+pub fn export_part_pdf(
+    score: &ruscore_core::Score,
+    part: usize,
+    path: &std::path::Path,
+    bars_per_line: Option<usize>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let music = ruscore_core::player_parts::printed_part(score, part).ok_or("There is no such instrument")?;
+    let player = ruscore_core::player_parts::player_name(score, part);
+    export_pages(&music, Some(&player), Paper::of(score).for_part(), path, bars_per_line)
+}
+
+fn export_pages(
+    score: &ruscore_core::Score,
+    player: Option<&str>,
+    paper: Paper,
     path: &std::path::Path,
     bars_per_line: Option<usize>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -102,13 +125,7 @@ pub fn export_score_pdf_with_bars(
     let engraved = ruscore_core::engraved_score(score);
     let score = engraved.as_ref();
 
-    const A4_W: f32 = 595.28;
-    const A4_H: f32 = 841.89;
-    const MARGIN_X: f32 = 36.0;
-    const MARGIN_TOP: f32 = 36.0;
-    const MARGIN_BOTTOM: f32 = 44.0;
-    let print_w = A4_W - 2.0 * MARGIN_X;
-    let print_h = A4_H - MARGIN_TOP - MARGIN_BOTTOM;
+    let (print_w, print_h) = (paper.print_width(), paper.print_height());
 
     let engrave = |wider: f32| -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
         let (layout, config) = wide_sheet_layout(score, bars_per_line, wider);
@@ -118,13 +135,17 @@ pub fn export_score_pdf_with_bars(
         Ok((svg, config.options().width, systems))
     };
     let opts = pdf_usvg_options();
-    let (mut svg, width, mut systems) = engrave(1.0)?;
+    // Staves of the size the score asks for need a sheet of so many staff spaces.
+    let usual = wide_sheet_layout(score, bars_per_line, 1.0).1;
+    let wanted = |space: f32| print_w / space / (usual.options().width / usual.options().staff_size);
+    let wider = paper.space.map_or(1.0, wanted).clamp(0.3, 4.0);
+    let (mut svg, width, mut systems) = engrave(wider)?;
     // The staves of a big score only fit on the paper if they are small. Lines as wide as that
     // leaves room for fill the page, and hold more bars.
     let tallest = systems.iter().map(|s| s.bottom - s.top).fold(0.0, f32::max);
     let sheet = width * print_h / print_w;
     if tallest > sheet {
-        (svg, _, systems) = engrave((tallest / sheet).min(4.0))?;
+        (svg, _, systems) = engrave((wider * tallest / sheet).min(wider.max(4.0)))?;
     }
     let tree = svg2pdf::usvg::Tree::from_str(&svg, &opts)?;
     let svg_size = tree.size();
@@ -148,9 +169,10 @@ pub fn export_score_pdf_with_bars(
     let meta = &score.metadata;
     {
         let mut info = pdf.document_info(info_id);
-        let title = ruscore_core::page_title(meta);
+        let names = [ruscore_core::page_title(meta), player.unwrap_or("")];
+        let title = names.into_iter().filter(|n| !n.is_empty()).collect::<Vec<_>>().join(" - ");
         if !title.is_empty() {
-            info.title(TextStr(title));
+            info.title(TextStr(&title));
         }
         if !meta.composer.trim().is_empty() {
             info.author(TextStr(meta.composer.trim()));
@@ -163,14 +185,14 @@ pub fn export_score_pdf_with_bars(
     }
 
     // Build optional Page 1 vector metadata header (supports full Unicode / Indic shaping).
-    let header_h = title_block_height(meta);
+    let header_h = title_block_height(meta, player);
     let has_header = header_h > 0.0;
     let copyright_h = copyright_height(meta);
     let page1_print_h = (print_h - header_h - copyright_h).max(120.0);
     let first_page_svg_h = page1_print_h / scale;
 
     let header_xobj_id = if has_header {
-        let header_svg = wrap_svg(&title_block_elements(meta, print_w), print_w, header_h);
+        let header_svg = wrap_svg(&title_block_elements(meta, player, print_w), print_w, header_h);
         let header_tree = svg2pdf::usvg::Tree::from_str(&header_svg, &opts)?;
         let (chunk, x_ref) =
             svg2pdf::to_chunk(&header_tree, svg2pdf::ConversionOptions::default())
@@ -216,9 +238,9 @@ pub fn export_score_pdf_with_bars(
     let mut page_ids = Vec::with_capacity(page_count);
     for (page_idx, (keep, slice_y0, slice_h)) in slices.into_iter().enumerate() {
         let (area_top_y, area_h) = if page_idx == 0 {
-            (A4_H - MARGIN_TOP - header_h, page1_print_h)
+            (paper.height - paper.top - header_h, page1_print_h)
         } else {
-            (A4_H - MARGIN_TOP, print_h)
+            (paper.height - paper.top, print_h)
         };
         let page_svg = slice_svg_viewbox(&only_systems(&svg, keep), svg_w, slice_y0, slice_h);
         let page_tree = svg2pdf::usvg::Tree::from_str(&page_svg, &opts)?;
@@ -243,23 +265,23 @@ pub fn export_score_pdf_with_bars(
         if page_idx == 0 {
             if header_xobj_id.is_some() {
                 content.save_state();
-                content.transform([print_w, 0.0, 0.0, header_h, MARGIN_X, A4_H - MARGIN_TOP - header_h]);
+                content.transform([print_w, 0.0, 0.0, header_h, paper.left, paper.height - paper.top - header_h]);
                 content.x_object(Name(b"H"));
                 content.restore_state();
             }
             if copyright_xobj_id.is_some() {
                 content.save_state();
-                content.transform([print_w, 0.0, 0.0, copyright_h, MARGIN_X, MARGIN_BOTTOM]);
+                content.transform([print_w, 0.0, 0.0, copyright_h, paper.left, paper.bottom]);
                 content.x_object(Name(b"C"));
                 content.restore_state();
             }
         }
         content.save_state();
         // Clip to the printable content area and place the vector Form XObject.
-        content.rect(MARGIN_X, area_top_y - area_h, print_w, area_h);
+        content.rect(paper.left, area_top_y - area_h, print_w, area_h);
         content.clip_nonzero();
         content.end_path();
-        let draw_x = MARGIN_X + (print_w - draw_w) / 2.0;
+        let draw_x = paper.left + (print_w - draw_w) / 2.0;
         content.transform([draw_w, 0.0, 0.0, draw_h, draw_x, draw_y]);
         content.x_object(Name(b"S"));
         content.restore_state();
@@ -268,14 +290,14 @@ pub fn export_score_pdf_with_bars(
             let footer = format!("{} / {}", page_idx + 1, page_count);
             content.begin_text();
             content.set_font(Name(b"F1"), 9.0);
-            content.next_line(A4_W * 0.5 - 12.0, 20.0);
+            content.next_line(paper.width * 0.5 - 12.0, 20.0);
             content.show(Str(footer.as_bytes()));
             content.end_text();
         }
         pdf.stream(content_id, &content.finish());
 
         let mut page = pdf.page(page_id);
-        page.media_box(Rect::new(0.0, 0.0, A4_W, A4_H));
+        page.media_box(Rect::new(0.0, 0.0, paper.width, paper.height));
         page.parent(page_tree_id);
         page.contents(content_id);
         let mut resources = page.resources();
@@ -339,8 +361,9 @@ fn escape_xml_text(s: &str) -> String {
 }
 
 /// Height of the title block in points, or 0 when there is nothing to print.
-fn title_block_height(meta: &ruscore_core::ScoreMetadata) -> f32 {
-    let blank = ruscore_core::page_title(meta).is_empty()
+fn title_block_height(meta: &ruscore_core::ScoreMetadata, player: Option<&str>) -> f32 {
+    let blank = player.is_none()
+        && ruscore_core::page_title(meta).is_empty()
         && [meta.display_subtitle(), &meta.composer, &meta.lyricist]
             .iter()
             .all(|t| t.trim().is_empty());
@@ -371,8 +394,8 @@ fn text_element(text: &str, x: f32, y: f32, anchor: &str, size: f32, style: &str
     )
 }
 
-/// Title, subtitle, and credits laid out for a page `w` points wide.
-fn title_block_elements(meta: &ruscore_core::ScoreMetadata, w: f32) -> String {
+/// Title, subtitle, credits, and the player a part is for, laid out for a page `w` points wide.
+fn title_block_elements(meta: &ruscore_core::ScoreMetadata, player: Option<&str>, w: f32) -> String {
     let cx = w * 0.5;
     let credit = "fill=\"#222222\"";
     [
@@ -385,6 +408,7 @@ fn title_block_elements(meta: &ruscore_core::ScoreMetadata, w: f32) -> String {
             "font-weight=\"bold\" fill=\"black\"",
         ),
         text_element(meta.display_subtitle(), cx, 38.0, "middle", 11.5, "fill=\"#333333\""),
+        text_element(player.unwrap_or(""), 0.0, 42.0, "start", 13.0, "fill=\"black\""),
         text_element(&meta.lyricist, 0.0, 58.0, "start", 10.5, credit),
         text_element(&meta.composer, w, 58.0, "end", 10.5, credit),
     ]
@@ -415,19 +439,20 @@ pub fn add_title_block(
     width: f32,
     height: f32,
     meta: &ruscore_core::ScoreMetadata,
+    player: Option<&str>,
 ) -> TitledPage {
     /// Printable width of an A4 page, so screen and PDF proportions match.
     const PAGE_W: f32 = 523.28;
     let scale = width / PAGE_W;
     // Keep credits clear of the page edge; the PDF has real margins for this.
     let inset = 12.0;
-    let music_top = title_block_height(meta) * scale;
+    let music_top = title_block_height(meta, player) * scale;
     let total = height + music_top + copyright_height(meta) * scale;
     let extra = ruscore_render::apply_unicode_text_fonts(&format!(
         r#"<g transform="translate({x:.2} {top:.2}) scale({scale:.4})">{title}</g><g transform="translate({x:.2} {height:.2}) scale({scale:.4})">{copyright}</g>"#,
         x = inset * scale,
         top = -music_top,
-        title = title_block_elements(meta, PAGE_W - 2.0 * inset),
+        title = title_block_elements(meta, player, PAGE_W - 2.0 * inset),
         copyright = copyright_element(meta, PAGE_W - 2.0 * inset),
     ));
     let mut page = slice_svg_viewbox(svg, width, -music_top, total);
@@ -868,6 +893,33 @@ mod tests {
     }
 
     #[test]
+    fn every_part_gets_its_own_pdf() {
+        let mut backend = crate::Backend::new();
+        let setup = ruscore_core::setup::ScoreSetup {
+            instruments: ruscore_core::setup::TEMPLATES[1].choices(),
+            bars: 12,
+            ..Default::default()
+        };
+        assert!(backend.new_score_from(&setup));
+        let folder = std::env::temp_dir().join(format!("ruscore-parts-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let paths = backend.part_pdf_paths(&folder);
+        assert_eq!(paths.len(), backend.score().parts.len());
+        let before = format!("{:?}", backend.score());
+        backend.export_part_pdfs_async(&folder);
+        while backend.is_waiting() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            backend.poll_background_tasks();
+        }
+        assert_eq!(format!("{:?}", backend.score()), before);
+        assert_eq!(backend.status_message().map(|(_, error)| error), Some(false));
+        assert!(paths.iter().all(|p| std::fs::read(p).unwrap().starts_with(b"%PDF-")));
+        assert!(backend.export_pdf(&folder.join("one.pdf"), Some(0)).is_ok());
+        assert!(backend.export_pdf(&folder.join("none.pdf"), Some(paths.len())).is_err());
+        std::fs::remove_dir_all(&folder).ok();
+    }
+
+    #[test]
     fn tamil_lyric_uses_indic_font_family() {
         let mut score = Score::new("கோடை", 120, 4, 4, 0, 1);
         let mut note = ruscore_core::Note::new(
@@ -942,7 +994,7 @@ mod tests {
         let svg = render_svg_with_layout_config(&engraved, &layout, &config).unwrap();
         assert!(svg.contains("96"), "tempo mark missing");
 
-        let page = add_title_block(&svg, 1000.0, 200.0, &score.metadata);
+        let page = add_title_block(&svg, 1000.0, 200.0, &score.metadata, None);
         assert!(page.music_top > 100.0 && page.height > 200.0 + page.music_top);
         for text in ["Song &amp; Dance", "A. Composer", "Public domain"] {
             assert!(page.svg.contains(text), "{text}");
@@ -952,7 +1004,9 @@ mod tests {
 
         score.metadata = Default::default();
         score.metadata.title.clear();
-        let bare = add_title_block(&svg, 1000.0, 200.0, &score.metadata);
+        let bare = add_title_block(&svg, 1000.0, 200.0, &score.metadata, None);
         assert_eq!((bare.music_top, bare.height), (0.0, 200.0));
+        let part = add_title_block(&svg, 1000.0, 200.0, &score.metadata, Some("Violin 1"));
+        assert!(part.music_top > 100.0 && part.svg.contains(">Violin 1<"));
     }
 }

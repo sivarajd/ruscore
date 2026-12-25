@@ -7,6 +7,7 @@ use crate::midi_names::{name_parts, text};
 use crate::midi_rhythm::{Hit, Timeline, QUARTER};
 use midly::num::{u28, u4, u7};
 use midly::{Format, MetaMessage, MidiMessage, Smf, Timing, Track, TrackEvent, TrackEventKind};
+use ruscore_core::details::{NoteDetails, PLAIN_LOUDNESS};
 use ruscore_core::percussion::{drum_kit_for, note_from_drum_keys, played_by_foot, DRUM_CHANNEL};
 use ruscore_core::{Clef, PartGroupSymbol, Pitch, Score, Staff, StaffGroup, Step};
 
@@ -19,6 +20,7 @@ struct Played {
     end: u64,
     channel: u4,
     key: u8,
+    loudness: u8,
 }
 
 /// How a track is written.
@@ -86,7 +88,18 @@ pub fn parse(bytes: &[u8]) -> Result<Score, acorde_io::Error> {
                 for measure in &mut staff.measures {
                     measure.key_sig = None;
                     for note in measure.voices.iter_mut().flatten() {
+                        // The pieces of a chord change places.
+                        let loudness = NoteDetails::of(note).loudness;
+                        let played: Vec<(i16, u8)> = note.pitches.iter().map(Pitch::to_midi).zip(loudness).collect();
                         note_from_drum_keys(&part, note, true);
+                        let of = |i: usize| {
+                            let key = part.percussion_key(note, i).map(i16::from);
+                            played.iter().find(|p| Some(p.0) == key).map_or(PLAIN_LOUDNESS, |p| p.1)
+                        };
+                        if !played.is_empty() {
+                            let loudness = (0..note.pitches.len()).map(of).collect();
+                            NoteDetails { loudness, ..Default::default() }.put(note);
+                        }
                     }
                 }
                 part.staves.push(staff);
@@ -102,7 +115,7 @@ pub fn parse(bytes: &[u8]) -> Result<Score, acorde_io::Error> {
 /// The notes of a part at the times they are written.
 fn in_rhythm(timeline: &mut Timeline, notes: &[Vec<Played>; 2], ppq: u64) -> [Vec<Hit>; 2] {
     let units = |ticks: u64| ticks as f64 * f64::from(QUARTER) / ppq as f64;
-    let hit = |note: &Played| Hit { start: units(note.start), length: units(note.end - note.start), key: note.key };
+    let hit = |note: &Played| Hit { start: units(note.start), length: units(note.end - note.start), key: note.key, loudness: note.loudness };
     let mut hits: Vec<(Hit, usize)> =
         notes.iter().enumerate().flat_map(|(i, notes)| notes.iter().map(move |note| (hit(note), i))).collect();
     timeline.fit(&mut hits);
@@ -288,6 +301,7 @@ fn played(track: &Track) -> Vec<Played> {
                     end: 0,
                     channel: *channel,
                     key: key.as_int(),
+                    loudness: vel.as_int(),
                 });
             }
             MidiMessage::NoteOn { key, .. } | MidiMessage::NoteOff { key, .. } => {
@@ -458,7 +472,7 @@ mod tests {
         for note in notes {
             let (channel, key) = (note.channel, u7::from_int_lossy(note.key));
             let off = MidiMessage::NoteOff { key, vel: 0.into() };
-            let on = MidiMessage::NoteOn { key, vel: 80.into() };
+            let on = MidiMessage::NoteOn { key, vel: note.loudness.into() };
             events.push((note.end, 1, TrackEventKind::Midi { channel, message: off }));
             events.push((note.start, 2, TrackEventKind::Midi { channel, message: on }));
         }
@@ -486,6 +500,7 @@ mod tests {
                     end: (start + length) * 120,
                     channel,
                     key,
+                    loudness: 80,
                 })
                 .collect();
             file.tracks.push(with_notes(&track, &notes));
@@ -643,6 +658,40 @@ mod tests {
         let score = import(&single);
         let names: Vec<&str> = score.parts.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, ["Flute", "Bass Guitar", "Drum Kit"]);
+    }
+
+    #[test]
+    fn notes_keep_their_loudness() {
+        let file = |channel: u8, notes: &[(u64, u8, u8)]| {
+            let track = untimed(Vec::new());
+            let notes: Vec<Played> = notes
+                .iter()
+                .map(|&(beat, key, loudness)| Played {
+                    start: beat * 480,
+                    end: beat * 480 + 480,
+                    channel: channel.into(),
+                    key,
+                    loudness,
+                })
+                .collect();
+            let mut file = Smf::new(midly::Header::new(Format::Parallel, Timing::Metrical(480.into())));
+            file.tracks = vec![untimed(Vec::new()), with_notes(&track, &notes)];
+            let mut out = Vec::new();
+            file.write_std(&mut out).unwrap();
+            out
+        };
+        for (channel, keys) in [(0, [60, 64, 67]), (9, [42, 38, 36])] {
+            let notes = [(0, keys[0], 40), (0, keys[1], 120), (1, keys[2], 64), (2, keys[0], 90)];
+            let score = import(&file(channel, &notes));
+            let mut events = ruscore_core::to_playback_events(&score, &Default::default());
+            ruscore_core::details::play_details(&score, &mut events);
+            let mut heard: Vec<(u64, u8, u8)> =
+                events.iter().map(|e| (e.time_beats.round() as u64, e.pitch_midi, e.velocity)).collect();
+            let mut played = notes.to_vec();
+            heard.sort_unstable();
+            played.sort_unstable();
+            assert_eq!(heard, played, "channel {channel}");
+        }
     }
 
     #[test]

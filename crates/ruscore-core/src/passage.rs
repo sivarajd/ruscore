@@ -264,7 +264,7 @@ impl Passage {
             serde_json::from_str(text.strip_prefix(PREFIX)?).ok()?;
         let lines = lines.into_iter().map(|(staff, voice, start, mut notes)| {
             for note in &mut notes {
-                note.id = Note::rest(note.duration.clone()).id;
+                crate::details::renew_id(note);
             }
             PassageLine { staff, voice, start, notes }
         });

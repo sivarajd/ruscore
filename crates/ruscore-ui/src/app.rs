@@ -1,9 +1,9 @@
+use ruscore_audio::keyboard::{KeyboardChoice, Keyboards};
 use crate::theme::TEXT_HINT;
 use crate::widgets::controls::{
     dialog, field, focus_by_default, footer, footer_left, primary_button, section_title, segmented, DIALOG_FORM,
     DIALOG_QUESTION, DIALOG_WIDE,
 };
-use crate::soundfonts::CHOICES;
 use crate::pages::new_score::{NewScoreWizard, WizardAction};
 use crate::pages::start::StartAction;
 use crate::{Backend, EditorPage, ScoreView, StartPage, Theme, ThemeMode, Toolbar, Transport};
@@ -33,6 +33,8 @@ pub struct RuScoreApp {
     settings_needs_focus: bool,
     settings_draft_lilypond: String,
     settings_draft_soundfont: String,
+    /// Listens for MIDI keyboards from the first frame on.
+    keyboards: Option<Keyboards>,
     allow_close: bool,
 }
 
@@ -66,6 +68,7 @@ impl RuScoreApp {
             settings_needs_focus: false,
             settings_draft_lilypond: draft_lily,
             settings_draft_soundfont: draft_sf,
+            keyboards: None,
             allow_close: false,
         }
     }
@@ -128,7 +131,6 @@ impl RuScoreApp {
             || self.show_settings
             || self.show_recovery
             || self.backend.overwrite_warning().is_some()
-            || self.backend.font_offer().is_some()
     }
 
     fn show_new_score_wizard(&mut self, ctx: &egui::Context) {
@@ -154,6 +156,50 @@ impl RuScoreApp {
         next.lilypond_path = self.settings_draft_lilypond.trim().to_string();
         next.soundfont_path = self.settings_draft_soundfont.trim().to_string();
         if next != *self.backend.settings() {
+            self.backend.set_settings(next);
+        }
+    }
+
+    fn midi_keyboard_settings(&mut self, ui: &mut egui::Ui) {
+        settings_heading(ui, "MIDI keyboard", "Press N in a score, then play to enter notes. Hold keys together for a chord.");
+        let muted = Theme::muted_text(ui.visuals());
+        if !ruscore_audio::keyboard::SUPPORTED {
+            ui.colored_label(muted, "Only works on Windows so far.");
+            return;
+        }
+        let state = self.keyboards.as_ref().map(Keyboards::state).unwrap_or_default();
+        let mut next = self.backend.settings().clone();
+        let label = |choice: &KeyboardChoice| match choice {
+            KeyboardChoice::Automatic => "Automatic".to_string(),
+            KeyboardChoice::Off => "Off".to_string(),
+            KeyboardChoice::Named(name) => crate::fonts::ui_text(name).to_string(),
+        };
+        let mut choices = vec![KeyboardChoice::Automatic, KeyboardChoice::Off];
+        choices.extend(state.found.iter().cloned().map(KeyboardChoice::Named));
+        if !choices.contains(&next.midi_keyboard) {
+            choices.push(next.midi_keyboard.clone());
+        }
+        egui::ComboBox::from_id_salt("midi_keyboard")
+            .width(260.0)
+            .selected_text(label(&next.midi_keyboard))
+            .show_ui(ui, |ui| {
+                for choice in choices {
+                    let text = label(&choice);
+                    ui.selectable_value(&mut next.midi_keyboard, choice, text);
+                }
+            });
+        match (&state.connected, &state.problem) {
+            (Some(name), _) => ui.colored_label(muted, format!("Connected: {}", crate::fonts::ui_text(name))),
+            (None, Some(problem)) => {
+                ui.colored_label(Theme::error_text(ui.visuals()), format!("Can't use the keyboard: {problem}"))
+            }
+            _ if next.midi_keyboard == KeyboardChoice::Off => ui.colored_label(muted, "Not listening to any keyboard"),
+            _ => ui.colored_label(muted, "Not connected. Plug it in and it will be found."),
+        };
+        if next != *self.backend.settings() {
+            if let Some(keyboards) = &self.keyboards {
+                keyboards.choose(next.midi_keyboard.clone());
+            }
             self.backend.set_settings(next);
         }
     }
@@ -279,89 +325,22 @@ impl RuScoreApp {
         }
     }
 
-    /// Offer SoundFonts to download, and show how a download is going.
-    fn show_font_dialog(&mut self, ctx: &egui::Context) {
-        let Some(offer) = self.backend.font_offer().cloned() else {
-            return;
-        };
-        let downloading = self.backend.font_download();
-        let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-        let (mut accept, mut cancel) = (false, false);
-        let modal = dialog(ctx, "font_modal", "Better playback sounds", DIALOG_FORM, |ui| {
-            if let Some((name, progress)) = downloading {
-                ui.label(format!("Downloading {name}"));
-                ui.add_space(8.0);
-                ui.add(egui::ProgressBar::new(progress).show_percentage());
-                footer(ui, |ui| {
-                    let hide = ui.button("Continue in background");
-                    close |= hide.on_hover_text("Built-in sounds play until it is ready").clicked();
-                    cancel = ui.button("Cancel download").clicked();
-                });
-                return;
-            }
-            ui.label(
-                "RuScore can play your scores with recorded instruments. Choose a SoundFont to \
-                 download, or keep the simple built-in sounds.",
-            );
-            ui.add_space(12.0);
-            for (index, choice) in CHOICES.iter().enumerate() {
-                let title = egui::RichText::new(choice.name).strong();
-                if ui.radio(offer.selected == index, title).clicked() {
-                    self.backend.select_font(index);
-                }
-                ui.indent(choice.name, |ui| {
-                    ui.label(choice.about);
-                    let size = if choice.is_downloaded() {
-                        "Downloaded".to_string()
-                    } else {
-                        format!("{} MB", choice.megabytes())
-                    };
-                    let note = egui::RichText::new(format!("{size}, {}", choice.license_name));
-                    ui.label(note.size(TEXT_HINT).color(Theme::muted_text(ui.visuals())));
-                });
-                ui.add_space(8.0);
-            }
-            if let Some(error) = &offer.error {
-                ui.colored_label(Theme::error_text(ui.visuals()), error);
-            }
-            let hint = egui::RichText::new("You can change this later in Settings.");
-            ui.label(hint.size(TEXT_HINT).color(Theme::muted_text(ui.visuals())));
-            footer(ui, |ui| {
-                let here = CHOICES[offer.selected].is_downloaded();
-                let label = if here { "Use" } else { "Download" };
-                let primary = ui.add(primary_button(label));
-                focus_by_default(ui, &primary);
-                accept = primary.clicked();
-                let keep = if self.backend.settings().soundfont_path.trim().is_empty() {
-                    "Use built-in sounds"
-                } else {
-                    "Cancel"
-                };
-                close |= ui.button(keep).on_hover_text("Esc").clicked();
-            });
-        });
-        if cancel {
-            self.backend.cancel_font_download();
-        } else if accept {
-            self.backend.accept_font_offer();
-        } else if close || modal.should_close() {
-            self.backend.close_font_offer();
-        }
-    }
 }
 
 impl eframe::App for RuScoreApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let soundfont = self.backend.settings().soundfont_path.clone();
         self.backend.poll_background_tasks();
-        if soundfont != self.backend.settings().soundfont_path {
-            // A download ended; open settings must not put the old font back.
-            self.settings_draft_soundfont = self.backend.settings().soundfont_path.clone();
-        }
         if self.backend.is_waiting() {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
         }
         self.backend.maybe_autosave();
+        let keys = self
+            .keyboards
+            .get_or_insert_with(|| {
+                let ctx = ui.ctx().clone();
+                Keyboards::listen(self.backend.settings().midi_keyboard.clone(), move || ctx.request_repaint())
+            })
+            .poll();
 
         if ui.ctx().input(|i| i.viewport().close_requested())
             && !self.backend.is_dirty()
@@ -530,6 +509,8 @@ impl eframe::App for RuScoreApp {
                     .handle_keyboard_input(ui.ctx(), &mut self.backend);
             }
         }
+        // Behind a dialog or the start page, keys are only followed.
+        self.editor_page.play_keys(&keys, !self.show_start && !modal_open, &mut self.backend);
 
         if self.show_shortcuts {
             let mut close_shortcuts = ui
@@ -563,7 +544,6 @@ impl eframe::App for RuScoreApp {
             let mut close_settings = ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
             // Every change applies at once; a typed path applies when its field is left.
             let mut apply_paths = false;
-            let mut open_fonts = false;
             let modal = dialog(ui.ctx(), "settings_modal", "Settings", DIALOG_FORM, |ui| {
                 settings_heading(ui, "Appearance", "Dark, light, or follow Windows.");
                 let mut mode = self.backend.settings().theme_mode;
@@ -613,6 +593,9 @@ impl eframe::App for RuScoreApp {
                 if next != *self.backend.settings() {
                     self.backend.set_settings(next);
                 }
+
+                ui.add_space(16.0);
+                self.midi_keyboard_settings(ui);
 
                 ui.add_space(16.0);
                 settings_heading(ui, "LilyPond program", "Leave blank to use `lilypond` from PATH.");
@@ -665,18 +648,18 @@ impl eframe::App for RuScoreApp {
                 settings_heading(
                     ui,
                     "SoundFont (.sf2, .sf3)",
-                    "Leave blank to use the built-in synthesizer.",
+                    "Leave blank to use the built-in sounds.",
                 );
                 ui.horizontal(|ui| {
                     let edit = ui.add(field(
                         egui::TextEdit::singleline(&mut self.settings_draft_soundfont)
                             .desired_width(ui.available_width() - 96.0)
-                            .hint_text("Built-in synth"),
+                            .hint_text("Built-in sounds"),
                     ));
                     apply_paths |= edit.lost_focus();
                     if ui
                         .button("Browse...")
-                        .on_hover_text("Select a SoundFont (.sf2 or .sf3) file for richer playback")
+                        .on_hover_text("Play with a SoundFont (.sf2 or .sf3) of your own")
                         .clicked()
                     {
                         if let Some(path) = rfd::FileDialog::new()
@@ -688,19 +671,10 @@ impl eframe::App for RuScoreApp {
                         }
                     }
                 });
-                ui.horizontal(|ui| {
-                    if ui
-                        .button("Download...")
-                        .on_hover_text("Choose a free SoundFont to download")
-                        .clicked()
-                    {
-                        open_fonts = true;
-                    }
-                    if !self.settings_draft_soundfont.is_empty() && ui.button("Clear").clicked() {
-                        self.settings_draft_soundfont.clear();
-                        apply_paths = true;
-                    }
-                });
+                if !self.settings_draft_soundfont.is_empty() && ui.button("Clear").clicked() {
+                    self.settings_draft_soundfont.clear();
+                    apply_paths = true;
+                }
 
                 if let Some((message, true)) = self.backend.status_message() {
                     ui.add_space(8.0);
@@ -715,11 +689,7 @@ impl eframe::App for RuScoreApp {
             if apply_paths || close_settings || modal.should_close() {
                 self.apply_settings_paths();
             }
-            if open_fonts {
-                self.apply_settings_paths();
-                self.backend.open_font_offer();
-            }
-            if modal.should_close() || close_settings || open_fonts {
+            if modal.should_close() || close_settings {
                 self.show_settings = false;
                 self.settings_needs_focus = false;
             }
@@ -755,7 +725,6 @@ impl eframe::App for RuScoreApp {
         self.show_new_score_wizard(ui.ctx());
         self.show_unsaved_dialog(ui.ctx());
         self.show_overwrite_dialog(ui.ctx());
-        self.show_font_dialog(ui.ctx());
     }
 }
 
@@ -773,7 +742,6 @@ fn settings_heading(ui: &mut egui::Ui, title: &str, hint: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ruscore_core::{Duration, Note, NoteAddr, Pitch, Step};
 
     /// Show the save questions once, and say where each text on screen is.
     fn frame(app: &mut RuScoreApp, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<(String, egui::Pos2)> {
@@ -782,7 +750,6 @@ mod tests {
         let mut out = ctx.run_ui(raw, |ui| {
             app.show_unsaved_dialog(ui.ctx());
             app.show_overwrite_dialog(ui.ctx());
-            app.show_font_dialog(ui.ctx());
         });
         out.textures_delta.clear();
         let mut texts = Vec::new();
@@ -835,65 +802,12 @@ mod tests {
     }
 
     #[test]
-    fn the_first_play_offers_soundfonts_once() {
-        let mut app = RuScoreApp::with_backend(Backend::new());
-        if app.backend.audio().is_none() {
-            return; // No sound card, as on the build servers.
-        }
-        let mut settings = app.backend.settings().clone();
-        settings.soundfont_path.clear();
-        settings.soundfont_offered = false;
-        app.backend.set_settings(settings);
-        app.backend.play_score().unwrap();
-        assert!(app.backend.font_offer().is_some() && !app.backend.is_playing());
-        assert!(app.modal_open());
-
-        let ctx = egui::Context::default();
-        click(&mut app, &ctx, "MuseScore General");
-        assert_eq!(app.backend.font_offer().unwrap().selected, 2);
-        app.backend.set_status("Playing clears this", false);
-        click(&mut app, &ctx, "Use built-in sounds");
-        assert!(!app.modal_open());
-        assert_eq!(app.backend.status_message(), None, "goes on to play");
-
-        app.backend.stop_audio();
-        app.backend.play_score().unwrap();
-        assert!(app.backend.font_offer().is_none());
-        app.backend.stop_audio();
-    }
-
-    #[test]
-    #[ignore = "downloads 32 MB from GitHub"]
-    fn downloading_from_the_offer_ends_in_playing() {
-        let mut app = RuScoreApp::with_backend(Backend::new());
-        app.backend.set_settings(Default::default());
-        let first = NoteAddr { part: 0, staff: 0, measure: 0, voice: 0, note: 0 };
-        let note = Note::new(Pitch::new(Step::C, 4), Duration::Whole);
-        assert!(app.backend.overwrite_note_at(&first, note));
-        app.backend.play_score().unwrap();
-        let ctx = egui::Context::default();
-        click(&mut app, &ctx, "Download");
-        assert!(app.backend.font_download().is_some(), "{:?}", app.backend.font_offer());
-        let texts = frame(&mut app, &ctx, vec![]);
-        assert!(texts.iter().any(|(text, _)| text == "Downloading GeneralUser GS"), "{texts:?}");
-        while app.backend.is_waiting() {
-            app.backend.poll_background_tasks();
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        assert!(app.backend.font_offer().is_none());
-        assert!(app.backend.settings().soundfont_path.ends_with("GeneralUser-GS.sf2"));
-        assert!(app.backend.is_playing());
-        app.backend.stop_audio();
-        std::fs::remove_file(&app.backend.settings().soundfont_path).ok();
-    }
-
-    #[test]
     fn saving_before_closing_still_asks_about_a_lossy_overwrite() {
         let path = std::env::temp_dir().join(format!("ruscore_close_{}.mscx", std::process::id()));
         let mut backend = Backend::new();
         assert!(backend.save_or_ask(&path));
         let plain = std::fs::read_to_string(&path).unwrap();
-        let styled = plain.replace("<Score>", "<Score><Style><pageWidth>5.8</pageWidth></Style>");
+        let styled = plain.replacen("<voice>", "<voice><FretDiagram><strings>6</strings></FretDiagram>", 1);
         std::fs::write(&path, &styled).unwrap();
         backend.load_score(&path).unwrap();
         backend.append_measure();

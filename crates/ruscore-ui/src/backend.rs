@@ -1,8 +1,11 @@
-use crate::soundfonts::{Download, FontChoice, CHOICES};
+use ruscore_audio::keyboard::KeyboardChoice;
 use ruscore_audio::{volume_gain, AudioEngine, LoadedSoundFont, MixLevels, ScorePlaybackConfig};
+use ruscore_core::details::NoteDetails;
 use ruscore_core::instruments::{add_instrument_with_tab_command, InstrumentPreset};
 use ruscore_core::mixer::{part_mix, StripMix, DEFAULT_VOLUME, MAX_LEVEL};
+use ruscore_core::paper::Paper;
 use ruscore_core::percussion::{mark_kit_note, DRUM_CHANNEL};
+use ruscore_core::player_parts::{part_file_names, player_name};
 use ruscore_core::setup::{delete_part_command, ScoreSetup};
 use ruscore_core::tab::{
     add_tab_staff_command, is_doubled_tab, is_tab_staff, linked_partner, set_tuning_command, tab_config,
@@ -44,8 +47,6 @@ pub(crate) fn app_data_dir() -> PathBuf {
 pub struct AppSettings {
     pub lilypond_path: String,
     pub soundfont_path: String,
-    /// The user has answered the offer to download a SoundFont.
-    pub soundfont_offered: bool,
     pub theme_mode: crate::ThemeMode,
     /// Titles of the palette sections switched off in the Palettes panel.
     pub hidden_palettes: Vec<String>,
@@ -56,6 +57,7 @@ pub struct AppSettings {
     /// Loudness of all playback, and of the metronome, from 0 to 127.
     pub master_volume: u8,
     pub metronome_volume: u8,
+    pub midi_keyboard: KeyboardChoice,
 }
 
 impl Default for AppSettings {
@@ -63,13 +65,13 @@ impl Default for AppSettings {
         Self {
             lilypond_path: String::new(),
             soundfont_path: String::new(),
-            soundfont_offered: false,
             theme_mode: Default::default(),
             hidden_palettes: Vec::new(),
             piano_range: (47, 84), // B2 to C6
             mute_entry: false,
             master_volume: DEFAULT_VOLUME,
             metronome_volume: DEFAULT_VOLUME,
+            midi_keyboard: KeyboardChoice::Automatic,
         }
     }
 }
@@ -91,8 +93,8 @@ impl AppSettings {
                 match k.trim() {
                     "lilypond_path" => settings.lilypond_path = v.trim().to_string(),
                     "soundfont_path" => settings.soundfont_path = v.trim().to_string(),
-                    "soundfont_offered" => settings.soundfont_offered = v.trim() == "1",
                     "theme_mode" => settings.theme_mode = crate::ThemeMode::from_key(v),
+                    "midi_keyboard" => settings.midi_keyboard = KeyboardChoice::from_setting(v),
                     "mute_entry" => settings.mute_entry = v.trim() == "1",
                     "master_volume" => {
                         settings.master_volume = level(v).unwrap_or(DEFAULT_VOLUME);
@@ -133,17 +135,17 @@ impl AppSettings {
 
     fn to_text(&self) -> String {
         format!(
-            "theme_mode={}\nlilypond_path={}\nsoundfont_path={}\nsoundfont_offered={}\nhidden_palettes={}\npiano_range={}-{}\nmute_entry={}\nmaster_volume={}\nmetronome_volume={}\n",
+            "theme_mode={}\nlilypond_path={}\nsoundfont_path={}\nhidden_palettes={}\npiano_range={}-{}\nmute_entry={}\nmaster_volume={}\nmetronome_volume={}\nmidi_keyboard={}\n",
             self.theme_mode.as_str(),
             self.lilypond_path.trim(),
             self.soundfont_path.trim(),
-            u8::from(self.soundfont_offered),
             self.hidden_palettes.join(","),
             self.piano_range.0,
             self.piano_range.1,
             u8::from(self.mute_entry),
             self.master_volume,
-            self.metronome_volume
+            self.metronome_volume,
+            self.midi_keyboard.to_setting()
         )
     }
 }
@@ -154,17 +156,6 @@ pub struct OverwriteWarning {
     pub path: PathBuf,
     /// What would be lost, in words for the user.
     pub losses: Vec<String>,
-}
-
-/// The dialog that offers SoundFonts to download.
-#[derive(Debug, Clone, Default)]
-pub struct FontOffer {
-    /// Index of the marked choice in [`CHOICES`].
-    pub selected: usize,
-    /// Why the last download failed.
-    pub error: Option<String>,
-    /// Playback to start when the dialog is done, if Play opened it.
-    play: Option<PlayFrom>,
 }
 
 /// Where to start playing: a note, or the beginning.
@@ -188,13 +179,13 @@ pub struct Backend {
     metronome_enabled: bool,
     /// `None` for as many as fit.
     bars_per_line: Option<usize>,
+    /// The instrument whose part is on the page, by number and id; `None` for the full score.
+    shown_part: Option<(usize, String)>,
     playback_events: Vec<PlaybackEvent>,
     status_message: Option<(String, bool)>,
     bg_tasks: Vec<std::sync::mpsc::Receiver<(String, bool)>>,
     /// The SoundFont being read in the background.
     font_loading: Option<std::sync::mpsc::Receiver<Result<LoadedSoundFont, String>>>,
-    font_download: Option<Download>,
-    font_offer: Option<FontOffer>,
     /// Playback that waits for the SoundFont.
     play_when_loaded: Option<PlayFrom>,
     settings: AppSettings,
@@ -229,6 +220,7 @@ impl Backend {
             tempo_multiplier: 1.0,
             metronome_enabled: false,
             bars_per_line: None,
+            shown_part: None,
             playback_events: Vec::new(),
             status_message,
             bg_tasks: Vec::new(),
@@ -239,8 +231,6 @@ impl Backend {
             dragged_mix: None,
             sent_levels: None,
             font_loading: None,
-            font_download: None,
-            font_offer: None,
             play_when_loaded: None,
         };
         backend.load_soundfont();
@@ -269,9 +259,6 @@ impl Backend {
 
     fn poll_soundfont(&mut self) {
         use std::sync::mpsc::TryRecvError;
-        if let Some(result) = self.font_download.as_mut().and_then(Download::poll) {
-            self.finish_download(result);
-        }
         let Some(rx) = &self.font_loading else {
             return;
         };
@@ -298,98 +285,9 @@ impl Backend {
         }
     }
 
-    fn finish_download(&mut self, result: Result<(), String>) {
-        let Some(choice) = self.font_download.take().map(|d| d.choice) else {
-            return;
-        };
-        match result {
-            Ok(()) => self.use_font(choice),
-            Err(e) => match &mut self.font_offer {
-                Some(offer) => offer.error = Some(e),
-                None => self.set_status(format!("{} was not downloaded. {e}", choice.name), true),
-            },
-        }
-    }
-
-    /// Switch to a downloaded font and close the offer, going on to what Play asked for.
-    fn use_font(&mut self, choice: &FontChoice) {
-        self.settings.soundfont_path = choice.path().to_string_lossy().to_string();
-        self.settings.soundfont_offered = true;
-        self.settings.save();
-        // Even if the path is the same: the file may have been missing until now.
-        self.load_soundfont();
-        self.set_status(format!("Using {}", choice.name), false);
-        if let Some(from) = self.font_offer.take().and_then(|offer| offer.play) {
-            let _ = self.play_score_from(from.as_ref());
-        }
-    }
-
     /// Whether something runs in the background whose end the window has to notice.
     pub fn is_waiting(&self) -> bool {
-        self.font_loading.is_some() || self.font_download.is_some() || !self.bg_tasks.is_empty()
-    }
-
-    pub fn font_offer(&self) -> Option<&FontOffer> {
-        self.font_offer.as_ref()
-    }
-
-    /// Show the SoundFonts, with the one in use or on its way marked.
-    pub fn open_font_offer(&mut self) {
-        self.offer_fonts(None);
-    }
-
-    fn offer_fonts(&mut self, play: Option<PlayFrom>) {
-        let current = PathBuf::from(self.settings.soundfont_path.trim());
-        let downloading = self.font_download.as_ref().map(|d| d.choice);
-        let marked = |c: &FontChoice| downloading.map_or(c.path() == current, |d| d == c);
-        let selected = CHOICES.iter().position(marked).unwrap_or(0);
-        self.font_offer = Some(FontOffer { selected, error: None, play });
-    }
-
-    pub fn select_font(&mut self, index: usize) {
-        if let Some(offer) = &mut self.font_offer {
-            offer.selected = index;
-        }
-    }
-
-    /// Use the marked font, downloading it first if it is not here yet.
-    pub fn accept_font_offer(&mut self) {
-        let Some(offer) = &mut self.font_offer else {
-            return;
-        };
-        offer.error = None;
-        let choice = &CHOICES[offer.selected];
-        if choice.is_downloaded() {
-            self.use_font(choice);
-        } else {
-            self.font_download = Some(Download::start(choice));
-        }
-    }
-
-    /// Name and progress of the running download.
-    pub fn font_download(&self) -> Option<(&'static str, f32)> {
-        self.font_download.as_ref().map(|d| (d.choice.name, d.progress()))
-    }
-
-    pub fn cancel_font_download(&mut self) {
-        self.font_download = None;
-    }
-
-    /// Close the offer, which Play does not make again. A running download goes on.
-    pub fn close_font_offer(&mut self) {
-        let Some(offer) = self.font_offer.take() else {
-            return;
-        };
-        if !self.settings.soundfont_offered {
-            self.settings.soundfont_offered = true;
-            self.settings.save();
-        }
-        if let Some(from) = offer.play {
-            let _ = self.play_score_from(from.as_ref());
-        }
-        if let Some((name, _)) = self.font_download() {
-            self.set_status(format!("Downloading {name} in the background"), false);
-        }
+        self.font_loading.is_some() || !self.bg_tasks.is_empty()
     }
 
     /// The mix the mixer shows for an instrument, also while a slider is dragged.
@@ -464,8 +362,9 @@ impl Backend {
         self.sync_mixer();
     }
 
-    /// Mute and solo belong to the score that was open.
-    fn forget_mute_and_solo(&mut self) {
+    /// Mute, solo and the part on the page belong to the score that was open.
+    fn forget_open_score(&mut self) {
+        self.shown_part = None;
         self.muted.clear();
         self.solo.clear();
         self.dragged_mix = None;
@@ -535,17 +434,24 @@ impl Backend {
 
     /// Location of the periodic auto-save snapshot used for crash recovery.
     pub fn recovery_path() -> PathBuf {
-        app_data_dir().join("recovery.musicxml")
+        app_data_dir().join("recovery").with_extension(ruscore_io::SNAPSHOT)
+    }
+
+    /// The snapshot to recover: ours, or one that an older version left.
+    fn recovery_file() -> Option<PathBuf> {
+        let old = app_data_dir().join("recovery.musicxml");
+        [Self::recovery_path(), old].into_iter().find(|path| path.exists())
     }
 
     pub fn has_recovery_file() -> bool {
-        Self::recovery_path().exists()
+        Self::recovery_file().is_some()
     }
 
     pub fn clear_recovery_file() {
-        let path = Self::recovery_path();
-        if path.exists() {
-            let _ = std::fs::remove_file(path);
+        while let Some(path) = Self::recovery_file() {
+            if std::fs::remove_file(path).is_err() {
+                break;
+            }
         }
     }
 
@@ -565,12 +471,12 @@ impl Backend {
 
     /// Load the crash-recovery snapshot as the active dirty score.
     pub fn recover_autosave(&mut self) -> bool {
-        let path = Self::recovery_path();
+        let path = Self::recovery_file().unwrap_or_else(Self::recovery_path);
         match load_app_score(&path) {
             Ok(app) => {
                 self.stop_audio();
                 self.app = app;
-                self.forget_mute_and_solo();
+                self.forget_open_score();
                 self.current_path = None;
                 self.dirty = true;
                 self.score_revision = self.score_revision.wrapping_add(1);
@@ -655,6 +561,41 @@ impl Backend {
             self.bars_per_line = clamped;
             self.score_revision = self.score_revision.wrapping_add(1);
         }
+    }
+
+    /// The instrument whose part is on the page, or `None` for the full score. It keeps to its
+    /// instrument when others are added or deleted.
+    pub fn shown_part(&self) -> Option<usize> {
+        let (number, id) = self.shown_part.as_ref()?;
+        let parts = &self.score().parts;
+        let there = parts.get(*number).is_some_and(|p| p.id == *id);
+        there.then_some(*number).or_else(|| parts.iter().position(|p| p.id == *id))
+    }
+
+    /// Show the part of one instrument, or the full score. The score itself stays as it is.
+    pub fn show_part(&mut self, part: Option<usize>) {
+        let shown = part.and_then(|p| Some((p, self.score().parts.get(p)?.id.clone())));
+        self.set_status(
+            match shown {
+                Some((p, _)) => {
+                    let name = crate::fonts::ui_text(&player_name(self.score(), p));
+                    format!("Part for {name}. Changes to its notes go into the full score")
+                }
+                None => "Full score".to_string(),
+            },
+            false,
+        );
+        self.shown_part = shown;
+        self.score_revision = self.score_revision.wrapping_add(1);
+    }
+
+    /// Parts choose their own lines and pages, so breaks can only be set where they are seen.
+    fn breaks_are_shown(&mut self) -> bool {
+        if self.shown_part().is_some() {
+            self.set_status("A part makes its own lines and pages. Go to the full score to set breaks there", true);
+            return false;
+        }
+        true
     }
 
     pub fn active_playback_addrs(&self) -> Vec<NoteAddr> {
@@ -783,7 +724,7 @@ impl Backend {
     fn start_score(&mut self, app: AppScore) {
         self.stop_audio();
         self.app = app;
-        self.forget_mute_and_solo();
+        self.forget_open_score();
         self.current_path = None;
         self.dirty = false;
         self.score_revision = self.score_revision.wrapping_add(1);
@@ -1476,6 +1417,9 @@ impl Backend {
     }
 
     pub fn set_system_break(&mut self, measure_index: usize, value: bool) -> bool {
+        if !self.breaks_are_shown() {
+            return false;
+        }
         match self.app.set_system_break(measure_index, value) {
             Ok(_) => {
                 self.dirty = true;
@@ -1498,6 +1442,9 @@ impl Backend {
     }
 
     pub fn set_page_break(&mut self, measure_index: usize, value: bool) -> bool {
+        if !self.breaks_are_shown() {
+            return false;
+        }
         match self.app.set_page_break(measure_index, value) {
             Ok(_) => {
                 self.dirty = true;
@@ -1673,6 +1620,12 @@ impl Backend {
         passage: &ruscore_core::Passage,
         insert: bool,
     ) -> bool {
+        let below = passage.lines.iter().map(|l| l.staff).max().unwrap_or(0);
+        let staves = self.score().parts.get(addr.part).map_or(0, |p| p.staves.len());
+        if self.shown_part().is_some() && addr.staff + below >= staves {
+            self.set_status("These notes come from several staves. Paste them in the full score", true);
+            return false;
+        }
         match self.app.paste_passage(addr, passage, insert) {
             Ok(_) => {
                 self.dirty = true;
@@ -1739,10 +1692,6 @@ impl Backend {
             self.set_status(err, true);
             return Err(err.into());
         };
-        if self.settings.soundfont_path.trim().is_empty() && !self.settings.soundfont_offered {
-            self.offer_fonts(Some(start_addr.cloned()));
-            return Ok(());
-        }
         if self.font_loading.is_some() {
             self.play_when_loaded = Some(start_addr.cloned());
             self.set_status("Loading sounds...", false);
@@ -1858,7 +1807,7 @@ impl Backend {
         match load_app_score(path) {
             Ok(app) => {
                 self.app = app;
-                self.forget_mute_and_solo();
+                self.forget_open_score();
                 self.current_path = Some(path.to_path_buf());
                 self.own_file = None;
                 self.dirty = false;
@@ -1948,15 +1897,18 @@ impl Backend {
         }
     }
 
+    /// Write the full score, or the part of one instrument, as PDF.
     pub fn export_pdf(
         &mut self,
         path: &Path,
+        part: Option<usize>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        match crate::fonts::export_score_pdf_with_bars(
-            self.app.score(),
-            path,
-            self.bars_per_line,
-        ) {
+        let (score, bars) = (self.app.score(), self.bars_per_line);
+        let result = match part {
+            Some(part) => crate::fonts::export_part_pdf(score, part, path, bars),
+            None => crate::fonts::export_score_pdf_with_bars(score, path, bars),
+        };
+        match result {
             Ok(()) => {
                 self.set_status(format!("Exported PDF to {}", path.display()), false);
                 Ok(())
@@ -1966,6 +1918,34 @@ impl Backend {
                 Err(e)
             }
         }
+    }
+
+    /// The PDF file of every part in `folder`.
+    pub fn part_pdf_paths(&self, folder: &Path) -> Vec<PathBuf> {
+        part_file_names(self.score()).iter().map(|name| folder.join(format!("{name}.pdf"))).collect()
+    }
+
+    /// Write a PDF for every instrument into `folder`, on a background thread. Files of the
+    /// same name are replaced.
+    pub fn export_part_pdfs_async(&mut self, folder: &Path) {
+        let paths = self.part_pdf_paths(folder);
+        let (score, bars, folder) = (self.score().clone(), self.bars_per_line, folder.to_path_buf());
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.bg_tasks.push(rx);
+        self.set_status(format!("Exporting {} parts...", paths.len()), false);
+        std::thread::spawn(move || {
+            let write = |(part, path): (usize, &PathBuf)| {
+                let result = crate::fonts::export_part_pdf(&score, part, path, bars);
+                result.err().map(|e| format!("{}: {e}", player_name(&score, part)))
+            };
+            let failed: Vec<String> = paths.iter().enumerate().filter_map(write).collect();
+            let _ = tx.send(if failed.is_empty() {
+                (format!("Exported {} parts to {}", paths.len(), folder.display()), false)
+            } else {
+                let done = paths.len() - failed.len();
+                (format!("Exported {done} of {} parts. {}", paths.len(), failed.join("; ")), true)
+            });
+        });
     }
 
     pub fn export_lilypond(
@@ -2121,6 +2101,35 @@ impl Backend {
         ok
     }
 
+    /// Another instrument for a part from `measure` on, or `None` to go on with the one before.
+    pub fn change_instrument_from(&mut self, part: usize, measure: usize, preset: Option<&InstrumentPreset>) -> bool {
+        let bar = measure + 1;
+        let what = match preset {
+            Some(preset) => format!("{} from bar {bar}", preset.name),
+            None => format!("No new instrument at bar {bar}"),
+        };
+        self.edit(&what, |app| app.change_instrument_from(part, measure, preset))
+    }
+
+    pub fn set_paper(&mut self, paper: Paper) -> bool {
+        self.edit("Paper changed", |app| app.set_paper(paper))
+    }
+
+    pub fn set_repeat_times(&mut self, measure: usize, times: u8) -> bool {
+        self.edit("Repeat count changed", |app| app.set_repeat_times(measure, times))
+    }
+
+    /// Set the loudness, muting and color of the notes at `addrs`.
+    pub fn set_note_details(&mut self, addrs: &[NoteAddr], what: &str, change: impl Fn(&mut NoteDetails)) -> bool {
+        self.edit(what, |app| {
+            app.edit_notes(what, addrs, |_, note| {
+                let mut details = NoteDetails::of(note);
+                change(&mut details);
+                details.put(note);
+            })
+        })
+    }
+
     pub fn delete_part(&mut self, part_index: usize) -> bool {
         self.apply_command(delete_part_command(self.app.score(), part_index))
     }
@@ -2221,7 +2230,7 @@ mod tests {
         let text = AppSettings { piano_range: (36, 96), mute_entry: true, ..Default::default() };
         assert_eq!(AppSettings::parse(&text.to_text()), text);
         // Nonsense in the file is ignored.
-        assert_eq!(AppSettings::parse("piano_range=90-20\nmute_entry=x"), AppSettings::default());
+        assert_eq!(AppSettings::parse("piano_range=90-20\nmute_entry=x\nmidi_keyboard="), AppSettings::default());
         let loud = AppSettings { master_volume: 120, metronome_volume: 0, ..Default::default() };
         assert_eq!(AppSettings::parse(&loud.to_text()), loud);
         assert_eq!(AppSettings::parse("master_volume=200"), AppSettings::default());
@@ -2240,36 +2249,18 @@ mod tests {
     }
 
     #[test]
-    fn answering_the_soundfont_offer_is_remembered() {
+    fn a_new_user_hears_the_score_at_the_first_play() {
         let mut backend = Backend::new();
-        backend.settings = AppSettings::default();
-        backend.open_font_offer();
-        assert_eq!(backend.font_offer().unwrap().selected, 0);
-        backend.close_font_offer();
-        assert!(backend.font_offer().is_none());
-        let settings = backend.settings();
-        assert!(settings.soundfont_offered && settings.soundfont_path.is_empty());
-        assert_eq!(&AppSettings::parse(&settings.to_text()), settings);
-    }
-
-    #[test]
-    fn a_failed_download_leaves_the_offer_open_with_the_reason() {
-        use crate::soundfonts::tests::serve;
-        let missing = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
-        let mut backend = Backend::new();
-        backend.settings = AppSettings::default();
-        backend.open_font_offer();
-        backend.font_download = Some(Download::start_from(&serve(missing, false), &CHOICES[2]));
-        settle(&mut backend);
-        assert!(backend.font_offer().unwrap().error.as_ref().unwrap().contains("404"));
-        assert!(backend.settings().soundfont_path.is_empty());
-
-        // With the dialog closed, the status line says so instead.
-        backend.font_offer = None;
-        backend.font_download = Some(Download::start_from(&serve(missing, false), &CHOICES[2]));
-        settle(&mut backend);
-        let (text, is_error) = backend.status_message().unwrap();
-        assert!(is_error && text.contains("MuseScore General was not downloaded"), "{text}");
+        if backend.audio.is_none() {
+            return; // No sound card, as on the build servers.
+        }
+        backend.set_settings(AppSettings { master_volume: 0, ..Default::default() });
+        let first = NoteAddr { part: 0, staff: 0, measure: 0, voice: 0, note: 0 };
+        let note = ruscore_core::Note::new(ruscore_core::Pitch::new(ruscore_core::Step::C, 4), Duration::Whole);
+        assert!(backend.overwrite_note_at(&first, note));
+        backend.play_score().unwrap();
+        assert!(backend.is_playing() && !backend.is_waiting());
+        backend.stop_audio();
     }
 
     #[test]
@@ -2322,7 +2313,7 @@ mod tests {
         let mut backend = Backend::new();
         assert!(backend.save_or_ask(&path));
         let plain = std::fs::read_to_string(&path).unwrap();
-        let styled = plain.replace("<Score>", "<Score><Style><pageWidth>5.8</pageWidth></Style>");
+        let styled = plain.replacen("<voice>", "<voice><FretDiagram><strings>6</strings></FretDiagram>", 1);
         std::fs::write(&path, &styled).unwrap();
 
         backend.load_score(&path).unwrap();

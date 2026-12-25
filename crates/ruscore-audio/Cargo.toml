@@ -6,6 +6,10 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+orchestrion = { path = "../orchestrion" }
 oxisynth = { version = "0.1.0", features = ["sf3"] }
 rodio = "0.19"
 ruscore-core = { path = "../ruscore-core" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Media_Audio", "Win32_Media_Multimedia"] }

@@ -3,6 +3,7 @@ use crate::icons::{icon_button, icon_text_button, Icon};
 use crate::{Backend, Theme};
 use super::palette_catalog::{Action, Art, Item, Section, Target, SECTIONS};
 use super::sidebar::{fit_glyph, grid_cell, key_letter, section, stacked_numerals, TIME_SIZE};
+use ruscore_core::tempo::tempo_words_at;
 use ruscore_core::{tempo_in_force, Duration, Step};
 
 /// Actions triggered from the MuseScore-style Note Input toolbar.
@@ -574,7 +575,31 @@ fn tempo_field(ui: &mut egui::Ui, backend: &mut Backend, bar: usize) {
     if new != now {
         backend.set_tempo(bar, new);
     }
+    tempo_words_field(ui, backend, bar);
     ui.add_space(4.0);
+}
+
+/// The words of the tempo mark, taken over when the field is left.
+fn tempo_words_field(ui: &mut egui::Ui, backend: &mut Backend, bar: usize) {
+    let now = tempo_words_at(backend.score(), bar).to_string();
+    let typing = ui.scope_id().with("tempo words");
+    // What is typed, and for which bar.
+    let draft: Option<(usize, String)> = ui.data(|d| d.get_temp(typing));
+    let (at, mut words) = draft.unwrap_or((bar, now));
+    let field = egui::TextEdit::singleline(&mut words).hint_text("Words, such as Allegro").desired_width(f32::INFINITY);
+    let response = ui.add(field).on_hover_text("Words in front of the tempo");
+    if response.has_focus() {
+        ui.data_mut(|d| d.insert_temp(typing, (at, words)));
+    } else if response.lost_focus() {
+        ui.data_mut(|d| d.remove::<(usize, String)>(typing));
+        let given_up = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        if !given_up && words.trim() != tempo_words_at(backend.score(), at) {
+            let what = format!("Tempo words changed in bar {}", at + 1);
+            backend.edit(&what, |app| app.set_tempo_words(at, &words));
+        }
+    } else {
+        ui.data_mut(|d| d.remove::<(usize, String)>(typing));
+    }
 }
 
 fn label_font() -> egui::FontId {

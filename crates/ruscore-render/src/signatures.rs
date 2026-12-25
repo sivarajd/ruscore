@@ -1,6 +1,6 @@
 //! Where the clefs, key and time signatures of a rendered page are, so they can be clicked.
 
-use crate::svg::{attr, has_class, number, walk, Element};
+use crate::svg::{walk, Element};
 use ruscore_core::{SignatureAddr, SignatureKind};
 
 /// The box of one drawn clef or signature, with the bar it is drawn at.
@@ -23,16 +23,16 @@ pub fn signature_bounds(svg: &str, staff_size: f32) -> Vec<SignatureBounds> {
     let mut headers: Vec<(usize, SignatureBounds)> = Vec::new();
     let mut staff_top = 0.0_f32;
     walk(svg, |e, open| {
-        if has_class(e.attrs, "acorde-measure-hit-region") {
+        if e.has_class("acorde-measure-hit-region") {
             let at = ["data-part", "data-staff", "data-measure", "data-system-row"];
-            let [Some(part), Some(staff), Some(measure), Some(row)] = at.map(|n| number(e.attrs, n))
+            let [Some(part), Some(staff), Some(measure), Some(row)] = at.map(|n| e.number(n))
             else {
                 return;
             };
             if row_starts.iter().all(|(r, _)| *r != row) {
                 row_starts.push((row, measure));
             }
-            let (y, height) = (number(e.attrs, "y"), number(e.attrs, "height"));
+            let (y, height) = (e.number("y"), e.number("height"));
             let (y, height) = (y.unwrap_or(0.0_f32), height.unwrap_or(4.0 * staff_size));
             out.extend(waiting.drain(..).map(|(kind, area)| {
                 let addr = SignatureAddr { kind, part, staff, measure };
@@ -40,15 +40,15 @@ pub fn signature_bounds(svg: &str, staff_size: f32) -> Vec<SignatureBounds> {
             }));
             return;
         }
-        let header = open.iter().find(|g| has_class(g.attrs, "acorde-staff-group"));
-        if header.is_some() && has_class(e.attrs, "acorde-staff-line") {
+        let header = open.iter().find(|g| g.has_class("acorde-staff-group"));
+        if header.is_some() && e.has_class("acorde-staff-line") {
             // Lines are written from the bottom up.
-            staff_top = number(e.attrs, "y1").unwrap_or(staff_top);
+            staff_top = e.number("y1").unwrap_or(staff_top);
         }
         let Some(kind) = kind_of(e, open) else { return };
         let Some(area) = ink(e) else { return };
         if let Some(group) = header {
-            let at = ["data-part", "data-staff", "data-row"].map(|n| number(group.attrs, n));
+            let at = ["data-part", "data-staff", "data-row"].map(|n| group.number(n));
             let [Some(part), Some(staff), Some(row)] = at else { return };
             let addr = SignatureAddr { kind, part, staff, measure: 0 };
             let new = boxed(addr, area, staff_top, 4.0 * staff_size, staff_size);
@@ -77,11 +77,11 @@ pub fn signature_bounds(svg: &str, staff_size: f32) -> Vec<SignatureBounds> {
 /// What a glyph belongs to. Clef changes inside a bar and reminders at a line's end are left
 /// out: the change itself can be clicked.
 fn kind_of(e: &Element, open: &[Element]) -> Option<SignatureKind> {
-    let within = |class: &str| open.iter().any(|g| has_class(g.attrs, class));
+    let within = |class: &str| open.iter().any(|g| g.has_class(class));
     if within("acorde-measure") || within("acorde-courtesy-clef") || e.tag == "g" {
         return None;
     }
-    if has_class(e.attrs, "acorde-clef") || within("acorde-clef") {
+    if e.has_class("acorde-clef") || within("acorde-clef") {
         Some(SignatureKind::Clef)
     } else if within("acorde-key-sig") {
         Some(SignatureKind::Key)
@@ -97,10 +97,10 @@ fn ink(e: &Element) -> Option<[f32; 4]> {
     if e.tag != "text" {
         return None;
     }
-    let size: f32 = number(e.attrs, "font-size")?;
-    let (x, y) = e.place.point(number(e.attrs, "x")?, number(e.attrs, "y")?);
+    let size: f32 = e.number("font-size")?;
+    let (x, y) = e.place.point(e.number("x")?, e.number("y")?);
     let space = size / 4.0 * e.place.scale;
-    let (left, right) = if attr(e.attrs, "text-anchor") == Some("middle") {
+    let (left, right) = if e.attr("text-anchor") == Some("middle") {
         (x - 0.8 * space, x + 0.8 * space)
     } else {
         (x, x + 2.6 * space)

@@ -1,6 +1,6 @@
 //! Noteheads in the color that a note has of its own.
 
-use crate::svg::{attr, has_class, walk};
+use crate::svg::walk;
 use ruscore_core::details::NoteDetails;
 use ruscore_core::Score;
 
@@ -20,8 +20,8 @@ pub fn color_notes(svg: String, score: &Score) -> String {
     }
     let mut found = Vec::new();
     walk(&svg, |element, around| {
-        if has_class(element.attrs, "acorde-notehead") {
-            let address = around.iter().rev().find_map(|e| attr(e.attrs, "data-note-addr"));
+        if element.has_class("acorde-notehead") {
+            let address = around.iter().rev().find_map(|e| e.attr("data-note-addr"));
             if let Some(color) = address.and_then(|a| color(score, a)) {
                 found.push((element.span.start + 1 + element.tag.len(), color));
             }

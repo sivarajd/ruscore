@@ -42,6 +42,48 @@ pub(crate) struct Element<'a> {
     /// Bytes of the element: the whole of a `<text>`, else its opening tag.
     pub span: std::ops::Range<usize>,
     pub place: Place,
+    /// `attrs` taken apart: every element is asked for many of them.
+    list: Vec<(&'a str, &'a str)>,
+}
+
+impl<'a> Element<'a> {
+    pub fn attr(&self, name: &str) -> Option<&'a str> {
+        self.list.iter().find(|(n, _)| *n == name).map(|(_, value)| *value)
+    }
+
+    pub fn number<T: std::str::FromStr>(&self, name: &str) -> Option<T> {
+        self.attr(name)?.parse().ok()
+    }
+
+    pub fn has_class(&self, class: &str) -> bool {
+        self.attr("class").is_some_and(|c| c.split_ascii_whitespace().any(|c| c == class))
+    }
+}
+
+/// The names and values in an opening tag.
+fn attributes(attrs: &str) -> Vec<(&str, &str)> {
+    let mut list = Vec::with_capacity(12);
+    let bytes = attrs.as_bytes();
+    let mut at = 0;
+    loop {
+        while bytes.get(at).is_some_and(u8::is_ascii_whitespace) {
+            at += 1;
+        }
+        let name = at;
+        while bytes.get(at).is_some_and(|b| *b != b'=') {
+            at += 1;
+        }
+        let (name, value) = (&attrs[name..at], at + 2);
+        if bytes.get(at + 1) != Some(&b'"') {
+            return list;
+        }
+        at = value;
+        while bytes.get(at).is_some_and(|b| *b != b'"') {
+            at += 1;
+        }
+        list.push((name, &attrs[value..at]));
+        at += 1;
+    }
 }
 
 pub(crate) fn attr<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
@@ -86,8 +128,8 @@ pub(crate) fn walk<'a>(svg: &'a str, mut visit: impl FnMut(&Element<'a>, &[Eleme
         let body = body.trim_end_matches('/');
         let (tag, attrs) = body.split_once(char::is_whitespace).unwrap_or((body, ""));
         let place = open.last().map_or(root, |e| e.place);
-        let place = attr(attrs, "transform").map_or(place, |t| place.with(t));
-        let mut element = Element { tag, attrs, text: "", span: start..end, place };
+        let mut element = Element { tag, attrs, text: "", span: start..end, place, list: attributes(attrs) };
+        element.place = element.attr("transform").map_or(place, |t| place.with(t));
         if tag == "text" && !closed {
             let close = svg[end..].find("</text>").map_or(end, |i| end + i);
             element.text = &svg[end..close];

@@ -178,7 +178,9 @@ pub fn engraved_score(score: &Score) -> Cow<'_, Score> {
     }
     // Views only keep what belongs to the file. With one, the renderer spaces piano staves worse.
     if !score.views.is_empty() {
-        out.to_mut().views.clear();
+        let page = out.to_mut();
+        page.views.clear();
+        crate::lyrics::keep_font(page, score);
     }
     if crate::mid_changes::has_words(score) {
         crate::mid_changes::write_words(out.to_mut());

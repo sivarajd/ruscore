@@ -72,7 +72,7 @@ impl EditorPage {
                 });
             }
             None => {
-                let (_, _, _, duration, dot_count, _) = self.palette.params();
+                let (_, duration, dot_count, _) = self.palette.params();
                 note.duration = duration;
                 note.dot_count = dot_count;
             }

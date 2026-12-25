@@ -228,3 +228,25 @@ impl Theme {
         }
     }
 }
+
+/// Make the title bar of the window dark or light.
+///
+/// egui asks for this too, but in a way that leaves the bar as it was until the window is next
+/// switched to, with the title in the new color: dark on dark, if RuScore is light and Windows is not.
+#[cfg(windows)]
+pub(crate) fn set_title_bar(frame: &eframe::Frame, dark: bool) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(window: isize, attribute: u32, value: *const i32, size: u32) -> i32;
+    }
+    const USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    let Ok(RawWindowHandle::Win32(window)) = frame.window_handle().map(|handle| handle.as_raw()) else {
+        return;
+    };
+    let value = i32::from(dark);
+    // SAFETY: the window is open during a frame, and `value` is as large as is said. Versions of
+    // Windows that do not know the attribute return an error and change nothing.
+    unsafe { DwmSetWindowAttribute(window.hwnd.get(), USE_IMMERSIVE_DARK_MODE, &value, size_of::<i32>() as u32) };
+}

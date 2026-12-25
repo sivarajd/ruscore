@@ -6,6 +6,7 @@ pub mod brackets;
 pub mod details;
 pub mod editing;
 pub mod instruments;
+pub mod lyrics;
 pub mod marks;
 pub mod mid_changes;
 pub mod mixer;

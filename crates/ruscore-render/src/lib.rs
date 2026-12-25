@@ -1,25 +1,32 @@
 mod colors;
 mod connectors;
 mod dynamics;
+mod fingerprint;
 mod lines;
 mod opening;
 mod long_rests;
 mod rows;
+mod sheet;
 mod signatures;
 mod svg;
 mod tab;
 mod texts;
 mod voices;
+mod words;
 
 pub use acorde_render_svg::*;
 pub use connectors::{bracket_bounds, BracketBounds};
 pub use lines::{sheet_layout, wide_sheet_layout};
-pub use rows::{only_systems, systems, System};
+pub use rows::{bar_bounds, only_systems, systems, BarBounds, System};
+pub use sheet::{without_part_labels, Margin, Sheet, SheetLine};
 pub use signatures::{signature_bounds, SignatureBounds};
+pub use words::{lyric_bounds, set_font_source, FontSource, LyricBounds};
 
+use ruscore_core::lyrics::lyrics_font;
 use ruscore_core::tempo::without_notes;
 use ruscore_core::Score;
 use ruscore_layout::{compute_layout, LayoutConfig, LayoutResult};
+use std::borrow::Cow;
 
 /// Default SMuFL engraving font family (MuseScore 4's Leland, SIL OFL 1.1).
 pub const DEFAULT_SMUFL_FONT: &str = "Leland";
@@ -97,8 +104,24 @@ pub fn render_svg_with_layout_config(
     layout: &LayoutResult,
     config: &SvgRenderConfig,
 ) -> Result<String, acorde_render_svg::RenderError> {
-    let score = &*opening::make_room(score, layout);
-    Ok(engrave(&voices::align(score, layout, config), layout, config)?.0)
+    let before = &*opening::make_room(score, layout, config);
+    let (score, page) = align(before, layout, config);
+    let (svg, _) = page.map_or_else(|| engine_page(&score, layout, config, before), Ok)?;
+    Ok(engrave(svg, &score, config).0)
+}
+
+/// What the renderer makes of a score, before anything is done to it here.
+type EnginePage = (String, RenderMetadata);
+
+/// [`voices::align`] for a whole page.
+fn align<'a>(score: &'a Score, layout: &LayoutResult, config: &SvgRenderConfig) -> (Cow<'a, Score>, Option<EnginePage>) {
+    voices::align(score, layout, config, &|_| true, &|s| engine_page(s, layout, config, score).ok(), |page| &page.1.address_bounds)
+}
+
+/// `before` is the score as it was before its notes were aligned. Its margins do not depend on
+/// which lines have been.
+fn engine_page(score: &Score, layout: &LayoutResult, config: &SvgRenderConfig, before: &Score) -> Result<EnginePage, RenderError> {
+    render_svg_with_margins(&without_notes(score), layout, config, before)
 }
 
 /// Render a page together with its size and hit-test bounds.
@@ -107,10 +130,11 @@ pub fn render_page(
     layout: &LayoutResult,
     config: &SvgRenderConfig,
 ) -> Result<(String, RenderMetadata), RenderError> {
-    let score = &*opening::make_room(score, layout);
-    let score = &*voices::align(score, layout, config);
-    let (svg, shifts, added) = engrave(score, layout, config)?;
-    let mut metadata = acorde_render_svg::render_svg_metadata_with_config(&without_notes(score), layout, config)?;
+    let before = &*opening::make_room(score, layout, config);
+    let (score, page) = align(before, layout, config);
+    let score = &*score;
+    let (svg, mut metadata) = page.map_or_else(|| engine_page(score, layout, config, before), Ok)?;
+    let (svg, shifts, added) = engrave(svg, score, config);
     let rows = rows::Rows::read(&svg);
     let shift = |measure| rows.of_measure(measure).and_then(|r| shifts.get(r)).copied().unwrap_or(0.0);
     for bound in &mut metadata.address_bounds {
@@ -124,12 +148,16 @@ pub fn render_page(
 
 /// The finished page, how far down each of its systems was moved to make room for marks, and how
 /// much wider than the renderer's own page it is, all of it on the left.
-fn engrave(
-    score: &Score,
-    layout: &LayoutResult,
-    config: &SvgRenderConfig,
-) -> Result<(String, Vec<f32>, f32), RenderError> {
-    let svg = acorde_render_svg::render_svg_with_layout_config(&without_notes(score), layout, config)?;
+fn engrave(svg: String, score: &Score, config: &SvgRenderConfig) -> (String, Vec<f32>, f32) {
+    let svg = complete(svg, score, config);
+    let (svg, shifts) = rows::spread(&svg, config.options().staff_size);
+    let (svg, added) = open_lines(&svg, config);
+    let svg = if added > 0.0 { rows::wider_left(&svg, added) } else { svg };
+    (apply_unicode_text_fonts(&svg), shifts, added)
+}
+
+/// The renderer's page with its marks and words as they should be, each still by its own system.
+fn complete(svg: String, score: &Score, config: &SvgRenderConfig) -> String {
     let space = config.options().staff_size;
     let svg = colors::color_notes(svg, score);
     // A line joining staves is named like the lines of a staff, which every step looks for.
@@ -140,16 +168,18 @@ fn engrave(
     let svg = dynamics::lower(svg, space);
     let svg = texts::lower_lyrics(&svg, space);
     let svg = texts::place_words(&svg, score, space);
-    let (svg, shifts) = rows::spread(&svg, space);
-    if matches!(config.glyph_source(), SvgGlyphSource::Smufl { .. }) {
-        let svg = join_clef_octaves(&svg);
-        let (shifted, outside) = shift_smufl_clefs_left(&svg, space);
-        let added = CLEF_GAP_SPACES * space + outside;
-        let shifted = rows::wider_left(&shifted, added);
-        Ok((apply_unicode_text_fonts(&shifted), shifts, added))
-    } else {
-        Ok((apply_unicode_text_fonts(&svg), shifts, 0.0))
+    words::set_font(&svg, lyrics_font(score).as_deref())
+}
+
+/// The page with the clefs and what is around them where they belong. Also returns how much
+/// further left than the page that reaches.
+fn open_lines(svg: &str, config: &SvgRenderConfig) -> (String, f32) {
+    let space = config.options().staff_size;
+    if !matches!(config.glyph_source(), SvgGlyphSource::Smufl { .. }) {
+        return (svg.to_string(), 0.0);
     }
+    let (shifted, outside) = shift_smufl_clefs_left(&join_clef_octaves(svg), space);
+    (shifted, CLEF_GAP_SPACES * space + outside)
 }
 
 /// Scale tempo marks up to a readable size. The renderer draws them at the size of a
@@ -477,11 +507,20 @@ impl rustybuzz::ttf_parser::OutlineBuilder for SvgPathBuilder {
 /// Shape an Indic `<text>` element into an SVG `<path>` using `rustybuzz` directly,
 /// bypassing `usvg 0.44`'s cluster-reordering bug that overlaps Tamil/Indic vowel signs.
 pub fn shape_indic_text_to_path(tag: &str, raw_text: &str) -> Option<String> {
+    shape_text_to_path(tag, raw_text, None)
+}
+
+/// As [`shape_indic_text_to_path`], in the font `name` if that has all the letters.
+fn shape_text_to_path(tag: &str, raw_text: &str, name: Option<&str>) -> Option<String> {
     let text = unescape_xml(raw_text);
     if !contains_indic(&text) {
         return None;
     }
-    let (font_bytes, face_index) = load_indic_font_data()?;
+    let own = name.and_then(|name| words::font_for(name, &text));
+    let (font_bytes, face_index) = match &own {
+        Some(font) => &**font,
+        None => load_indic_font_data()?,
+    };
     let face = rustybuzz::Face::from_slice(font_bytes, *face_index)?;
 
     let x: f32 = find_attr_after(tag, "<text", "x=\"")?.parse().ok()?;
@@ -491,7 +530,8 @@ pub fn shape_indic_text_to_path(tag: &str, raw_text: &str) -> Option<String> {
     let fill = find_attr_after(tag, "<text", "fill=\"").unwrap_or("black");
     let class_attr = find_attr_after(tag, "<text", "class=\"")
         .map(|c| format!(r#" class="{c}""#))
-        .unwrap_or_default();
+        .unwrap_or_default()
+        + &words::mark(tag);
 
     let mut buffer = rustybuzz::UnicodeBuffer::new();
     buffer.push_str(&text);

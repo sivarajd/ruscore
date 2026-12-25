@@ -3,6 +3,7 @@
 //! The renderer writes staff text at two thirds of a staff space, starting at the left of the
 //! bar whatever note it belongs to.
 
+pub(crate) use acorde_render_svg::text_width;
 use crate::rows::{group_end, moved, Rows};
 use crate::svg::{attr, has_class, number, walk, Element};
 use ruscore_core::tempo::{is_tempo_text, place_after, Gradual};
@@ -57,20 +58,6 @@ impl Area {
     }
 }
 
-/// Estimated width of `text` in a serif face at `size`.
-pub(crate) fn text_width(text: &str, size: f32) -> f32 {
-    let em: f32 = text
-        .chars()
-        .map(|c| match c {
-            'i' | 'j' | 'l' | 't' | 'f' | 'r' | '.' | ',' | ';' | ':' | '\'' | '|' | '(' | ')' | ' ' => 0.32,
-            'm' | 'M' | 'W' | 'w' => 0.85,
-            'A'..='Z' | '&' | '@' => 0.7,
-            _ => 0.5,
-        })
-        .sum();
-    em * size
-}
-
 /// A line or tempo mark that moves as it is.
 struct Block {
     span: Range<usize>,
@@ -82,12 +69,29 @@ struct Block {
     paired: bool,
 }
 
+/// Places that are drawn on, by system.
+#[derive(Default)]
+struct Taken(Vec<Vec<Area>>);
+
+impl Taken {
+    fn push(&mut self, row: usize, area: Area) {
+        if self.0.len() <= row {
+            self.0.resize_with(row + 1, Vec::new);
+        }
+        self.0[row].push(area);
+    }
+
+    fn of(&self, row: usize) -> &[Area] {
+        self.0.get(row).map_or(&[], Vec::as_slice)
+    }
+}
+
 /// How far to move `area` away from the staff until it touches nothing drawn in its system.
-fn clearance(area: &Area, row: usize, below: bool, taken: &[(usize, Area)], space: f32) -> f32 {
+fn clearance(area: &Area, row: usize, below: bool, taken: &Taken, space: f32) -> f32 {
     let step = if below { 0.4 } else { -0.4 } * space;
     let free = |dy: f32| {
         let area = area.moved(dy);
-        !taken.iter().any(|(r, t)| *r == row && t.hits(&area))
+        !taken.of(row).iter().any(|t| t.hits(&area))
     };
     (0..60).map(|i| i as f32 * step).find(|dy| free(*dy)).unwrap_or(0.0)
 }
@@ -130,6 +134,12 @@ impl Word<'_> {
             pad,
         )
     }
+}
+
+/// The last bar of the dashed line behind `text` in `bar`, if it has one.
+pub(crate) fn tempo_line_end(score: &Score, bar: usize, text: &StyledText) -> Option<usize> {
+    let gradual = Gradual::of(text).filter(|g| g.line)?;
+    Some(place_after(score, (bar, text.position_beats.unwrap_or(0.0)), gradual.beats).0)
 }
 
 /// Where a dashed line has to go to show how long a gradual change lasts.
@@ -253,17 +263,17 @@ pub(crate) fn place_words(svg: &str, score: &Score, space: f32) -> String {
     let mut notes: HashMap<[usize; 5], f32> = HashMap::new();
     let mut bars: HashMap<[usize; 3], [f32; 3]> = HashMap::new();
     walk(svg, |e, open| {
-        if has_class(e.attrs, "acorde-measure-hit-region") {
-            let at = ["data-part", "data-staff", "data-measure"].map(|n| number(e.attrs, n));
-            let edge = number::<f32>(e.attrs, "x").zip(number::<f32>(e.attrs, "width"));
+        if e.has_class("acorde-measure-hit-region") {
+            let at = ["data-part", "data-staff", "data-measure"].map(|n| e.number(n));
+            let edge = e.number::<f32>("x").zip(e.number::<f32>("width"));
             if let ([Some(p), Some(s), Some(m)], Some((x, width))) = (at, edge) {
-                bars.insert([p, s, m], [x, number(e.attrs, "y").unwrap_or(0.0), x + width]);
+                bars.insert([p, s, m], [x, e.number("y").unwrap_or(0.0), x + width]);
             }
         }
-        let note = open.iter().rev().find_map(|g| attr(g.attrs, "data-note-addr"));
-        if let (Some(at), Some(x)) = (note.and_then(address), number::<f32>(e.attrs, "x")) {
+        let note = open.iter().rev().find_map(|g| g.attr("data-note-addr"));
+        if let (Some(at), Some(x)) = (note.and_then(address), e.number::<f32>("x")) {
             // Accidentals come before the head, so the head's place wins.
-            if has_class(e.attrs, "acorde-notehead") {
+            if e.has_class("acorde-notehead") {
                 notes.insert(at, x);
             } else {
                 notes.entry(at).or_insert(x);
@@ -272,7 +282,7 @@ pub(crate) fn place_words(svg: &str, score: &Score, space: f32) -> String {
     });
 
     let mut words: Vec<Word> = Vec::new();
-    let mut taken: Vec<(usize, Area)> = Vec::new();
+    let mut taken = Taken::default();
     let mut blocks: Vec<Block> = Vec::new();
     let rows = Rows::read(svg);
     let spans = Spans { score, notes: &notes, bars: &bars, rows: &rows, space };
@@ -280,14 +290,14 @@ pub(crate) fn place_words(svg: &str, score: &Score, space: f32) -> String {
     let mut frame: Option<Range<usize>> = None;
     walk(svg, |e, open| {
         let Some(area) = drawn_area(e, space) else {
-            if has_class(e.attrs, "acorde-text-enclosure") {
+            if e.has_class("acorde-text-enclosure") {
                 frame = Some(e.span.clone());
             }
             return;
         };
         let row = rows.of(e, open, &area);
         let is_block = |g: &&Element| {
-            ["acorde-metronome", "acorde-ottava", "acorde-pedal"].iter().any(|c| has_class(g.attrs, c))
+            ["acorde-metronome", "acorde-ottava", "acorde-pedal"].iter().any(|c| g.has_class(c))
         };
         if let Some(group) = open.iter().find(is_block) {
             match blocks.iter_mut().find(|b| b.span.start == group.span.start) {
@@ -295,7 +305,7 @@ pub(crate) fn place_words(svg: &str, score: &Score, space: f32) -> String {
                 None => blocks.push(Block {
                     span: group.span.start..group_end(svg, group.span.start),
                     area,
-                    below: attr(group.attrs, "data-above") == Some("false"),
+                    below: group.attr("data-above") == Some("false"),
                     row,
                     dy: 0.0,
                     paired: false,
@@ -303,13 +313,13 @@ pub(crate) fn place_words(svg: &str, score: &Score, space: f32) -> String {
             }
             return;
         }
-        let is_text = has_class(e.attrs, "acorde-measure-text") && !e.text.trim().is_empty();
+        let is_text = e.has_class("acorde-measure-text") && !e.text.trim().is_empty();
         let word = |x, size: f32, below| Word {
             span: e.span.clone(),
             attrs: e.attrs,
             text: e.text,
             x,
-            baseline: number(e.attrs, "y").unwrap_or(0.0),
+            baseline: e.number("y").unwrap_or(0.0),
             size: size * space,
             below,
             enclosed: false,
@@ -319,16 +329,16 @@ pub(crate) fn place_words(svg: &str, score: &Score, space: f32) -> String {
             more_lines: Vec::new(),
             row,
         };
-        let x: f32 = number(e.attrs, "x").unwrap_or(0.0);
+        let x: f32 = e.number("x").unwrap_or(0.0);
         if is_text {
             let names = ["data-part", "data-staff", "data-measure", "data-text-index"];
-            let at = names.map(|n| number::<usize>(e.attrs, n).unwrap_or(usize::MAX));
+            let at = names.map(|n| e.number::<usize>(n).unwrap_or(usize::MAX));
             let (styled, note_x) = anchor(score, at, &notes);
-            let rehearsal = has_class(e.attrs, "acorde-measure-text-rehearsal-mark");
+            let rehearsal = e.has_class("acorde-measure-text-rehearsal-mark");
             let below = styled
                 .as_ref()
                 .and_then(|t| t.placement.as_deref())
-                .map_or(has_class(e.attrs, "acorde-measure-text-expression"), |p| p == "below");
+                .map_or(e.has_class("acorde-measure-text-expression"), |p| p == "below");
             let mut w = word(x, if rehearsal { REHEARSAL } else { TEXT }, below);
             w.bold = says_tempo(score, at, styled.as_ref(), e.text);
             if let Some(gradual) = styled.as_ref().and_then(Gradual::of).filter(|g| g.line) {
@@ -347,20 +357,20 @@ pub(crate) fn place_words(svg: &str, score: &Score, space: f32) -> String {
                 let end = bars.get(&[at[0], at[1], at[2]]).map_or(x, |edges| edges[2]);
                 w.x = end - text_width(e.text.trim(), w.size) - 0.3 * space;
             }
-            w.enclosed = attr(e.attrs, "data-acorde-enclosure").is_some();
+            w.enclosed = e.attr("data-acorde-enclosure").is_some();
             if w.enclosed {
                 frames.extend(frame.take());
             }
             words.push(w);
-        } else if has_class(e.attrs, "acorde-chord-symbol") {
+        } else if e.has_class("acorde-chord-symbol") {
             words.push(word(x, CHORD, false));
         } else {
             let hidden = open.iter().any(|g| g.tag == "defs");
-            let grown = has_class(e.attrs, "acorde-fingering");
+            let grown = e.has_class("acorde-fingering");
             if grown {
-                taken.push((row, word(x, FINGERING, false).area(space)));
+                taken.push(row, word(x, FINGERING, false).area(space));
             } else if !hidden {
-                taken.push((row, area));
+                taken.push(row, area);
             }
         }
     });
@@ -377,7 +387,7 @@ pub(crate) fn place_words(svg: &str, score: &Score, space: f32) -> String {
     }
     for block in blocks.iter_mut().filter(|b| !b.paired) {
         block.dy = clearance(&block.area, block.row, block.below, &taken, space);
-        taken.push((block.row, block.area.moved(block.dy)));
+        taken.push(block.row, block.area.moved(block.dy));
     }
     let mut order: Vec<usize> = (0..words.len()).collect();
     order.sort_by_key(|&i| !has_class(words[i].attrs, "acorde-chord-symbol"));
@@ -386,10 +396,10 @@ pub(crate) fn place_words(svg: &str, score: &Score, space: f32) -> String {
         let area = word.area(space);
         let dy = clearance(&area, word.row, word.below, &taken, space);
         word.baseline += dy;
-        taken.push((word.row, area.moved(dy)));
+        taken.push(word.row, area.moved(dy));
         for line in &mut word.more_lines {
             line.dy = clearance(&line.area, line.row, false, &taken, space);
-            taken.push((line.row, line.area.moved(line.dy)));
+            taken.push(line.row, line.area.moved(line.dy));
         }
     }
 
@@ -399,6 +409,8 @@ pub(crate) fn place_words(svg: &str, score: &Score, space: f32) -> String {
         let new = moved(&svg[b.span.clone()], b.dy);
         (b.span.clone(), new)
     }));
+    // These are not part of the bar their words are in, which may move without them.
+    let mut on_later_rows = String::new();
     for w in &words {
         let area = w.area(space);
         let mut out = String::new();
@@ -429,16 +441,19 @@ pub(crate) fn place_words(svg: &str, score: &Score, space: f32) -> String {
         }
         for line in &w.more_lines {
             let y = (line.area.top + line.area.bottom) / 2.0 + line.dy;
-            out += &dashes(line.area.left, line.area.right, y, line.row, space);
+            on_later_rows += &dashes(line.area.left, line.area.right, y, line.row, space);
         }
         edits.push((w.span.clone(), out));
     }
     walk(svg, |e, _| {
-        if has_class(e.attrs, "acorde-fingering") {
+        if e.has_class("acorde-fingering") {
             let attrs = with_number(e.attrs, "font-size", FINGERING * space);
             edits.push((e.span.clone(), format!("<text {attrs}>{}</text>", e.text)));
         }
     });
+    if let Some(end) = svg.rfind("</g></svg>") {
+        edits.push((end..end, on_later_rows));
+    }
     edits.sort_by_key(|(span, _)| span.start);
     let mut out = String::with_capacity(svg.len() + 256);
     let mut at = 0;
@@ -507,22 +522,22 @@ pub(crate) fn lower_lyrics(svg: &str, space: f32) -> String {
     walk(svg, |e, open| {
         let Some(area) = drawn_area(e, space) else { return };
         let staff = |g: &Element| {
-            let named = number(g.attrs, "data-part").zip(number(g.attrs, "data-staff"));
-            let start = attr(g.attrs, "data-start-note-addr").and_then(address);
+            let named = g.number("data-part").zip(g.number("data-staff"));
+            let start = g.attr("data-start-note-addr").and_then(address);
             named.or(start.map(|a| (a[0], a[1])))
         };
         let Some((part, staff)) = staff(e).or_else(|| open.iter().rev().find_map(staff)) else {
             return;
         };
         let line = (part, staff, rows.of(e, open, &area));
-        if open.iter().any(|g| has_class(g.attrs, "acorde-note")) || has_class(e.attrs, "acorde-beam") {
+        if open.iter().any(|g| g.has_class("acorde-note")) || e.has_class("acorde-beam") {
             ink.push((line, area));
             return;
         }
-        if has_class(e.attrs, "acorde-lyric") || has_class(e.attrs, "acorde-lyric-verse") {
+        if e.has_class("acorde-lyric") || e.has_class("acorde-lyric-verse") {
             words.entry(line).or_default().push(area);
         }
-        if e.place.scale == 1.0 && !has_class(e.attrs, "acorde-staff-line") {
+        if e.place.scale == 1.0 && !e.has_class("acorde-staff-line") {
             under.push((line, area, e.span.clone()));
         }
     });
@@ -571,29 +586,30 @@ fn with_number(attrs: &str, name: &str, value: f32) -> String {
 
 /// Where an element left ink that words must keep clear of.
 pub(crate) fn drawn_area(e: &Element, space: f32) -> Option<Area> {
-    if ["acorde-measure-hit-region", "acorde-text-enclosure", "acorde-barline"]
-        .iter()
-        .any(|c| has_class(e.attrs, c))
+    let classes = e.attr("class").unwrap_or_default();
+    if classes
+        .split_whitespace()
+        .any(|c| matches!(c, "acorde-measure-hit-region" | "acorde-text-enclosure" | "acorde-barline"))
     {
         return None;
     }
-    let n = |name: &str| number::<f32>(e.attrs, name);
+    let n = |name: &str| e.number::<f32>(name);
     let area = |a: (f32, f32), b: (f32, f32), grow: f32| {
         Some(Area::new(e.place.point(a.0, a.1), e.place.point(b.0, b.1), grow))
     };
     match e.tag {
         "text" => {
             let (x, y, size) = (n("x")?, n("y")?, n("font-size")?);
-            let music = attr(e.attrs, "font-family") == Some(crate::DEFAULT_SMUFL_FONT);
+            let music = e.attr("font-family") == Some(crate::DEFAULT_SMUFL_FONT);
             if music {
                 // Four staff spaces to the em; most glyphs are about one space round.
                 let reach = size / 4.0;
-                let middle = attr(e.attrs, "text-anchor") == Some("middle");
+                let middle = e.attr("text-anchor") == Some("middle");
                 let left = if middle { x - 0.6 * reach } else { x };
                 return area((left, y - 0.6 * reach), (left + 1.3 * reach, y + 0.6 * reach), 0.0);
             }
             let width = text_width(e.text.trim(), size);
-            let left = match attr(e.attrs, "text-anchor") {
+            let left = match e.attr("text-anchor") {
                 Some("middle") => x - width / 2.0,
                 Some("end") => x - width,
                 _ => x,
@@ -609,8 +625,12 @@ pub(crate) fn drawn_area(e: &Element, space: f32) -> Option<Area> {
             let (x, y, rx, ry) = (n("cx")?, n("cy")?, n("rx")?, n("ry")?);
             area((x - rx, y - ry), (x + rx, y + ry), 0.0)
         }
+        "circle" => {
+            let (x, y, r) = (n("cx")?, n("cy")?, n("r")?);
+            area((x - r, y - r), (x + r, y + r), 0.0)
+        }
         "path" | "polygon" => {
-            let shape = attr(e.attrs, "d").or_else(|| attr(e.attrs, "points"))?;
+            let shape = e.attr("d").or_else(|| e.attr("points"))?;
             // A brace or a page-wide shape says nothing about the space above a note.
             let mut numbers = shape
                 .split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
@@ -652,7 +672,7 @@ mod tests {
         let mut out = None;
         walk(svg, |e, _| {
             if e.tag == "text" && e.text.trim() == text {
-                let n = |name| number(e.attrs, name).unwrap();
+                let n = |name| e.number(name).unwrap();
                 let (x, y) = e.place.point(n("x"), n("y"));
                 out = Some((x, y, n("font-size")));
             }
@@ -673,7 +693,7 @@ mod tests {
         let mut out = Vec::new();
         walk(svg, |e, _| {
             if e.attrs.contains("acorde-tempo-line") {
-                let n = |name| number(e.attrs, name).unwrap();
+                let n = |name| e.number(name).unwrap();
                 out.push((n("data-row") as usize, n("x1"), n("x2"), n("y1")));
             }
         });
@@ -741,9 +761,9 @@ mod tests {
         let (svg, _) = page(&AppScore::new_with_score(score));
         let mut stem: f32 = 0.0;
         walk(&svg, |e, open| {
-            let first_bar = open.iter().any(|g| attr(g.attrs, "data-measure") == Some("0"));
-            if first_bar && has_class(e.attrs, "acorde-stem") {
-                let end = |name| number::<f32>(e.attrs, name).unwrap();
+            let first_bar = open.iter().any(|g| g.attr("data-measure") == Some("0"));
+            if first_bar && e.has_class("acorde-stem") {
+                let end = |name| e.number::<f32>(name).unwrap();
                 stem = stem.max(end("y1")).max(end("y2"));
             }
         });
@@ -784,8 +804,8 @@ mod tests {
         // The drawn heads moved as far as their boxes.
         let mut heads = Vec::new();
         walk(&svg, |e, _| {
-            if has_class(e.attrs, "acorde-notehead") {
-                heads.push(number::<f32>(e.attrs, "y").unwrap());
+            if e.has_class("acorde-notehead") {
+                heads.push(e.number::<f32>("y").unwrap());
             }
         });
         assert!((heads[16] - heads[0] - (row(&notes, 4) - row(&notes, 0))).abs() < 0.1);

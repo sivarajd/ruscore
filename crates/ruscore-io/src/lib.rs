@@ -8,6 +8,7 @@ mod mscx_details;
 mod mscx_drums;
 mod mscx_marks;
 mod mscx_mix;
+mod mscx_names;
 mod mscx_tab;
 mod mscx_tempo;
 
@@ -52,6 +53,7 @@ fn import_bytes(bytes: &[u8], extension: &str) -> Result<Score> {
             let mut score = acorde_io::parse_mscx(&text)?;
             mscx_tab::restore(&mut score, &text);
             mscx_drums::restore(&mut score);
+            mscx_names::restore(&mut score, &text);
             mscx_changes::restore(&mut score, &text);
             mscx_marks::restore(&mut score, &text);
             mscx_mix::restore(&mut score, &text, None);
@@ -64,6 +66,7 @@ fn import_bytes(bytes: &[u8], extension: &str) -> Result<Score> {
             let mut score = acorde_io::parse_mscx(&text)?;
             mscx_tab::restore(&mut score, &text);
             mscx_drums::restore(&mut score);
+            mscx_names::restore(&mut score, &text);
             mscx_changes::restore(&mut score, &text);
             mscx_marks::restore(&mut score, &text);
             mscx_mix::restore(&mut score, &text, mscx_tab::audio_settings(bytes).as_deref());
@@ -112,26 +115,23 @@ fn export_bytes(score: &Score, extension: &str) -> Result<Vec<u8>> {
             mscx_tempo::write(&mut xml, &score);
             mscx_mix::write(&mut xml, &score);
             mscx_changes::write(&mut xml, &score);
+            mscx_names::write(&mut xml, &score);
             mscx_details::write(&mut xml, &score, true);
             xml.into()
         }
         "mscz" => {
             let score = with_opening_signatures(score);
             let mixed = mscx_mix::needed(&score);
-            let detailed = mscx_details::needed(&score) || mscx_changes::needed(&score) || mscx_drums::needed(&score) || mscx_marks::needed(&score) || mscx_tempo::needed(&score);
-            if mixed || detailed || mscx_tab::has_tab(&score) {
-                let mut xml = mscx_tab::serialize(&mscx_tempo::without_marks(&mscx_changes::without_counts(&score)))?;
-                mscx_drums::write(&mut xml, &score);
-                mscx_marks::write(&mut xml, &score);
-                mscx_tempo::write(&mut xml, &score);
-                mscx_mix::write(&mut xml, &score);
-                mscx_changes::write(&mut xml, &score);
-                mscx_details::write(&mut xml, &score, false);
-                let settings = mixed.then(|| mscx_mix::audio_settings(&score));
-                mscx_tab::pack_mscz(&xml, settings.as_deref(), file_detail(&score, STYLE))?
-            } else {
-                acorde_io::serialize_mscz(&score)?
-            }
+            let mut xml = mscx_tab::serialize(&mscx_tempo::without_marks(&mscx_changes::without_counts(&score)))?;
+            mscx_drums::write(&mut xml, &score);
+            mscx_marks::write(&mut xml, &score);
+            mscx_tempo::write(&mut xml, &score);
+            mscx_mix::write(&mut xml, &score);
+            mscx_changes::write(&mut xml, &score);
+            mscx_names::write(&mut xml, &score);
+            mscx_details::write(&mut xml, &score, false);
+            let settings = mixed.then(|| mscx_mix::audio_settings(&score));
+            mscx_tab::pack_mscz(&xml, settings.as_deref(), file_detail(&score, STYLE))?
         }
         "mid" | "midi" => {
             let score = without_doubled_tabs(score);

@@ -138,12 +138,6 @@ pub fn restore(score: &mut Score, text: &str, style: Option<String>) {
     }
 }
 
-/// Whether `score` has details only this module can write.
-pub fn needed(score: &Score) -> bool {
-    let moving = score.parts.iter().any(|p| as_text(p).is_some());
-    moving || file_details(score, "").next().is_some() || chords(score).any(|n| NoteDetails::of(n) != NoteDetails::default())
-}
-
 fn escaped(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
@@ -238,6 +232,21 @@ mod tests {
         <TremoloSingleChord><subtype>r16</subtype></TremoloSingleChord></Chord>\
         <Chord><durationType>half</durationType><Note><pitch>62</pitch><tpc>16</tpc></Note></Chord>\
         </voice></Measure></Staff></Score></museScore>";
+
+    #[test]
+    fn a_chosen_lyrics_font_is_saved_for_musescore() {
+        use ruscore_core::lyrics::lyrics_font;
+        // One score from a file with a style, and a new one without.
+        for score in [import_bytes(FILE.as_bytes(), "mscx").unwrap(), Score::new("T", 120, 4, 4, 0, 1)] {
+            let mut app = ruscore_core::AppScore::new_with_score(score);
+            app.set_lyrics_font(Some("Comic Sans MS")).unwrap();
+            for extension in ["mscx", "mscz"] {
+                let back = import_bytes(&export_bytes(app.score(), extension).unwrap(), extension).unwrap();
+                assert_eq!(lyrics_font(&back).as_deref(), Some("Comic Sans MS"), "{extension}");
+                assert_eq!(style_setting(&back, "lyricsEvenFontFace"), Some("Comic Sans MS"));
+            }
+        }
+    }
 
     #[test]
     fn details_come_back_from_both_kinds_of_file() {

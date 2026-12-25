@@ -1,6 +1,6 @@
 //! The brackets and braces left of the staves they join.
 
-use crate::svg::{attr, number, walk};
+use crate::svg::walk;
 use crate::DEFAULT_SMUFL_FONT;
 use ruscore_core::brackets::{drawn_brackets, BracketSpan};
 use ruscore_core::Score;
@@ -52,8 +52,8 @@ pub struct BracketBounds {
 pub fn bracket_bounds(svg: &str, score: &Score) -> Vec<BracketBounds> {
     let mut boxes = Vec::new();
     walk(svg, |e, _| {
-        if attr(e.attrs, "class") == Some(AREA) {
-            let n = |name| number::<f32>(e.attrs, name).unwrap_or(0.0);
+        if e.attr("class") == Some(AREA) {
+            let n = |name| e.number::<f32>(name).unwrap_or(0.0);
             let (x, y) = e.place.point(n("x"), n("y"));
             boxes.push((x, y, n("width"), n("height")));
         }
@@ -124,11 +124,11 @@ fn find(svg: &str) -> Vec<Connector> {
         if e.tag != "path" {
             return;
         }
-        let class = attr(e.attrs, "class").unwrap_or_default();
+        let class = e.attr("class").unwrap_or_default();
         let Some(class) = CLASSES.into_iter().find(|c| *c == class) else {
             return;
         };
-        if let Some((top, bottom)) = attr(e.attrs, "d").and_then(extent) {
+        if let Some((top, bottom)) = e.attr("d").and_then(extent) {
             out.push(Connector { span: e.span.clone(), class, top, bottom, out: 0.0 });
         }
     });
@@ -220,10 +220,10 @@ fn lift_numbers(svg: &str, tips: &[f32], space: f32) -> String {
     let mut out = String::with_capacity(svg.len());
     let mut done = 0;
     walk(svg, |e, _| {
-        if attr(e.attrs, "class") != Some("acorde-measure-number") {
+        if e.attr("class") != Some("acorde-measure-number") {
             return;
         }
-        let Some(old) = attr(e.attrs, "y") else { return };
+        let Some(old) = e.attr("y") else { return };
         let Ok(y) = old.parse::<f32>() else { return };
         if tips.iter().any(|top| (0.0..2.5 * space).contains(&(top - y))) {
             let new = format!(" y=\"{:.2}\"", y - NUMBER_LIFT * space);
@@ -248,10 +248,10 @@ mod tests {
         let (svg, _) = render_page(score, &layout, &sheet_config_with_bars(4)).unwrap();
         let (mut out, mut staves) = (Vec::new(), f32::MAX);
         walk(&svg, |e, _| {
-            let class = attr(e.attrs, "class").unwrap_or_default();
-            let x = |name| attr(e.attrs, name).and_then(|v| v.parse::<f32>().ok());
+            let class = e.attr("class").unwrap_or_default();
+            let x = |name| e.attr(name).and_then(|v| v.parse::<f32>().ok());
             if CLASSES.contains(&class) {
-                let start = attr(e.attrs, "d").map(|d| {
+                let start = e.attr("d").map(|d| {
                     let xs = d.split_whitespace().filter_map(|p| p.split_once(',')?.0.parse().ok());
                     xs.fold(f32::MAX, f32::min)
                 });
@@ -322,8 +322,8 @@ mod tests {
             let (svg, _) = render_page(&score, &layout, &sheet_config_with_bars(4)).unwrap();
             let mut ys = Vec::new();
             walk(&svg, |e, _| {
-                if attr(e.attrs, "class") == Some("acorde-measure-number") {
-                    ys.push(attr(e.attrs, "y").unwrap().parse::<f32>().unwrap());
+                if e.attr("class") == Some("acorde-measure-number") {
+                    ys.push(e.attr("y").unwrap().parse::<f32>().unwrap());
                 }
             });
             ys

@@ -324,16 +324,6 @@ fn put_mark(bar: &mut Measure, beat: f64, bpm: f64, says: Says) {
 
 // ── writing ────────────────────────────────────────────────────────────────────────────
 
-/// Whether `score` has marks only this module can write.
-pub fn needed(score: &Score) -> bool {
-    staves(score).flat_map(|s| &s.measures).any(|m| {
-        m.metronome_mark.is_some()
-            || m.tempo_text.is_some()
-            || !m.tempo_changes.is_empty()
-            || m.texts.iter().any(|t| Gradual::of(t).is_some() || t.metronome.is_some())
-    })
-}
-
 /// `score` without the texts that [`write`] adds, which the engine would write as staff text.
 pub fn without_marks(score: &Score) -> Score {
     let mut out = score.clone();

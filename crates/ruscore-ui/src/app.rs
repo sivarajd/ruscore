@@ -36,6 +36,11 @@ pub struct RuScoreApp {
     /// Listens for MIDI keyboards from the first frame on.
     keyboards: Option<Keyboards>,
     allow_close: bool,
+    /// What the title bar shows.
+    window_title: String,
+    /// Whether the title bar was made dark or light.
+    #[cfg(windows)]
+    dark_title_bar: Option<bool>,
 }
 
 impl RuScoreApp {
@@ -52,10 +57,12 @@ impl RuScoreApp {
         let draft_lily = backend.settings().lilypond_path.clone();
         let draft_sf = backend.settings().soundfont_path.clone();
         let show_recovery = Backend::has_recovery_file();
+        let mut editor_page = EditorPage::new();
+        editor_page.set_insert_mode(backend.settings().insert_mode);
         Self {
             backend,
             start_page: StartPage::new(),
-            editor_page: EditorPage::new(),
+            editor_page,
             transport: Transport::new(),
             show_start: true,
             show_shortcuts: false,
@@ -70,6 +77,27 @@ impl RuScoreApp {
             settings_draft_soundfont: draft_sf,
             keyboards: None,
             allow_close: false,
+            window_title: String::new(),
+            #[cfg(windows)]
+            dark_title_bar: None,
+        }
+    }
+
+    /// Show the open file in the title bar, with a star while it has unsaved changes.
+    fn update_window_title(&mut self, ctx: &egui::Context) {
+        let file = self.backend.current_path().and_then(|path| path.file_name());
+        let title = match file {
+            None if self.show_start && !self.backend.is_dirty() => "RuScore".to_string(),
+            file => {
+                let name = file.map_or("Untitled".into(), |name| name.to_string_lossy());
+                let star = if self.backend.is_dirty() { "*" } else { "" };
+                format!("{name}{star} - RuScore")
+            }
+        };
+        // Every command to the window makes it draw another frame.
+        if title != self.window_title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.window_title = title;
         }
     }
 
@@ -329,6 +357,14 @@ impl RuScoreApp {
 
 impl eframe::App for RuScoreApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        #[cfg(windows)]
+        {
+            let dark = ui.visuals().dark_mode;
+            if self.dark_title_bar != Some(dark) {
+                self.dark_title_bar = Some(dark);
+                crate::theme::set_title_bar(_frame, dark);
+            }
+        }
         self.backend.poll_background_tasks();
         if self.backend.is_waiting() {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
@@ -559,8 +595,12 @@ impl eframe::App for RuScoreApp {
                 }
 
                 ui.add_space(16.0);
-                settings_heading(ui, "Note sounds", "Playback and the on-screen piano are not affected.");
                 let mut next = self.backend.settings().clone();
+                settings_heading(ui, "Note entry", "Without this, press N before typing notes.");
+                ui.checkbox(&mut next.type_to_enter, "Typing A\u{2013}G starts note input");
+
+                ui.add_space(16.0);
+                settings_heading(ui, "Note sounds", "Playback and the on-screen piano are not affected.");
                 ui.checkbox(&mut next.mute_entry, "Mute notes while typing, editing or selecting");
 
                 ui.add_space(16.0);
@@ -725,6 +765,7 @@ impl eframe::App for RuScoreApp {
         self.show_new_score_wizard(ui.ctx());
         self.show_unsaved_dialog(ui.ctx());
         self.show_overwrite_dialog(ui.ctx());
+        self.update_window_title(ui.ctx());
     }
 }
 
@@ -838,6 +879,27 @@ mod tests {
         assert!(!app.backend.is_dirty() && app.allow_close);
         assert_eq!(app.pending_action, None);
         assert!(!std::fs::read_to_string(&path).unwrap().contains("pageWidth"));
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn the_title_bar_names_the_open_file() {
+        let ctx = egui::Context::default();
+        let mut app = RuScoreApp::with_backend(Backend::new());
+        app.update_window_title(&ctx);
+        assert_eq!(app.window_title, "RuScore");
+        app.show_start = false;
+        app.update_window_title(&ctx);
+        assert_eq!(app.window_title, "Untitled - RuScore");
+
+        let path = std::env::temp_dir().join(format!("ruscore title {}.mscz", std::process::id()));
+        app.backend.save_score(&path).unwrap();
+        app.update_window_title(&ctx);
+        let name = path.file_name().unwrap().to_string_lossy();
+        assert_eq!(app.window_title, format!("{name} - RuScore"));
+        app.backend.append_measure();
+        app.update_window_title(&ctx);
+        assert_eq!(app.window_title, format!("{name}* - RuScore"));
         std::fs::remove_file(&path).ok();
     }
 }

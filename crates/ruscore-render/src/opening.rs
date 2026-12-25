@@ -1,6 +1,7 @@
 //! Room between a barline and the accidentals of the notes right after it. The renderer sets
 //! them so close that they touch.
 
+use crate::SvgRenderConfig;
 use ruscore_core::Score;
 use ruscore_layout::LayoutResult;
 use std::borrow::Cow;
@@ -10,7 +11,11 @@ use std::collections::HashSet;
 ///
 /// The renderer leaves such room for a tie that comes in from nowhere. A mark for one after the
 /// last pitch of a chord makes the room, and nothing is drawn.
-pub fn make_room<'a>(score: &'a Score, layout: &LayoutResult) -> Cow<'a, Score> {
+pub fn make_room<'a>(score: &'a Score, layout: &LayoutResult, config: &SvgRenderConfig) -> Cow<'a, Score> {
+    if config.measure_spacing().is_some() {
+        // Bars spaced by us have the room.
+        return Cow::Borrowed(score);
+    }
     let mandatory = layout.accidentals.iter().map(|a| (a.part, a.staff, a.measure, a.voice, a.note_index));
     let courtesy = layout.courtesy_accidentals.iter();
     let courtesy = courtesy.map(|a| (a.part, a.staff, a.measure, a.voice, a.note_index));
@@ -37,7 +42,7 @@ pub fn make_room<'a>(score: &'a Score, layout: &LayoutResult) -> Cow<'a, Score> 
 
 #[cfg(test)]
 mod tests {
-    use crate::svg::{has_class, number, walk};
+    use crate::svg::walk;
     use ruscore_core::{Duration, Note, Pitch, Score, Step};
 
     #[test]
@@ -51,10 +56,10 @@ mod tests {
         let (svg, _) = crate::render_page(&score, &layout, &config).unwrap();
         let (mut barline, mut sign, mut ties) = (f32::MAX, None, 0);
         walk(&svg, |e, _| {
-            let x = |name| number::<f32>(e.attrs, name).map(|x| e.place.point(x, 0.0).0);
-            if has_class(e.attrs, "acorde-barline") {
+            let x = |name| e.number::<f32>(name).map(|x| e.place.point(x, 0.0).0);
+            if e.has_class("acorde-barline") {
                 barline = barline.min(x("x1").unwrap());
-            } else if has_class(e.attrs, "acorde-accidental") {
+            } else if e.has_class("acorde-accidental") {
                 sign = sign.or(x("data-x"));
             }
             ties += usize::from(e.attrs.contains("tie"));

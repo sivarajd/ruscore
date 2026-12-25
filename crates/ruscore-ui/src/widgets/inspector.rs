@@ -4,6 +4,8 @@ use super::tab_options::{tab_options, tuning_and_capo};
 use ruscore_core::details::{NoteDetails, PLAIN_LOUDNESS};
 use ruscore_core::instruments::INSTRUMENTS;
 use ruscore_core::mid_changes::{can_change_to, instrument_change, repeat_times, MAX_TIMES};
+use crate::fonts::font_names;
+use ruscore_core::lyrics::lyrics_font;
 use ruscore_core::paper::{Paper, SIZES};
 use ruscore_core::tab::{
     can_add_tab_staff, is_fretted_part, is_tab_staff, linked_partner, tunings_for,
@@ -45,6 +47,7 @@ pub struct Inspector {
     selected: Option<NoteAddr>,
     selected_count: usize,
     new_part_name: String,
+    names: NameFields,
     new_instrument_idx: usize,
     /// Tablature choice for the instrument with this id.
     new_tab: Option<(&'static str, TabOptions)>,
@@ -60,6 +63,48 @@ pub struct Inspector {
     meta_copyright: String,
     meta_revision: u64,
     meta_dirty: bool,
+}
+
+/// The two names of an instrument. They change when the field is left, or with Enter.
+#[derive(Default)]
+struct NameFields {
+    texts: [String; 2],
+    /// The instrument they belong to.
+    part: usize,
+}
+
+impl NameFields {
+    fn ui(&mut self, ui: &mut egui::Ui, backend: &mut Backend, part: usize) {
+        let mut editing = false;
+        let mut done = false;
+        let fields = [
+            ("Name", "Printed on the first line"),
+            ("Short name", "Printed on every line but the first"),
+        ];
+        for (text, (label, hint)) in self.texts.iter_mut().zip(fields) {
+            ui.horizontal(|ui| {
+                prop_label(ui, label);
+                let field = egui::TextEdit::singleline(text).id_salt(label).desired_width(ui.available_width() - 16.0);
+                let response = ui.add(field).on_hover_text(hint);
+                editing |= response.has_focus();
+                done |= response.lost_focus();
+            });
+        }
+        let kept = |part: usize, backend: &Backend| {
+            backend.score().parts.get(part).map(|p| [p.name.clone(), p.short_name.clone()])
+        };
+        if done && !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            // Selecting something else may already have moved on to another instrument.
+            let changed = kept(self.part, backend).is_some_and(|names| names != self.texts);
+            if changed {
+                backend.set_part_names(self.part, &self.texts[0], &self.texts[1]);
+            }
+        }
+        if !editing {
+            self.texts = kept(part, backend).unwrap_or_default();
+            self.part = part;
+        }
+    }
 }
 
 /// Every instrument by family; choosing one gives it to `part`.
@@ -186,6 +231,38 @@ fn paper_controls(ui: &mut egui::Ui, backend: &mut Backend) {
     }
 }
 
+/// The font of all the lyrics, on the page and in the PDF.
+fn lyrics_font_control(ui: &mut egui::Ui, backend: &mut Backend) {
+    const USUAL: &str = "Default";
+    let current = lyrics_font(backend.score());
+    let mut wanted = None;
+    ui.horizontal(|ui| {
+        prop_label(ui, "Lyrics font");
+        let names = font_names();
+        let shown = current.as_deref().unwrap_or(USUAL);
+        let combo = egui::ComboBox::from_id_salt("insp_lyrics_font").width(130.0).truncate().selected_text(shown);
+        let response = combo.show_ui(ui, |ui| {
+            if ui.selectable_label(current.is_none(), USUAL).clicked() {
+                wanted = Some(None);
+            }
+            for name in names {
+                if ui.selectable_label(current.as_ref() == Some(name), name).clicked() {
+                    wanted = Some(Some(name.as_str()));
+                }
+            }
+        });
+        let missing = current.as_ref().is_some_and(|name| !names.contains(name));
+        response.response.on_hover_text(if missing {
+            "This font is not on this computer, so the default one is shown instead"
+        } else {
+            "Font of all the lyrics in this score"
+        });
+    });
+    if let Some(name) = wanted.filter(|name| *name != current.as_deref()) {
+        backend.set_lyrics_font(name);
+    }
+}
+
 impl Inspector {
     pub fn new() -> Self {
         Self::default()
@@ -239,6 +316,7 @@ impl Inspector {
                 });
         });
         let part = *part;
+        self.names.ui(ui, backend, part);
         ui.horizontal(|ui| {
             action_indent(ui);
             let button = ui.menu_button("Change instrument...", |ui| change_menu(ui, backend, part));
@@ -602,6 +680,7 @@ impl Inspector {
                         backend.set_bars_per_line(fixed);
                     });
                     paper_controls(ui, backend);
+                    lyrics_font_control(ui, backend);
                     ui.label(
                         egui::RichText::new(format!(
                             "{part_count} instrument(s) · {measure_count} bar(s)"
@@ -1004,5 +1083,35 @@ fn barline_label(b: &Barline) -> &'static str {
         Barline::Dotted => "Dotted",
         Barline::Invisible => "Invisible",
         _ => "Normal",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_names_of_an_instrument_can_be_typed() {
+        let mut backend = Backend::new();
+        backend.set_part_names(0, "Piano", "Pian");
+        let mut fields = NameFields::default();
+        let ctx = egui::Context::default();
+        let mut frame = |backend: &mut Backend, events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| fields.ui(ui, backend, 0));
+            out.textures_delta.clear();
+        };
+        let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        let names = |backend: &Backend| (backend.score().parts[0].name.clone(), backend.score().parts[0].short_name.clone());
+        frame(&mut backend, vec![]);
+        // On to the second field, whose text Tab selects.
+        frame(&mut backend, vec![key(egui::Key::Tab)]);
+        frame(&mut backend, vec![key(egui::Key::Tab)]);
+        frame(&mut backend, vec![]);
+        frame(&mut backend, vec![key(egui::Key::End), egui::Event::Text("o".into())]);
+        assert_eq!(names(&backend).1, "Pian", "only when it is done");
+        frame(&mut backend, vec![key(egui::Key::Enter)]);
+        assert_eq!(names(&backend), ("Piano".into(), "Piano".into()));
+        assert!(backend.undo());
+        assert_eq!(names(&backend).1, "Pian");
     }
 }

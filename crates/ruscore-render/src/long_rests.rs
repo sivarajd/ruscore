@@ -2,7 +2,7 @@
 //! middle line and the number of bars above it.
 
 use crate::rows::group_end;
-use crate::svg::{attr, has_class, number, walk};
+use crate::svg::{attr, walk};
 use crate::DEFAULT_SMUFL_FONT;
 use ruscore_core::Score;
 use std::ops::Range;
@@ -23,9 +23,9 @@ pub(crate) fn draw(svg: &str, score: &Score, space: f32) -> String {
     // The bar drawn last: its count, left edge and width.
     let mut bar: Option<(u8, f32, f32)> = None;
     walk(svg, |e, _| {
-        if has_class(e.attrs, "acorde-measure-hit-region") {
-            let at = ["data-part", "data-staff", "data-measure"].map(|n| number::<usize>(e.attrs, n));
-            let edge = number::<f32>(e.attrs, "x").zip(number::<f32>(e.attrs, "width"));
+        if e.has_class("acorde-measure-hit-region") {
+            let at = ["data-part", "data-staff", "data-measure"].map(|n| e.number::<usize>(n));
+            let edge = e.number::<f32>("x").zip(e.number::<f32>("width"));
             let count = match at {
                 [Some(p), Some(s), Some(m)] => score.parts.get(p).and_then(|p| {
                     p.staves.get(s)?.measures.get(m)?.multi_rest_count
@@ -33,7 +33,7 @@ pub(crate) fn draw(svg: &str, score: &Score, space: f32) -> String {
                 _ => None,
             };
             bar = count.zip(edge).map(|(count, (x, width))| (count, x, width));
-        } else if has_class(e.attrs, "acorde-measure-repeat") {
+        } else if e.has_class("acorde-measure-repeat") {
             let Some((count, left, width)) = bar else { return };
             let end = group_end(svg, e.span.start);
             // Its slanted line runs through the middle of the bar.

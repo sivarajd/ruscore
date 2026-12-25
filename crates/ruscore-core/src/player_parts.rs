@@ -4,6 +4,7 @@
 //! and staves keep their numbers, so a place in it is the same place in the score, apart from the
 //! number of the instrument. Only [`combine_rests`], for paper, joins bars.
 
+use crate::details::{file_detail, set_file_detail, STYLE};
 use acorde_core::*;
 use std::collections::HashSet;
 
@@ -52,6 +53,9 @@ pub fn player_name(score: &Score, part: usize) -> String {
 /// written on another staff. Lines and pages break where they suit the part.
 pub fn player_part(score: &Score, part: usize) -> Option<Score> {
     let mut out = score.extract_part(part)?;
+    if let Some(style) = file_detail(score, STYLE) {
+        set_file_detail(&mut out, STYLE, style.to_string());
+    }
     let own = &mut out.parts[0].staves;
     if own.iter().all(|s| !s.presentation.visible) {
         // Left out of the full score, but this is the part itself.

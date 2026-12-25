@@ -1,7 +1,7 @@
 use ruscore_audio::keyboard::KeyboardChoice;
 use ruscore_audio::{volume_gain, AudioEngine, LoadedSoundFont, MixLevels, ScorePlaybackConfig};
 use ruscore_core::details::NoteDetails;
-use ruscore_core::instruments::{add_instrument_with_tab_command, InstrumentPreset};
+use ruscore_core::instruments::{abbreviation, add_instrument_with_tab_command, InstrumentPreset};
 use ruscore_core::mixer::{part_mix, StripMix, DEFAULT_VOLUME, MAX_LEVEL};
 use ruscore_core::paper::Paper;
 use ruscore_core::percussion::{mark_kit_note, DRUM_CHANNEL};
@@ -54,6 +54,10 @@ pub struct AppSettings {
     pub piano_range: (u8, u8),
     /// No sound when notes are typed, edited or selected.
     pub mute_entry: bool,
+    /// Typing a note name starts Note Input mode.
+    pub type_to_enter: bool,
+    /// Notes entered push later ones on instead of replacing them.
+    pub insert_mode: bool,
     /// Loudness of all playback, and of the metronome, from 0 to 127.
     pub master_volume: u8,
     pub metronome_volume: u8,
@@ -69,6 +73,8 @@ impl Default for AppSettings {
             hidden_palettes: Vec::new(),
             piano_range: (47, 84), // B2 to C6
             mute_entry: false,
+            type_to_enter: true,
+            insert_mode: false,
             master_volume: DEFAULT_VOLUME,
             metronome_volume: DEFAULT_VOLUME,
             midi_keyboard: KeyboardChoice::Automatic,
@@ -96,6 +102,8 @@ impl AppSettings {
                     "theme_mode" => settings.theme_mode = crate::ThemeMode::from_key(v),
                     "midi_keyboard" => settings.midi_keyboard = KeyboardChoice::from_setting(v),
                     "mute_entry" => settings.mute_entry = v.trim() == "1",
+                    "type_to_enter" => settings.type_to_enter = v.trim() != "0",
+                    "insert_mode" => settings.insert_mode = v.trim() == "1",
                     "master_volume" => {
                         settings.master_volume = level(v).unwrap_or(DEFAULT_VOLUME);
                     }
@@ -135,7 +143,7 @@ impl AppSettings {
 
     fn to_text(&self) -> String {
         format!(
-            "theme_mode={}\nlilypond_path={}\nsoundfont_path={}\nhidden_palettes={}\npiano_range={}-{}\nmute_entry={}\nmaster_volume={}\nmetronome_volume={}\nmidi_keyboard={}\n",
+            "theme_mode={}\nlilypond_path={}\nsoundfont_path={}\nhidden_palettes={}\npiano_range={}-{}\nmute_entry={}\ntype_to_enter={}\ninsert_mode={}\nmaster_volume={}\nmetronome_volume={}\nmidi_keyboard={}\n",
             self.theme_mode.as_str(),
             self.lilypond_path.trim(),
             self.soundfont_path.trim(),
@@ -143,6 +151,8 @@ impl AppSettings {
             self.piano_range.0,
             self.piano_range.1,
             u8::from(self.mute_entry),
+            u8::from(self.type_to_enter),
+            u8::from(self.insert_mode),
             self.master_volume,
             self.metronome_volume,
             self.midi_keyboard.to_setting()
@@ -1466,6 +1476,15 @@ impl Backend {
         }
     }
 
+    /// Take away the words given by their notes and verses.
+    pub fn remove_lyrics(&mut self, words: &[(NoteAddr, u8)]) -> bool {
+        self.edit("Lyrics deleted", |app| app.remove_lyrics(words))
+    }
+
+    pub fn set_lyrics_font(&mut self, name: Option<&str>) -> bool {
+        self.edit("Lyrics font changed", |app| app.set_lyrics_font(name))
+    }
+
     pub fn set_lyric(&mut self, addr: &NoteAddr, text: Option<String>) -> bool {
         self.set_lyric_full(addr, text, "single", false, Some(1))
     }
@@ -2077,7 +2096,7 @@ impl Backend {
             batch.commands.push(Command::SetPartName(SetPartNameCmd {
                 part_index,
                 name: name.to_string(),
-                short_name: name.chars().take(4).collect(),
+                short_name: abbreviation(preset, name),
             }));
         }
         let ok = self.apply_command(command);
@@ -2088,6 +2107,12 @@ impl Backend {
             );
         }
         ok
+    }
+
+    /// Rename a part: its name on the first line, and the short one on the others.
+    pub fn set_part_names(&mut self, part_index: usize, name: &str, short_name: &str) -> bool {
+        let (name, short_name) = (name.trim().to_string(), short_name.trim().to_string());
+        self.apply_command(Command::SetPartName(SetPartNameCmd { part_index, name, short_name }))
     }
 
     /// Give a part another instrument, keeping the sound of its notes.
@@ -2234,6 +2259,8 @@ mod tests {
         let loud = AppSettings { master_volume: 120, metronome_volume: 0, ..Default::default() };
         assert_eq!(AppSettings::parse(&loud.to_text()), loud);
         assert_eq!(AppSettings::parse("master_volume=200"), AppSettings::default());
+        let entry = AppSettings { type_to_enter: false, insert_mode: true, ..Default::default() };
+        assert_eq!(AppSettings::parse(&entry.to_text()), entry);
     }
 
     /// Poll as the window does until nothing runs in the background.

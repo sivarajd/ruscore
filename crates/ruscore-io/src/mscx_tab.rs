@@ -4,7 +4,7 @@
 //! numbers strings from 0 at the top line. The engine's reader and writer know neither place and
 //! copy string numbers as they are, so this module translates between the two.
 
-use ruscore_core::tab::{config_at, is_tab_staff, tab_config, tunings_for_part, MAX_CAPO};
+use ruscore_core::tab::{config_at, tab_config, tunings_for_part, MAX_CAPO};
 use ruscore_core::{Note, Part, Score, Staff};
 use roxmltree::{Document, Node};
 use std::collections::HashMap;
@@ -24,10 +24,6 @@ const CONTAINER: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
   </rootfiles>
 </container>
 "#;
-
-pub fn has_tab(score: &Score) -> bool {
-    score.parts.iter().flat_map(|p| &p.staves).any(is_tab_staff)
-}
 
 const AUDIO_SETTINGS: &str = "audiosettings.json";
 
@@ -286,7 +282,7 @@ mod tests {
                 for (s, staff) in part.staves.iter().enumerate() {
                     let read = &loaded.parts[p].staves[s];
                     assert_eq!(read.tablature, staff.tablature, "{ext} part {p} staff {s}");
-                    if is_tab_staff(staff) {
+                    if ruscore_core::tab::is_tab_staff(staff) {
                         assert_eq!(frets(&loaded, p, s), frets(&score, p, s), "{ext}");
                     }
                 }

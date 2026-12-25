@@ -45,13 +45,6 @@ pub fn chords(score: &Score) -> impl Iterator<Item = &Note> {
     measures.flat_map(|m| &m.voices).flatten().filter(|n| !n.is_rest)
 }
 
-/// Whether `score` has marks only this module can write.
-pub fn needed(score: &Score) -> bool {
-    !score.part_groups.is_empty()
-        || score.parts.iter().any(|p| !p.staff_groups.is_empty())
-        || chords(score).any(|n| n.articulations.iter().any(|a| symbol(a).is_some()))
-}
-
 /// Add the marks of `score` to the MuseScore text written from it.
 pub fn write(text: &mut String, score: &Score) {
     const CHORD: &str = "<Chord>";

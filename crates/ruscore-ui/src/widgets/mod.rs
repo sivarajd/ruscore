@@ -1,5 +1,7 @@
 pub mod controls;
+pub mod entry_note;
 pub mod mixer;
+mod page_lines;
 pub mod score_view;
 pub mod sidebar;
 pub mod tab_options;

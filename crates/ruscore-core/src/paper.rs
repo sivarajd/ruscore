@@ -102,8 +102,12 @@ impl Paper {
     }
 }
 
+/// A style file that says nothing.
+pub(crate) const EMPTY_STYLE: &str =
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<museScore version=\"4.50\"><Style></Style></museScore>";
+
 /// Set or, with `None`, remove a setting in the text of a style file.
-fn put_setting(style: &mut String, name: &str, value: Option<String>) {
+pub(crate) fn put_setting(style: &mut String, name: &str, value: Option<String>) {
     let (open, close) = (format!("<{name}>"), format!("</{name}>"));
     if let Some(start) = style.find(&open) {
         if let Some(end) = style[start..].find(&close) {
@@ -119,8 +123,7 @@ impl AppScore {
     /// Print on other paper from now on, as one undo step.
     pub fn set_paper(&mut self, paper: Paper) -> Result<ChangeHint, Error> {
         self.edit_score("Paper", |score| {
-            let empty = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<museScore version=\"4.50\"><Style></Style></museScore>";
-            let mut style = file_detail(score, STYLE).unwrap_or(empty).to_string();
+            let mut style = file_detail(score, STYLE).unwrap_or(EMPTY_STYLE).to_string();
             let inches = |points: f32| Some(format!("{:.4}", points / PER_INCH));
             let values = [
                 ("pageWidth", inches(paper.width)),

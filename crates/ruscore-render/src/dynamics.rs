@@ -1,6 +1,6 @@
 //! Dynamics below low notes. The renderer sets some of them over the notehead.
 
-use crate::svg::{has_class, number, walk};
+use crate::svg::walk;
 
 /// Half the height of a notehead and the white below it, in staff spaces.
 const CLEAR: f32 = 0.5 + 0.35;
@@ -10,12 +10,12 @@ pub fn lower(svg: String, space: f32) -> String {
     // Where to put a shift, and the box of the mark: left, right, top, bottom.
     let mut marks: Vec<(usize, [f32; 4])> = Vec::new();
     walk(&svg, |e, _| {
-        if has_class(e.attrs, "acorde-notehead") {
-            if let (Some(x), Some(y)) = (number(e.attrs, "x"), number(e.attrs, "y")) {
+        if e.has_class("acorde-notehead") {
+            if let (Some(x), Some(y)) = (e.number("x"), e.number("y")) {
                 heads.push(e.place.point(x, y));
             }
-        } else if e.tag == "g" && has_class(e.attrs, "acorde-dynamic") && !e.attrs.contains("transform=") {
-            let edge = |name: &str| number::<f32>(e.attrs, &format!("data-print-{name}"));
+        } else if e.tag == "g" && e.has_class("acorde-dynamic") && !e.attrs.contains("transform=") {
+            let edge = |name: &str| e.number::<f32>(&format!("data-print-{name}"));
             if let (Some(l), Some(r), Some(t), Some(b)) = (edge("left"), edge("right"), edge("top"), edge("bottom")) {
                 let ((l, t), (r, b)) = (e.place.point(l, t), e.place.point(r, b));
                 marks.push((e.span.start + "<g".len(), [l, r, t, b]));
@@ -37,7 +37,7 @@ pub fn lower(svg: String, space: f32) -> String {
 
 #[cfg(test)]
 mod tests {
-    use crate::svg::{has_class, number, walk};
+    use crate::svg::walk;
     use ruscore_core::{Duration, Dynamic, Note, Pitch, Score, Step};
 
     /// How far the top of the dynamic is below the middle of a note, in staff spaces.
@@ -50,10 +50,10 @@ mod tests {
         let (svg, _) = crate::render_page(&score, &layout, &config).unwrap();
         let (mut head, mut top) = (0.0, 0.0);
         walk(&svg, |e, _| {
-            if has_class(e.attrs, "acorde-notehead") {
-                head = e.place.point(0.0, number(e.attrs, "y").unwrap()).1;
-            } else if has_class(e.attrs, "acorde-dynamic") {
-                top = e.place.point(0.0, number(e.attrs, "data-print-top").unwrap()).1;
+            if e.has_class("acorde-notehead") {
+                head = e.place.point(0.0, e.number("y").unwrap()).1;
+            } else if e.has_class("acorde-dynamic") {
+                top = e.place.point(0.0, e.number("data-print-top").unwrap()).1;
             }
         });
         (top - head) / config.options().staff_size

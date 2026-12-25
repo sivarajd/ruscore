@@ -153,7 +153,7 @@ fn temp(name: &str) -> PathBuf {
 
 /// Autosave `text` as the crash-recovery snapshot, recover it, and save it as MuseScore.
 fn recover(text: &str) -> Result<String> {
-    let (score, snapshot) = (temp("recover.mscx"), temp("recovery.musicxml"));
+    let (score, snapshot) = (temp("recover.mscx"), temp(&format!("recovery.{}", ruscore_io::SNAPSHOT)));
     std::fs::write(&score, text)?;
     let saved = ruscore_io::load_app_score(&score)
         .and_then(|app| ruscore_io::save_app_score(&app, &snapshot))

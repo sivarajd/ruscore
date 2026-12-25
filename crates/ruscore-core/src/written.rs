@@ -58,6 +58,21 @@ pub(crate) fn key_alter(fifths: i8, step: &Step) -> i8 {
     }
 }
 
+/// The note of a piano key as it is usually written in a key of `fifths`.
+///
+/// Notes outside the scale are spelled as in C major, moved to the key: C#, E flat, F#, G#, B flat.
+pub fn spell_in_key(midi: u8, fifths: i8) -> Pitch {
+    const STEPS: [Step; 7] = [Step::F, Step::C, Step::G, Step::D, Step::A, Step::E, Step::B];
+    let from_c = |place: i32| (place * 7).rem_euclid(12);
+    // Places on the line of fifths, C being 0.
+    let lowest = i32::from(fifths) - 3;
+    let place = (lowest..lowest + 12).find(|p| from_c(*p) == i32::from(midi % 12)).unwrap_or(0);
+    let step = STEPS[(place + 1).rem_euclid(7) as usize].clone();
+    let alter = (place + 1).div_euclid(7) as i8;
+    let natural = i32::from(midi) - i32::from(alter);
+    Pitch { step, octave: (natural.div_euclid(12) - 1) as i8, alter, microtone_cents: 0 }
+}
+
 /// The alteration a note without an accidental has when it is entered at `addr`: that of the
 /// last note on the same line or space earlier in the bar, or else the key signature's.
 pub fn entry_alter(score: &Score, addr: &NoteAddr, step: &Step, octave: i8) -> i8 {
@@ -128,8 +143,9 @@ pub fn engraved_score(score: &Score) -> Cow<'_, Score> {
     let mut out = written_score(score);
     let has_tempo = score.parts.iter().flat_map(|p| &p.staves).any(|s| {
         s.measures.first().is_some_and(|m| {
+            // Words alone stay alone, as in the file they came from.
             m.metronome_mark.is_some()
-                || m.tempo_text.as_ref().is_some_and(|t| t.contains('='))
+                || m.tempo_text.is_some()
                 || m.texts.iter().any(|t| t.metronome.is_some())
         })
     });
@@ -147,6 +163,11 @@ pub fn engraved_score(score: &Score) -> Cow<'_, Score> {
             ));
         }
     }
+    let twice = |m: &Measure| m.metronome_mark.is_some() && m.texts.iter().any(|t| t.metronome.is_some());
+    if score.parts.iter().flat_map(|p| &p.staves).any(|s| s.measures.iter().any(twice)) {
+        let staves = out.to_mut().parts.iter_mut().flat_map(|p| &mut p.staves);
+        staves.flat_map(|s| &mut s.measures).for_each(crate::tempo::separate_marks);
+    }
     // A new section starts a new line, which the layout does not do by itself.
     let sections = |m: &Measure| m.section_break && !m.system_break && !m.page_break;
     if score.parts.iter().flat_map(|p| &p.staves).any(|s| s.measures.iter().any(sections)) {
@@ -154,6 +175,13 @@ pub fn engraved_score(score: &Score) -> Cow<'_, Score> {
         for measure in staves.flat_map(|s| &mut s.measures).filter(|m| sections(m)) {
             measure.system_break = true;
         }
+    }
+    // Views only keep what belongs to the file. With one, the renderer spaces piano staves worse.
+    if !score.views.is_empty() {
+        out.to_mut().views.clear();
+    }
+    if crate::mid_changes::has_words(score) {
+        crate::mid_changes::write_words(out.to_mut());
     }
     if tab::has_tab(score) {
         let page = out.to_mut();
@@ -298,6 +326,27 @@ mod tests {
             app.apply(cmd).unwrap();
         }
         app
+    }
+
+    #[test]
+    fn piano_keys_are_spelled_to_suit_the_key() {
+        let spell = |fifths: i8, keys: &[u8]| {
+            let names = keys.iter().map(|key| {
+                let p = spell_in_key(*key, fifths);
+                assert_eq!(p.to_midi(), i16::from(*key), "{p:?}");
+                format!("{}{}{}", p.step.to_char(), ["bb", "b", "", "#", "##"][(p.alter + 2) as usize], p.octave)
+            });
+            names.collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(spell(0, &[60, 61, 63, 66, 68, 70]), "C4 C#4 Eb4 F#4 G#4 Bb4");
+        assert_eq!(spell(4, &[63, 65, 70]), "D#4 E#4 A#4");
+        assert_eq!(spell(-3, &[63, 66, 68, 70]), "Eb4 Gb4 Ab4 Bb4");
+        // C flat and B sharp belong to the octave of their letter.
+        assert_eq!(spell(-7, &[59, 60]), "Cb4 C4");
+        assert_eq!(spell(7, &[60]), "B#3");
+        for fifths in -7..=7 {
+            spell(fifths, &(0..=127).collect::<Vec<_>>());
+        }
     }
 
     #[test]

@@ -7,7 +7,7 @@
 use crate::editing::decompose_beats;
 use crate::percussion::is_percussion_staff;
 use crate::written::written_key_fifths;
-use crate::{tab, AppScore};
+use crate::{tab, tempo, AppScore};
 use acorde_core::*;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -72,11 +72,11 @@ fn staff_at(score: &Score, part: usize, staff: usize) -> Option<&Staff> {
     score.parts.get(part)?.staves.get(staff)
 }
 
-fn staves(score: &Score) -> impl Iterator<Item = &Staff> {
+pub(crate) fn staves(score: &Score) -> impl Iterator<Item = &Staff> {
     score.parts.iter().flat_map(|p| &p.staves)
 }
 
-fn staves_mut(score: &mut Score) -> impl Iterator<Item = &mut Staff> {
+pub(crate) fn staves_mut(score: &mut Score) -> impl Iterator<Item = &mut Staff> {
     score.parts.iter_mut().flat_map(|p| &mut p.staves)
 }
 
@@ -136,11 +136,23 @@ pub fn tempo_in_force(score: &Score, measure: usize) -> WrittenTempo {
     for bar in 0..bars {
         let here = || staves(score).filter_map(move |s| s.measures.get(bar));
         let marks = here().flat_map(|m| {
-            m.metronome_mark.iter().chain(m.texts.iter().filter_map(|t| t.metronome.as_ref()))
+            let texts = m.texts.iter().filter(|t| t.position_beats.unwrap_or(0.0) < EPS);
+            m.metronome_mark.iter().chain(texts.filter_map(|t| t.metronome.as_ref()))
         });
         let written = marks.filter_map(WrittenTempo::of).next();
         let played = here().find_map(|m| m.tempo).map(WrittenTempo::quarter);
         now = written.or(played).unwrap_or(now);
+        // Tempos inside a bar count from the next one on.
+        if bar + 1 < bars {
+            let inside = here().find_map(|m| {
+                let last = tempo::written_changes(m).last()?;
+                let same = |t: &&StyledText| (t.position_beats.unwrap_or(0.0) - last.position_beats).abs() < EPS;
+                let mark = m.texts.iter().filter(same).find_map(|t| WrittenTempo::of(t.metronome.as_ref()?));
+                let speed = last.bpm.round().clamp(1.0, f64::from(u16::MAX)) as u16;
+                Some(mark.unwrap_or_else(|| WrittenTempo::quarter(speed)))
+            });
+            now = inside.unwrap_or(now);
+        }
     }
     now
 }
@@ -188,6 +200,7 @@ impl AppScore {
     ) -> Result<ChangeHint, Error> {
         let mut after = self.score().clone();
         edit(&mut after)?;
+        tempo::retime(&mut after);
         if !validate(&after).is_valid() {
             return Err(Error::InvalidScore);
         }
@@ -294,29 +307,7 @@ impl AppScore {
         measure: usize,
         tempo: WrittenTempo,
     ) -> Result<ChangeHint, Error> {
-        self.edit_score("Set Tempo", |score| {
-            let bpm = tempo.quarters_per_minute();
-            for bar in staves_mut(score).filter_map(|s| s.measures.get_mut(measure)) {
-                bar.tempo = None;
-                bar.metronome_mark = None;
-                bar.tempo_changes.retain(|c| c.position_beats > EPS);
-                bar.texts.retain(|t| t.metronome.is_none());
-                // Words with a tempo of their own, such as "Allegro (♩ = 120)", are out of date.
-                if bar.tempo_text.as_ref().is_some_and(|t| t.contains('=')) {
-                    bar.tempo_text = None;
-                }
-            }
-            // The page view writes a plain opening tempo by itself.
-            let plain = measure == 0 && tempo.unit == Duration::Quarter && tempo.dots == 0;
-            if measure == 0 {
-                score.settings.tempo_bpm = bpm;
-            }
-            let first = staves_mut(score).next().and_then(|s| s.measures.get_mut(measure));
-            let first = first.ok_or(Error::MeasureNotFound(measure))?;
-            first.tempo = (measure > 0).then_some(bpm);
-            first.metronome_mark = (!plain).then(|| tempo.mark());
-            Ok(())
-        })
+        self.edit_score("Set Tempo", |score| tempo::put_tempo(score, measure, None, &tempo))
     }
 
     /// Remove a clef or signature change; what came before it carries on.
@@ -1172,7 +1163,8 @@ mod tests {
         assert_eq!(tempo_in_force(app.score(), 1), half);
         assert_eq!(tempo_in_force(app.score(), 2), dotted);
         app.set_tempo_from(0, WrittenTempo::quarter(90)).unwrap();
-        assert!(bars(&app)[0].metronome_mark.is_none());
+        // A mark that is there is changed, not taken away.
+        assert_eq!(bars(&app)[0].metronome_mark, Some(WrittenTempo::quarter(90).mark()));
         assert_eq!(tempo_in_force(app.score(), 0), WrittenTempo::quarter(90));
     }
 

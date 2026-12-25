@@ -5,10 +5,10 @@ use egui::{
     Vec2,
 };
 use ruscore_core::brackets::BracketSpan;
+use ruscore_core::player_parts::{player_name, player_part};
 use ruscore_core::{clef_at_note, signature_source, tab, NoteAddr, SignatureAddr, SignatureKind};
-use ruscore_layout::LayoutConfig;
 use ruscore_render::{
-    compute_layout_for_score, render_page, sheet_config_with_bars, signature_bounds, bracket_bounds, AddressBounds, BracketBounds,
+    render_page, sheet_layout, signature_bounds, bracket_bounds, AddressBounds, BracketBounds,
     SignatureBounds,
 };
 use std::collections::BTreeMap;
@@ -223,7 +223,7 @@ impl ScoreView {
     pub fn ui(&mut self, ui: &mut egui::Ui, backend: &Backend) {
         let rev = backend.score_revision();
         if self.dirty || self.rendered_revision != rev {
-            match self.render_score(backend.score(), backend.bars_per_line(), ui.ctx()) {
+            match self.render_score(backend.score(), backend.shown_part(), backend.bars_per_line(), ui.ctx()) {
                 Ok(()) => {
                     self.dirty = false;
                     self.rendered_revision = rev;
@@ -759,29 +759,38 @@ impl ScoreView {
         }
     }
 
+    /// Draw the score, or one instrument of it. Addresses on the page are those of the score
+    /// either way.
     fn render_score(
         &mut self,
         score: &ruscore_core::Score,
-        bars_per_line: usize,
+        part: Option<usize>,
+        bars_per_line: Option<usize>,
         ctx: &egui::Context,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let engraved = ruscore_core::engraved_score(score);
+        let own = part.and_then(|p| player_part(score, p).map(|music| (p, player_name(score, p), music)));
+        let player = own.as_ref().map(|(_, name, _)| name.as_str());
+        let engraved = ruscore_core::engraved_score(own.as_ref().map_or(score, |(.., music)| music));
         let score = engraved.as_ref();
-        let config = sheet_config_with_bars(bars_per_line);
-        let layout = compute_layout_for_score(
-            score,
-            &LayoutConfig {
-                measures_per_row: config.measures_per_system,
-                ..Default::default()
-            },
-        );
+        let (layout, config) = sheet_layout(score, bars_per_line);
         let (svg, mut metadata) = render_page(score, &layout, &config)?;
         let mut signatures = signature_bounds(&svg, config.options().staff_size);
         let mut brackets = bracket_bounds(&svg, score);
+        if let Some(&(part, ..)) = own.as_ref() {
+            // The only instrument on the page is this one of the score.
+            metadata.address_bounds.iter_mut().for_each(|b| b.part = part);
+            signatures.iter_mut().for_each(|b| b.addr.part = part);
+            for bound in &mut brackets {
+                match &mut bound.span {
+                    BracketSpan::Parts { first, last } => (*first, *last) = (part, part),
+                    BracketSpan::Staves { part: owner, .. } => *owner = part,
+                }
+            }
+        }
         // Names sit left of the music and titles above; hit-testing bounds move with it.
         let (svg, music_left) = fonts::add_part_names(&svg, score);
         metadata.width += music_left;
-        let page = fonts::add_title_block(&svg, metadata.width, metadata.height, &score.metadata);
+        let page = fonts::add_title_block(&svg, metadata.width, metadata.height, &score.metadata, player);
         let svg = page.svg;
         metadata.height = page.height;
         for bound in &mut metadata.address_bounds {
@@ -1233,6 +1242,19 @@ impl ScoreView {
         self.selected_items = deduped;
     }
 
+    /// Let go of everything selected that is not on this instrument.
+    pub fn select_only_in(&mut self, part: usize) {
+        self.selected_items.retain(|a| a.part == part);
+        self.selected_pitches.retain(|(a, _)| a.part == part);
+        if self.selected.as_ref().is_some_and(|a| a.part != part) {
+            self.selected = self.selected_items.last().cloned();
+        }
+        self.selection_anchor.take_if(|a| a.part != part);
+        self.selected_signatures.retain(|s| s.part == part);
+        self.selected_bracket
+            .take_if(|span| !matches!(span, BracketSpan::Staves { part: owner, .. } if *owner == part));
+    }
+
     pub fn clear_selection(&mut self) {
         self.selected_signatures.clear();
         self.selected_bracket = None;
@@ -1566,7 +1588,7 @@ mod tests {
             ..Default::default()
         };
         let mut view = ScoreView::new();
-        view.render_score(&setup.build().unwrap(), 4, &egui::Context::default())
+        view.render_score(&setup.build().unwrap(), None, Some(4), &egui::Context::default())
             .unwrap();
         play(&mut view, bar);
         view
@@ -1642,7 +1664,7 @@ mod tests {
         let mut backend = Backend::new();
         backend.new_score();
         let last = backend.score().parts[0].staves[0].measures.len() - 1;
-        backend.set_bars_per_line(1);
+        backend.set_bars_per_line(Some(1));
         let mut view = ScoreView::new();
         let ctx = egui::Context::default();
         let top = |view: &mut ScoreView, time: f64| {
@@ -1691,7 +1713,7 @@ mod tests {
         }
         let score = app.score();
         let mut view = ScoreView::new();
-        view.render_score(score, 2, &egui::Context::default()).unwrap();
+        view.render_score(score, None, Some(2), &egui::Context::default()).unwrap();
         let bound = |addr| {
             let found = view.address_bounds.iter().find(|b| bound_to_addr(b) == addr);
             found.cloned().unwrap()
@@ -1741,7 +1763,7 @@ mod tests {
         app.set_clef_from(0, 0, 2, Clef::Bass).unwrap();
         let mut view = ScoreView::new();
         let ctx = egui::Context::default();
-        view.render_score(app.score(), 4, &ctx).unwrap();
+        view.render_score(app.score(), None, Some(4), &ctx).unwrap();
         // The clef repeated at the start of the second line belongs to bar 3.
         let repeated = view.signatures.iter().find(|b| {
             b.addr.kind == SignatureKind::Clef && b.addr.measure == 4
@@ -1775,7 +1797,7 @@ mod tests {
         app.toggle_bracket(outer, PartGroupSymbol::Bracket).unwrap();
         app.toggle_bracket(inner, PartGroupSymbol::Square).unwrap();
         let mut view = ScoreView::new();
-        view.render_score(app.score(), 4, &egui::Context::default()).unwrap();
+        view.render_score(app.score(), None, Some(4), &egui::Context::default()).unwrap();
         assert_eq!(view.brackets.len(), 4);
         for b in view.brackets.clone() {
             // Between the staves, where only the brackets are.
@@ -1787,6 +1809,30 @@ mod tests {
         assert_eq!(view.selected_bracket(), Some(inner));
         view.set_single_selection(None);
         assert_eq!(view.selected_bracket(), None);
+    }
+
+    #[test]
+    fn places_on_a_part_are_places_in_the_score() {
+        use ruscore_core::setup::{ScoreSetup, TEMPLATES};
+        let template = TEMPLATES.iter().find(|t| t.name == "Jazz Combo").unwrap();
+        let setup = ScoreSetup { instruments: template.choices(), bars: 6, ..Default::default() };
+        let mut score = setup.build().unwrap();
+        score.parts[0].staves[0].measures[4].rehearsal = Some("A".into());
+        let mut view = ScoreView::new();
+        for (p, part) in score.parts.iter().enumerate() {
+            view.render_score(&score, Some(p), None, &egui::Context::default()).unwrap();
+            assert!(view.svg_text.contains(&format!(">{}<", part.name)) && view.svg_text.contains(">A<"));
+            let staves = view.address_bounds.iter().map(|b| (b.part, b.staff));
+            let staves: std::collections::BTreeSet<_> = staves.collect();
+            assert!(staves.into_iter().eq((0..part.staves.len()).map(|s| (p, s))), "{}", part.name);
+            assert!(view.signatures.iter().all(|b| b.addr.part == p));
+            assert!(view.brackets.iter().all(|b| b.span.ends().iter().all(|end| end.0 == p)));
+            for b in view.address_bounds.clone().iter().filter(|b| !is_undrawn_rest(b, &score)) {
+                let at = Pos2::new(b.x + b.width / 2.0, b.y + b.height / 2.0);
+                view.emit_click(at, Modifiers::NONE, &score);
+                assert_eq!(view.take_click().unwrap().hit, Some(bound_to_addr(b)));
+            }
+        }
     }
 
     #[test]

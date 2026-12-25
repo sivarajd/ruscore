@@ -1,5 +1,6 @@
 use ruscore_core::percussion::{is_kit_part, is_percussion_staff};
 use ruscore_core::tab::{config_at, is_doubled_tab, is_tab_staff, positions};
+use ruscore_core::tempo::tempo_words_at;
 use ruscore_core::{
     page_title, tempo_in_force, time_in_force, written_score, KeySignature, Part, Pitch, Score,
     Staff, TimeSignature, TimeSymbol, WrittenTempo,
@@ -106,7 +107,7 @@ pub fn to_ly(score: &Score) -> String {
             }
             out.push_str(&format!("{indent}  {}\n", time_to_ly(ts, time_in_force(score, 0).1)));
             if i == 0 && s_idx == 0 {
-                out.push_str(&format!("{indent}  {}\n", tempo_to_ly(&tempo_in_force(score, 0))));
+                out.push_str(&format!("{indent}  {}\n", tempo_to_ly(&tempo_in_force(score, 0), tempo_words_at(score, 0))));
             }
 
             if let Some(length) = pickup_to_ly(score, staff) {
@@ -126,7 +127,7 @@ pub fn to_ly(score: &Score) -> String {
                     }
                     if i == 0 && s_idx == 0 && (measure.tempo.is_some() || measure.metronome_mark.is_some()) {
                         let tempo = tempo_in_force(score, m_idx);
-                        out.push_str(&format!("{indent}  {}\n", tempo_to_ly(&tempo)));
+                        out.push_str(&format!("{indent}  {}\n", tempo_to_ly(&tempo, tempo_words_at(score, m_idx))));
                     }
                 }
                 let lines = config_at(staff, m_idx).map(|c| c.lines);
@@ -402,9 +403,10 @@ fn time_to_ly(time: &TimeSignature, symbol: Option<TimeSymbol>) -> String {
     format!("{style} \\time {}/{}", time.numerator, time.denominator)
 }
 
-fn tempo_to_ly(tempo: &WrittenTempo) -> String {
+fn tempo_to_ly(tempo: &WrittenTempo, words: &str) -> String {
     let dots = ".".repeat(usize::from(tempo.dots));
-    format!("\\tempo {}{dots} = {}", duration_to_ly(&tempo.unit), tempo.per_minute)
+    let words = if words.is_empty() { String::new() } else { format!("\"{}\" ", escape_ly(words)) };
+    format!("\\tempo {words}{}{dots} = {}", duration_to_ly(&tempo.unit), tempo.per_minute)
 }
 
 /// Sounding pitch of a written middle C, as LilyPond's `\transposition` expects.
@@ -753,6 +755,10 @@ mod tests {
         assert!(ly.contains("\\clef bass\n") || ly.contains("\\clef \"bass\""), "{ly}");
         assert!(ly.contains("\\key ees \\major") || ly.contains("\\key es \\major"), "{ly}");
         assert!(ly.contains("\\defaultTimeSignature \\time 2/2"), "{ly}");
+        let mut app = ruscore_core::AppScore::new_with_score(changing_score());
+        app.set_tempo_words(0, "Allegro").unwrap();
+        let ly = to_ly(app.score());
+        assert!(ly.contains("\\tempo \"Allegro\" 4. = 80"), "{ly}");
     }
 
     #[test]

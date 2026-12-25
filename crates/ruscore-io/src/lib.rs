@@ -1,14 +1,28 @@
 mod losses;
+mod midi_export;
+mod midi_import;
+mod midi_names;
+mod midi_rhythm;
+mod mscx_changes;
+mod mscx_details;
+mod mscx_drums;
 mod mscx_marks;
 mod mscx_mix;
 mod mscx_tab;
+mod mscx_tempo;
 
 pub use acorde_io::*;
 pub use losses::overwrite_losses;
 
+use ruscore_core::details::{file_detail, STYLE};
 use ruscore_core::tab::without_doubled_tabs;
+use ruscore_core::tempo::with_bar_speeds;
 use ruscore_core::{normalize_loaded_score, written_score, AppScore, Score};
 use std::path::Path;
+
+/// Files of this kind hold a score exactly as it is in memory. Only for RuScore itself, to go on
+/// after a crash.
+pub const SNAPSHOT: &str = "ruscore-snapshot";
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -24,6 +38,8 @@ pub fn import_score(path: &Path) -> Result<Score> {
 }
 
 fn import_bytes(bytes: &[u8], extension: &str) -> Result<Score> {
+    // Tempo marks go in last, as they are not to be tidied away.
+    let mut tempos: Option<String> = None;
     let mut score = match extension {
         "mxl" => acorde_io::parse_mxl(bytes)?,
         "xml" | "musicxml" => {
@@ -32,25 +48,42 @@ fn import_bytes(bytes: &[u8], extension: &str) -> Result<Score> {
         }
         "mscx" => {
             let text = acorde_io::decode_xml_text(bytes)?;
+            let text = mscx_details::readable(&text);
             let mut score = acorde_io::parse_mscx(&text)?;
             mscx_tab::restore(&mut score, &text);
+            mscx_drums::restore(&mut score);
+            mscx_changes::restore(&mut score, &text);
             mscx_marks::restore(&mut score, &text);
             mscx_mix::restore(&mut score, &text, None);
+            mscx_details::restore(&mut score, &text, None);
+            tempos = Some(text.to_string());
             score
         }
         "mscz" => {
-            let mut score = acorde_io::parse_mscz(bytes)?;
-            let text = mscx_tab::mscx_text(bytes)?;
+            let text = mscx_details::readable(&mscx_tab::mscx_text(bytes)?);
+            let mut score = acorde_io::parse_mscx(&text)?;
             mscx_tab::restore(&mut score, &text);
+            mscx_drums::restore(&mut score);
+            mscx_changes::restore(&mut score, &text);
             mscx_marks::restore(&mut score, &text);
             mscx_mix::restore(&mut score, &text, mscx_tab::audio_settings(bytes).as_deref());
+            mscx_details::restore(&mut score, &text, mscx_tab::style(bytes));
+            tempos = Some(text);
             score
         }
-        "mid" | "midi" => acorde_io::parse_midi(bytes)?,
+        "mid" | "midi" => midi_import::parse(bytes)?,
+        SNAPSHOT => return Ok(serde_json::from_slice(bytes)?),
         ext => return Err(format!("unsupported file extension: {ext}").into()),
     };
 
+    if matches!(extension, "mxl" | "xml" | "musicxml") {
+        mscx_tempo::open_with_first_tempo(&mut score);
+    }
     normalize_loaded_score(&mut score);
+    match tempos {
+        Some(text) => mscx_tempo::restore(&mut score, &text),
+        None => mscx_tempo::adopt_from_musicxml(&mut score),
+    }
     Ok(score)
 }
 
@@ -64,31 +97,47 @@ pub fn export_score(score: &Score, path: &Path) -> Result<()> {
 }
 
 fn export_bytes(score: &Score, extension: &str) -> Result<Vec<u8>> {
+    if extension == SNAPSHOT {
+        return Ok(serde_json::to_vec(score)?);
+    }
     let written = written_score(score);
     let score = written.as_ref();
     Ok(match extension {
-        "xml" | "musicxml" => acorde_io::serialize_musicxml(score)?.into(),
+        "xml" | "musicxml" => acorde_io::serialize_musicxml(&mscx_tempo::for_musicxml(score))?.into(),
         "mscx" => {
             let score = with_opening_signatures(score);
-            let mut xml = mscx_tab::serialize(&score)?;
+            let mut xml = mscx_tab::serialize(&mscx_tempo::without_marks(&mscx_changes::without_counts(&score)))?;
+            mscx_drums::write(&mut xml, &score);
             mscx_marks::write(&mut xml, &score);
+            mscx_tempo::write(&mut xml, &score);
             mscx_mix::write(&mut xml, &score);
+            mscx_changes::write(&mut xml, &score);
+            mscx_details::write(&mut xml, &score, true);
             xml.into()
         }
         "mscz" => {
             let score = with_opening_signatures(score);
             let mixed = mscx_mix::needed(&score);
-            if mixed || mscx_tab::has_tab(&score) || mscx_marks::needed(&score) {
-                let mut xml = mscx_tab::serialize(&score)?;
+            let detailed = mscx_details::needed(&score) || mscx_changes::needed(&score) || mscx_drums::needed(&score) || mscx_marks::needed(&score) || mscx_tempo::needed(&score);
+            if mixed || detailed || mscx_tab::has_tab(&score) {
+                let mut xml = mscx_tab::serialize(&mscx_tempo::without_marks(&mscx_changes::without_counts(&score)))?;
+                mscx_drums::write(&mut xml, &score);
                 mscx_marks::write(&mut xml, &score);
+                mscx_tempo::write(&mut xml, &score);
                 mscx_mix::write(&mut xml, &score);
+                mscx_changes::write(&mut xml, &score);
+                mscx_details::write(&mut xml, &score, false);
                 let settings = mixed.then(|| mscx_mix::audio_settings(&score));
-                mscx_tab::pack_mscz(&xml, settings.as_deref())?
+                mscx_tab::pack_mscz(&xml, settings.as_deref(), file_detail(&score, STYLE))?
             } else {
                 acorde_io::serialize_mscz(&score)?
             }
         }
-        "mid" | "midi" => acorde_io::serialize_midi(&without_doubled_tabs(score))?,
+        "mid" | "midi" => {
+            let score = without_doubled_tabs(score);
+            let score = with_bar_speeds(&score);
+            midi_export::complete(acorde_io::serialize_midi(&score)?, &score)
+        }
         ext => return Err(format!("unsupported file extension: {ext}").into()),
     })
 }

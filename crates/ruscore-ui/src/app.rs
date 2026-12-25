@@ -1,3 +1,4 @@
+use ruscore_audio::keyboard::{KeyboardChoice, Keyboards};
 use crate::theme::TEXT_HINT;
 use crate::widgets::controls::{
     dialog, field, focus_by_default, footer, footer_left, primary_button, section_title, segmented, DIALOG_FORM,
@@ -32,6 +33,8 @@ pub struct RuScoreApp {
     settings_needs_focus: bool,
     settings_draft_lilypond: String,
     settings_draft_soundfont: String,
+    /// Listens for MIDI keyboards from the first frame on.
+    keyboards: Option<Keyboards>,
     allow_close: bool,
 }
 
@@ -65,6 +68,7 @@ impl RuScoreApp {
             settings_needs_focus: false,
             settings_draft_lilypond: draft_lily,
             settings_draft_soundfont: draft_sf,
+            keyboards: None,
             allow_close: false,
         }
     }
@@ -152,6 +156,50 @@ impl RuScoreApp {
         next.lilypond_path = self.settings_draft_lilypond.trim().to_string();
         next.soundfont_path = self.settings_draft_soundfont.trim().to_string();
         if next != *self.backend.settings() {
+            self.backend.set_settings(next);
+        }
+    }
+
+    fn midi_keyboard_settings(&mut self, ui: &mut egui::Ui) {
+        settings_heading(ui, "MIDI keyboard", "Press N in a score, then play to enter notes. Hold keys together for a chord.");
+        let muted = Theme::muted_text(ui.visuals());
+        if !ruscore_audio::keyboard::SUPPORTED {
+            ui.colored_label(muted, "Only works on Windows so far.");
+            return;
+        }
+        let state = self.keyboards.as_ref().map(Keyboards::state).unwrap_or_default();
+        let mut next = self.backend.settings().clone();
+        let label = |choice: &KeyboardChoice| match choice {
+            KeyboardChoice::Automatic => "Automatic".to_string(),
+            KeyboardChoice::Off => "Off".to_string(),
+            KeyboardChoice::Named(name) => crate::fonts::ui_text(name).to_string(),
+        };
+        let mut choices = vec![KeyboardChoice::Automatic, KeyboardChoice::Off];
+        choices.extend(state.found.iter().cloned().map(KeyboardChoice::Named));
+        if !choices.contains(&next.midi_keyboard) {
+            choices.push(next.midi_keyboard.clone());
+        }
+        egui::ComboBox::from_id_salt("midi_keyboard")
+            .width(260.0)
+            .selected_text(label(&next.midi_keyboard))
+            .show_ui(ui, |ui| {
+                for choice in choices {
+                    let text = label(&choice);
+                    ui.selectable_value(&mut next.midi_keyboard, choice, text);
+                }
+            });
+        match (&state.connected, &state.problem) {
+            (Some(name), _) => ui.colored_label(muted, format!("Connected: {}", crate::fonts::ui_text(name))),
+            (None, Some(problem)) => {
+                ui.colored_label(Theme::error_text(ui.visuals()), format!("Can't use the keyboard: {problem}"))
+            }
+            _ if next.midi_keyboard == KeyboardChoice::Off => ui.colored_label(muted, "Not listening to any keyboard"),
+            _ => ui.colored_label(muted, "Not connected. Plug it in and it will be found."),
+        };
+        if next != *self.backend.settings() {
+            if let Some(keyboards) = &self.keyboards {
+                keyboards.choose(next.midi_keyboard.clone());
+            }
             self.backend.set_settings(next);
         }
     }
@@ -286,6 +334,13 @@ impl eframe::App for RuScoreApp {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
         }
         self.backend.maybe_autosave();
+        let keys = self
+            .keyboards
+            .get_or_insert_with(|| {
+                let ctx = ui.ctx().clone();
+                Keyboards::listen(self.backend.settings().midi_keyboard.clone(), move || ctx.request_repaint())
+            })
+            .poll();
 
         if ui.ctx().input(|i| i.viewport().close_requested())
             && !self.backend.is_dirty()
@@ -454,6 +509,8 @@ impl eframe::App for RuScoreApp {
                     .handle_keyboard_input(ui.ctx(), &mut self.backend);
             }
         }
+        // Behind a dialog or the start page, keys are only followed.
+        self.editor_page.play_keys(&keys, !self.show_start && !modal_open, &mut self.backend);
 
         if self.show_shortcuts {
             let mut close_shortcuts = ui
@@ -536,6 +593,9 @@ impl eframe::App for RuScoreApp {
                 if next != *self.backend.settings() {
                     self.backend.set_settings(next);
                 }
+
+                ui.add_space(16.0);
+                self.midi_keyboard_settings(ui);
 
                 ui.add_space(16.0);
                 settings_heading(ui, "LilyPond program", "Leave blank to use `lilypond` from PATH.");
@@ -747,7 +807,7 @@ mod tests {
         let mut backend = Backend::new();
         assert!(backend.save_or_ask(&path));
         let plain = std::fs::read_to_string(&path).unwrap();
-        let styled = plain.replace("<Score>", "<Score><Style><pageWidth>5.8</pageWidth></Style>");
+        let styled = plain.replacen("<voice>", "<voice><FretDiagram><strings>6</strings></FretDiagram>", 1);
         std::fs::write(&path, &styled).unwrap();
         backend.load_score(&path).unwrap();
         backend.append_measure();

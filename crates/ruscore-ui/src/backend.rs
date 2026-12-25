@@ -1,7 +1,11 @@
+use ruscore_audio::keyboard::KeyboardChoice;
 use ruscore_audio::{volume_gain, AudioEngine, LoadedSoundFont, MixLevels, ScorePlaybackConfig};
+use ruscore_core::details::NoteDetails;
 use ruscore_core::instruments::{add_instrument_with_tab_command, InstrumentPreset};
 use ruscore_core::mixer::{part_mix, StripMix, DEFAULT_VOLUME, MAX_LEVEL};
+use ruscore_core::paper::Paper;
 use ruscore_core::percussion::{mark_kit_note, DRUM_CHANNEL};
+use ruscore_core::player_parts::{part_file_names, player_name};
 use ruscore_core::setup::{delete_part_command, ScoreSetup};
 use ruscore_core::tab::{
     add_tab_staff_command, is_doubled_tab, is_tab_staff, linked_partner, set_tuning_command, tab_config,
@@ -53,6 +57,7 @@ pub struct AppSettings {
     /// Loudness of all playback, and of the metronome, from 0 to 127.
     pub master_volume: u8,
     pub metronome_volume: u8,
+    pub midi_keyboard: KeyboardChoice,
 }
 
 impl Default for AppSettings {
@@ -66,6 +71,7 @@ impl Default for AppSettings {
             mute_entry: false,
             master_volume: DEFAULT_VOLUME,
             metronome_volume: DEFAULT_VOLUME,
+            midi_keyboard: KeyboardChoice::Automatic,
         }
     }
 }
@@ -88,6 +94,7 @@ impl AppSettings {
                     "lilypond_path" => settings.lilypond_path = v.trim().to_string(),
                     "soundfont_path" => settings.soundfont_path = v.trim().to_string(),
                     "theme_mode" => settings.theme_mode = crate::ThemeMode::from_key(v),
+                    "midi_keyboard" => settings.midi_keyboard = KeyboardChoice::from_setting(v),
                     "mute_entry" => settings.mute_entry = v.trim() == "1",
                     "master_volume" => {
                         settings.master_volume = level(v).unwrap_or(DEFAULT_VOLUME);
@@ -128,7 +135,7 @@ impl AppSettings {
 
     fn to_text(&self) -> String {
         format!(
-            "theme_mode={}\nlilypond_path={}\nsoundfont_path={}\nhidden_palettes={}\npiano_range={}-{}\nmute_entry={}\nmaster_volume={}\nmetronome_volume={}\n",
+            "theme_mode={}\nlilypond_path={}\nsoundfont_path={}\nhidden_palettes={}\npiano_range={}-{}\nmute_entry={}\nmaster_volume={}\nmetronome_volume={}\nmidi_keyboard={}\n",
             self.theme_mode.as_str(),
             self.lilypond_path.trim(),
             self.soundfont_path.trim(),
@@ -137,7 +144,8 @@ impl AppSettings {
             self.piano_range.1,
             u8::from(self.mute_entry),
             self.master_volume,
-            self.metronome_volume
+            self.metronome_volume,
+            self.midi_keyboard.to_setting()
         )
     }
 }
@@ -169,7 +177,10 @@ pub struct Backend {
     overwrite_warning: Option<OverwriteWarning>,
     tempo_multiplier: f32,
     metronome_enabled: bool,
-    bars_per_line: usize,
+    /// `None` for as many as fit.
+    bars_per_line: Option<usize>,
+    /// The instrument whose part is on the page, by number and id; `None` for the full score.
+    shown_part: Option<(usize, String)>,
     playback_events: Vec<PlaybackEvent>,
     status_message: Option<(String, bool)>,
     bg_tasks: Vec<std::sync::mpsc::Receiver<(String, bool)>>,
@@ -208,7 +219,8 @@ impl Backend {
             overwrite_warning: None,
             tempo_multiplier: 1.0,
             metronome_enabled: false,
-            bars_per_line: 4,
+            bars_per_line: None,
+            shown_part: None,
             playback_events: Vec::new(),
             status_message,
             bg_tasks: Vec::new(),
@@ -350,8 +362,9 @@ impl Backend {
         self.sync_mixer();
     }
 
-    /// Mute and solo belong to the score that was open.
-    fn forget_mute_and_solo(&mut self) {
+    /// Mute, solo and the part on the page belong to the score that was open.
+    fn forget_open_score(&mut self) {
+        self.shown_part = None;
         self.muted.clear();
         self.solo.clear();
         self.dragged_mix = None;
@@ -421,17 +434,24 @@ impl Backend {
 
     /// Location of the periodic auto-save snapshot used for crash recovery.
     pub fn recovery_path() -> PathBuf {
-        app_data_dir().join("recovery.musicxml")
+        app_data_dir().join("recovery").with_extension(ruscore_io::SNAPSHOT)
+    }
+
+    /// The snapshot to recover: ours, or one that an older version left.
+    fn recovery_file() -> Option<PathBuf> {
+        let old = app_data_dir().join("recovery.musicxml");
+        [Self::recovery_path(), old].into_iter().find(|path| path.exists())
     }
 
     pub fn has_recovery_file() -> bool {
-        Self::recovery_path().exists()
+        Self::recovery_file().is_some()
     }
 
     pub fn clear_recovery_file() {
-        let path = Self::recovery_path();
-        if path.exists() {
-            let _ = std::fs::remove_file(path);
+        while let Some(path) = Self::recovery_file() {
+            if std::fs::remove_file(path).is_err() {
+                break;
+            }
         }
     }
 
@@ -451,12 +471,12 @@ impl Backend {
 
     /// Load the crash-recovery snapshot as the active dirty score.
     pub fn recover_autosave(&mut self) -> bool {
-        let path = Self::recovery_path();
+        let path = Self::recovery_file().unwrap_or_else(Self::recovery_path);
         match load_app_score(&path) {
             Ok(app) => {
                 self.stop_audio();
                 self.app = app;
-                self.forget_mute_and_solo();
+                self.forget_open_score();
                 self.current_path = None;
                 self.dirty = true;
                 self.score_revision = self.score_revision.wrapping_add(1);
@@ -530,16 +550,52 @@ impl Backend {
         self.metronome_enabled = enabled;
     }
 
-    pub fn bars_per_line(&self) -> usize {
+    /// How many bars go on each line, or `None` for as many as fit.
+    pub fn bars_per_line(&self) -> Option<usize> {
         self.bars_per_line
     }
 
-    pub fn set_bars_per_line(&mut self, count: usize) {
-        let clamped = count.clamp(1, 16);
+    pub fn set_bars_per_line(&mut self, count: Option<usize>) {
+        let clamped = count.map(|count| count.clamp(1, 16));
         if self.bars_per_line != clamped {
             self.bars_per_line = clamped;
             self.score_revision = self.score_revision.wrapping_add(1);
         }
+    }
+
+    /// The instrument whose part is on the page, or `None` for the full score. It keeps to its
+    /// instrument when others are added or deleted.
+    pub fn shown_part(&self) -> Option<usize> {
+        let (number, id) = self.shown_part.as_ref()?;
+        let parts = &self.score().parts;
+        let there = parts.get(*number).is_some_and(|p| p.id == *id);
+        there.then_some(*number).or_else(|| parts.iter().position(|p| p.id == *id))
+    }
+
+    /// Show the part of one instrument, or the full score. The score itself stays as it is.
+    pub fn show_part(&mut self, part: Option<usize>) {
+        let shown = part.and_then(|p| Some((p, self.score().parts.get(p)?.id.clone())));
+        self.set_status(
+            match shown {
+                Some((p, _)) => {
+                    let name = crate::fonts::ui_text(&player_name(self.score(), p));
+                    format!("Part for {name}. Changes to its notes go into the full score")
+                }
+                None => "Full score".to_string(),
+            },
+            false,
+        );
+        self.shown_part = shown;
+        self.score_revision = self.score_revision.wrapping_add(1);
+    }
+
+    /// Parts choose their own lines and pages, so breaks can only be set where they are seen.
+    fn breaks_are_shown(&mut self) -> bool {
+        if self.shown_part().is_some() {
+            self.set_status("A part makes its own lines and pages. Go to the full score to set breaks there", true);
+            return false;
+        }
+        true
     }
 
     pub fn active_playback_addrs(&self) -> Vec<NoteAddr> {
@@ -668,7 +724,7 @@ impl Backend {
     fn start_score(&mut self, app: AppScore) {
         self.stop_audio();
         self.app = app;
-        self.forget_mute_and_solo();
+        self.forget_open_score();
         self.current_path = None;
         self.dirty = false;
         self.score_revision = self.score_revision.wrapping_add(1);
@@ -1361,6 +1417,9 @@ impl Backend {
     }
 
     pub fn set_system_break(&mut self, measure_index: usize, value: bool) -> bool {
+        if !self.breaks_are_shown() {
+            return false;
+        }
         match self.app.set_system_break(measure_index, value) {
             Ok(_) => {
                 self.dirty = true;
@@ -1383,6 +1442,9 @@ impl Backend {
     }
 
     pub fn set_page_break(&mut self, measure_index: usize, value: bool) -> bool {
+        if !self.breaks_are_shown() {
+            return false;
+        }
         match self.app.set_page_break(measure_index, value) {
             Ok(_) => {
                 self.dirty = true;
@@ -1558,6 +1620,12 @@ impl Backend {
         passage: &ruscore_core::Passage,
         insert: bool,
     ) -> bool {
+        let below = passage.lines.iter().map(|l| l.staff).max().unwrap_or(0);
+        let staves = self.score().parts.get(addr.part).map_or(0, |p| p.staves.len());
+        if self.shown_part().is_some() && addr.staff + below >= staves {
+            self.set_status("These notes come from several staves. Paste them in the full score", true);
+            return false;
+        }
         match self.app.paste_passage(addr, passage, insert) {
             Ok(_) => {
                 self.dirty = true;
@@ -1739,7 +1807,7 @@ impl Backend {
         match load_app_score(path) {
             Ok(app) => {
                 self.app = app;
-                self.forget_mute_and_solo();
+                self.forget_open_score();
                 self.current_path = Some(path.to_path_buf());
                 self.own_file = None;
                 self.dirty = false;
@@ -1829,15 +1897,18 @@ impl Backend {
         }
     }
 
+    /// Write the full score, or the part of one instrument, as PDF.
     pub fn export_pdf(
         &mut self,
         path: &Path,
+        part: Option<usize>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        match crate::fonts::export_score_pdf_with_bars(
-            self.app.score(),
-            path,
-            self.bars_per_line,
-        ) {
+        let (score, bars) = (self.app.score(), self.bars_per_line);
+        let result = match part {
+            Some(part) => crate::fonts::export_part_pdf(score, part, path, bars),
+            None => crate::fonts::export_score_pdf_with_bars(score, path, bars),
+        };
+        match result {
             Ok(()) => {
                 self.set_status(format!("Exported PDF to {}", path.display()), false);
                 Ok(())
@@ -1847,6 +1918,34 @@ impl Backend {
                 Err(e)
             }
         }
+    }
+
+    /// The PDF file of every part in `folder`.
+    pub fn part_pdf_paths(&self, folder: &Path) -> Vec<PathBuf> {
+        part_file_names(self.score()).iter().map(|name| folder.join(format!("{name}.pdf"))).collect()
+    }
+
+    /// Write a PDF for every instrument into `folder`, on a background thread. Files of the
+    /// same name are replaced.
+    pub fn export_part_pdfs_async(&mut self, folder: &Path) {
+        let paths = self.part_pdf_paths(folder);
+        let (score, bars, folder) = (self.score().clone(), self.bars_per_line, folder.to_path_buf());
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.bg_tasks.push(rx);
+        self.set_status(format!("Exporting {} parts...", paths.len()), false);
+        std::thread::spawn(move || {
+            let write = |(part, path): (usize, &PathBuf)| {
+                let result = crate::fonts::export_part_pdf(&score, part, path, bars);
+                result.err().map(|e| format!("{}: {e}", player_name(&score, part)))
+            };
+            let failed: Vec<String> = paths.iter().enumerate().filter_map(write).collect();
+            let _ = tx.send(if failed.is_empty() {
+                (format!("Exported {} parts to {}", paths.len(), folder.display()), false)
+            } else {
+                let done = paths.len() - failed.len();
+                (format!("Exported {done} of {} parts. {}", paths.len(), failed.join("; ")), true)
+            });
+        });
     }
 
     pub fn export_lilypond(
@@ -2002,6 +2101,35 @@ impl Backend {
         ok
     }
 
+    /// Another instrument for a part from `measure` on, or `None` to go on with the one before.
+    pub fn change_instrument_from(&mut self, part: usize, measure: usize, preset: Option<&InstrumentPreset>) -> bool {
+        let bar = measure + 1;
+        let what = match preset {
+            Some(preset) => format!("{} from bar {bar}", preset.name),
+            None => format!("No new instrument at bar {bar}"),
+        };
+        self.edit(&what, |app| app.change_instrument_from(part, measure, preset))
+    }
+
+    pub fn set_paper(&mut self, paper: Paper) -> bool {
+        self.edit("Paper changed", |app| app.set_paper(paper))
+    }
+
+    pub fn set_repeat_times(&mut self, measure: usize, times: u8) -> bool {
+        self.edit("Repeat count changed", |app| app.set_repeat_times(measure, times))
+    }
+
+    /// Set the loudness, muting and color of the notes at `addrs`.
+    pub fn set_note_details(&mut self, addrs: &[NoteAddr], what: &str, change: impl Fn(&mut NoteDetails)) -> bool {
+        self.edit(what, |app| {
+            app.edit_notes(what, addrs, |_, note| {
+                let mut details = NoteDetails::of(note);
+                change(&mut details);
+                details.put(note);
+            })
+        })
+    }
+
     pub fn delete_part(&mut self, part_index: usize) -> bool {
         self.apply_command(delete_part_command(self.app.score(), part_index))
     }
@@ -2102,7 +2230,7 @@ mod tests {
         let text = AppSettings { piano_range: (36, 96), mute_entry: true, ..Default::default() };
         assert_eq!(AppSettings::parse(&text.to_text()), text);
         // Nonsense in the file is ignored.
-        assert_eq!(AppSettings::parse("piano_range=90-20\nmute_entry=x"), AppSettings::default());
+        assert_eq!(AppSettings::parse("piano_range=90-20\nmute_entry=x\nmidi_keyboard="), AppSettings::default());
         let loud = AppSettings { master_volume: 120, metronome_volume: 0, ..Default::default() };
         assert_eq!(AppSettings::parse(&loud.to_text()), loud);
         assert_eq!(AppSettings::parse("master_volume=200"), AppSettings::default());
@@ -2185,7 +2313,7 @@ mod tests {
         let mut backend = Backend::new();
         assert!(backend.save_or_ask(&path));
         let plain = std::fs::read_to_string(&path).unwrap();
-        let styled = plain.replace("<Score>", "<Score><Style><pageWidth>5.8</pageWidth></Style>");
+        let styled = plain.replacen("<voice>", "<voice><FretDiagram><strings>6</strings></FretDiagram>", 1);
         std::fs::write(&path, &styled).unwrap();
 
         backend.load_score(&path).unwrap();

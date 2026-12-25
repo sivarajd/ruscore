@@ -1,9 +1,10 @@
 //! Playing a score with the built-in sounds, from the `orchestrion` synthesizer.
 
+use crate::moving::{moved_volume, PartMoves};
 use crate::mix::{volume_gain, Frames, SharedMix, Strip};
 use crate::SAMPLE_RATE;
 use orchestrion::{Bank, Program, Synth};
-use ruscore_core::{percussion::DRUM_CHANNEL, PlaybackEvent};
+use ruscore_core::{moves::Move, percussion::DRUM_CHANNEL, PlaybackEvent};
 use std::sync::{Arc, OnceLock};
 
 /// Frames between two looks at the mixer.
@@ -67,6 +68,7 @@ pub(crate) struct BuiltInSource {
     parts: Vec<usize>,
     changes: Vec<NoteChange>,
     next_change: usize,
+    moves: PartMoves,
     clicks: Vec<Click>,
     next_click: usize,
     click_gain: Option<f32>,
@@ -82,7 +84,7 @@ pub(crate) struct BuiltInSource {
 }
 
 impl BuiltInSource {
-    pub(crate) fn new(events: &[PlaybackEvent], mix: SharedMix) -> Self {
+    pub(crate) fn new(events: &[PlaybackEvent], moves: Vec<Move>, mix: SharedMix) -> Self {
         let (ticks, notes): (Vec<_>, Vec<_>) = events.iter().partition(|e| e.is_metronome);
         let mut clicks: Vec<Click> = ticks.into_iter().map(Click::new).collect();
         clicks.sort_by_key(|c| c.start);
@@ -119,6 +121,7 @@ impl BuiltInSource {
             parts: sounds_used.into_iter().map(|(part, _)| part).collect(),
             changes,
             next_change: 0,
+            moves: PartMoves::new(moves),
             clicks,
             next_click: 0,
             click_gain: None,
@@ -135,11 +138,15 @@ impl BuiltInSource {
 
     /// Make the frames up to the next note that starts or ends.
     fn make_block(&mut self) {
+        self.moves.go_to(self.position);
         {
             let mix = self.mix.lock().unwrap();
             for (channel, part) in self.parts.iter().enumerate() {
                 let strip = mix.strip(Strip::Part(*part));
-                self.synth.set_volume(channel, strip.volume);
+                let now = self.moves.of(*part);
+                self.synth.set_volume(channel, moved_volume(strip.volume, &now));
+                self.synth.set_expression(channel, now.expression);
+                self.synth.set_bend(channel, now.cents);
                 self.synth.set_pan(channel, strip.pan);
             }
             self.click_target = volume_gain(mix.metronome);
@@ -191,5 +198,39 @@ impl Frames for BuiltInSource {
 
     fn total(&self) -> u64 {
         self.total
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// How much of 440 Hz and how much of 880 Hz there is in a middle A played with `moves`.
+    fn heard(moves: Vec<Move>) -> [f32; 2] {
+        let score = {
+            use ruscore_core::{Duration, Note, Pitch, Score, Step};
+            let mut score = Score::new("Test", 120, 4, 4, 0, 1);
+            score.parts[0].midi_program = 73;
+            score.parts[0].staves[0].measures[0].voices[0] = vec![Note::new(Pitch::new(Step::A, 4), Duration::Whole)];
+            score
+        };
+        let events = ruscore_core::to_playback_events(&score, &Default::default());
+        let mut source = BuiltInSource::new(&events, moves, SharedMix::default());
+        let frames: Vec<f32> = std::iter::from_fn(|| source.next_frame()).map(|(l, r)| l + r).collect();
+        let part = &frames[SAMPLE_RATE as usize..SAMPLE_RATE as usize * 3 / 2];
+        [440.0, 880.0].map(|hz: f32| {
+            let turn = |i: usize| (std::f32::consts::TAU * hz * i as f32 / SAMPLE_RATE as f32).sin_cos();
+            let (a, b) = part.iter().enumerate().fold((0.0, 0.0), |(a, b), (i, v)| (a + v * turn(i).0, b + v * turn(i).1));
+            a.hypot(b) / part.len() as f32
+        })
+    }
+
+    #[test]
+    fn bends_and_expression_are_heard() {
+        let plain = heard(Vec::new());
+        let bent = heard(vec![Move { secs: 0.5, cents: 1200.0, ..Move::plain(0) }]);
+        assert!(bent[0] < plain[0] * 0.05 && bent[1] > plain[1] * 2.0, "{plain:?} {bent:?}");
+        let quiet = heard(vec![Move { secs: 0.5, expression: 64, ..Move::plain(0) }]);
+        assert!((quiet[0] / plain[0] - 0.25).abs() < 0.08, "{plain:?} {quiet:?}");
     }
 }

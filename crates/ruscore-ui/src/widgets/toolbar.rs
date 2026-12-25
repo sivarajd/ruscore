@@ -1,6 +1,7 @@
 use crate::icons::{icon_button, icon_text_button, icon_text_toggle_subtle, Icon};
 use crate::widgets::score_view::ZOOM_STEP;
 use crate::{Backend, LilyPondFormat, Theme};
+use ruscore_core::player_parts::{part_file_names, player_name};
 
 /// Actions requested from the main toolbar.
 #[derive(Default)]
@@ -91,13 +92,27 @@ impl<'a> Toolbar<'a> {
             }
 
             ui.menu_button("Export", |ui| {
-                if ui.button("PDF (.pdf)").clicked() {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("PDF", &["pdf"])
-                        .save_file()
-                    {
-                        let _ = self.backend.export_pdf(&path);
+                let shown = self.backend.shown_part();
+                if let Some(part) = shown {
+                    let name = crate::fonts::ui_text(&player_name(self.backend.score(), part));
+                    if ui.button(format!("PDF of the part for {name}")).clicked() {
+                        let names = part_file_names(self.backend.score());
+                        Self::export_pdf_dialog(self.backend, Some(part), Some(&names[part]));
+                        ui.close();
                     }
+                }
+                let label = if shown.is_some() { "PDF of the full score" } else { "PDF (.pdf)" };
+                if ui.button(label).clicked() {
+                    Self::export_pdf_dialog(self.backend, None, None);
+                    ui.close();
+                }
+                if self.backend.score().parts.len() > 1
+                    && ui
+                        .button("All parts as PDFs...")
+                        .on_hover_text("One PDF for each instrument, in a folder you choose")
+                        .clicked()
+                {
+                    Self::export_parts_dialog(self.backend);
                     ui.close();
                 }
                 ui.separator();
@@ -194,6 +209,8 @@ impl<'a> Toolbar<'a> {
                     self.backend.append_measure();
                 }
 
+                self.part_picker(ui);
+
                 ui.separator();
 
                 if icon_button(ui, Icon::ZoomOut, 28.0, false, true, "Zoom out (Ctrl+-)")
@@ -276,6 +293,68 @@ impl<'a> Toolbar<'a> {
         });
 
         actions
+    }
+
+    /// Which music is on the page: that of everyone, or of one player.
+    fn part_picker(&mut self, ui: &mut egui::Ui) {
+        let count = self.backend.score().parts.len();
+        let shown = self.backend.shown_part();
+        if count < 2 && shown.is_none() {
+            return;
+        }
+        ui.separator();
+        let name = |part: Option<usize>| match part {
+            Some(part) => crate::fonts::ui_text(&player_name(self.backend.score(), part)),
+            None => "Full score".to_string(),
+        };
+        let mut picked = shown;
+        egui::ComboBox::from_id_salt("shown_part")
+            .selected_text(name(shown))
+            .width(130.0)
+            .height(420.0)
+            .truncate()
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut picked, None, name(None));
+                ui.separator();
+                for part in 0..count {
+                    ui.selectable_value(&mut picked, Some(part), name(Some(part)));
+                }
+            })
+            .response
+            .on_hover_text("Show the full score, or the part of one player");
+        if picked != shown {
+            self.backend.show_part(picked);
+        }
+    }
+
+    fn export_pdf_dialog(backend: &mut Backend, part: Option<usize>, name: Option<&str>) {
+        let mut dialog = rfd::FileDialog::new().add_filter("PDF", &["pdf"]);
+        if let Some(name) = name {
+            dialog = dialog.set_file_name(format!("{name}.pdf"));
+        }
+        if let Some(path) = dialog.save_file() {
+            let _ = backend.export_pdf(&path, part);
+        }
+    }
+
+    /// Ask for a folder and write every part there, after a question if that replaces files.
+    fn export_parts_dialog(backend: &mut Backend) {
+        let Some(folder) = rfd::FileDialog::new().set_title("Folder for the parts").pick_folder() else {
+            return;
+        };
+        let there = backend.part_pdf_paths(&folder).iter().filter(|p| p.exists()).count();
+        let replace = || {
+            let files = if there == 1 { "1 of these files is".into() } else { format!("{there} of these files are") };
+            rfd::MessageDialog::new()
+                .set_title("Replace files?")
+                .set_description(format!("{files} already in this folder and will be replaced."))
+                .set_buttons(rfd::MessageButtons::OkCancel)
+                .show()
+                == rfd::MessageDialogResult::Ok
+        };
+        if there == 0 || replace() {
+            backend.export_part_pdfs_async(&folder);
+        }
     }
 
     pub fn open_file_dialog(backend: &mut Backend) -> bool {

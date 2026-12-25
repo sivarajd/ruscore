@@ -260,6 +260,7 @@ impl StartPage {
                     ("N", "Toggle Note Input mode"),
                     ("I", "Toggle Insert / Overwrite mode"),
                     ("A–G", "Enter pitch (in Note Input mode)"),
+                    ("MIDI keyboard", "Enter notes; keys held together make a chord"),
                     ("Shift+A–G", "Stack chord pitch onto note"),
                     ("Alt+1–8", "Stack diatonic interval above top"),
                     ("Up / Down", "Pitch ±1 semitone (head or chord)"),

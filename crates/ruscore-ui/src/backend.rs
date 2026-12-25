@@ -186,7 +186,8 @@ pub struct Backend {
     overwrite_warning: Option<OverwriteWarning>,
     tempo_multiplier: f32,
     metronome_enabled: bool,
-    bars_per_line: usize,
+    /// `None` for as many as fit.
+    bars_per_line: Option<usize>,
     playback_events: Vec<PlaybackEvent>,
     status_message: Option<(String, bool)>,
     bg_tasks: Vec<std::sync::mpsc::Receiver<(String, bool)>>,
@@ -227,7 +228,7 @@ impl Backend {
             overwrite_warning: None,
             tempo_multiplier: 1.0,
             metronome_enabled: false,
-            bars_per_line: 4,
+            bars_per_line: None,
             playback_events: Vec::new(),
             status_message,
             bg_tasks: Vec::new(),
@@ -643,12 +644,13 @@ impl Backend {
         self.metronome_enabled = enabled;
     }
 
-    pub fn bars_per_line(&self) -> usize {
+    /// How many bars go on each line, or `None` for as many as fit.
+    pub fn bars_per_line(&self) -> Option<usize> {
         self.bars_per_line
     }
 
-    pub fn set_bars_per_line(&mut self, count: usize) {
-        let clamped = count.clamp(1, 16);
+    pub fn set_bars_per_line(&mut self, count: Option<usize>) {
+        let clamped = count.map(|count| count.clamp(1, 16));
         if self.bars_per_line != clamped {
             self.bars_per_line = clamped;
             self.score_revision = self.score_revision.wrapping_add(1);

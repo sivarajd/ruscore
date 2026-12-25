@@ -473,14 +473,20 @@ impl Inspector {
                     });
                     ui.horizontal(|ui| {
                         prop_label(ui, "Bars / line");
-                        let mut bpl = backend.bars_per_line();
+                        let mut fixed = backend.bars_per_line();
+                        let mut fit = fixed.is_none();
                         if ui
-                            .add(egui::DragValue::new(&mut bpl).range(1..=16))
-                            .on_hover_text("Number of bars per line (also used for PDF export)")
+                            .checkbox(&mut fit, "Auto")
+                            .on_hover_text("Fit as many bars on each line as the notes leave room for")
                             .changed()
                         {
-                            backend.set_bars_per_line(bpl);
+                            fixed = (!fit).then_some(4);
                         }
+                        if let Some(count) = &mut fixed {
+                            ui.add(egui::DragValue::new(count).range(1..=16))
+                                .on_hover_text("Number of bars per line (also used for PDF export)");
+                        }
+                        backend.set_bars_per_line(fixed);
                     });
                     ui.label(
                         egui::RichText::new(format!(

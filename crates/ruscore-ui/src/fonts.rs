@@ -86,21 +86,17 @@ pub fn export_score_pdf(
     score: &ruscore_core::Score,
     path: &std::path::Path,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    export_score_pdf_with_bars(score, path, 4)
+    export_score_pdf_with_bars(score, path, None)
 }
 
-/// Export `score` to a multi-page A4 vector PDF with an explicit `bars_per_line` layout setting.
+/// Export `score` to a multi-page A4 vector PDF with this many bars on a line, or as many as fit.
 pub fn export_score_pdf_with_bars(
     score: &ruscore_core::Score,
     path: &std::path::Path,
-    bars_per_line: usize,
+    bars_per_line: Option<usize>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use pdf_writer::{Content, Finish, Name, Pdf, Rect, Ref, Str, TextStr};
-    use ruscore_layout::LayoutConfig;
-    use ruscore_render::{
-        compute_layout_for_score, only_systems, render_svg_with_layout_config,
-        sheet_config_with_bars, systems,
-    };
+    use ruscore_render::{only_systems, render_svg_with_layout_config, systems, wide_sheet_layout};
     use std::collections::HashMap;
 
     let engraved = ruscore_core::engraved_score(score);
@@ -114,17 +110,22 @@ pub fn export_score_pdf_with_bars(
     let print_w = A4_W - 2.0 * MARGIN_X;
     let print_h = A4_H - MARGIN_TOP - MARGIN_BOTTOM;
 
-    let config = sheet_config_with_bars(bars_per_line);
-    let layout = compute_layout_for_score(
-        score,
-        &LayoutConfig {
-            measures_per_row: config.measures_per_system,
-            ..Default::default()
-        },
-    );
-    let svg = render_svg_with_layout_config(score, &layout, &config)?;
-    let (svg, _) = add_part_names(&svg, score);
+    let engrave = |wider: f32| -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
+        let (layout, config) = wide_sheet_layout(score, bars_per_line, wider);
+        let svg = render_svg_with_layout_config(score, &layout, &config)?;
+        let (svg, _) = add_part_names(&svg, score);
+        let systems = systems(&svg, config.options().staff_size);
+        Ok((svg, config.options().width, systems))
+    };
     let opts = pdf_usvg_options();
+    let (mut svg, width, mut systems) = engrave(1.0)?;
+    // The staves of a big score only fit on the paper if they are small. Lines as wide as that
+    // leaves room for fill the page, and hold more bars.
+    let tallest = systems.iter().map(|s| s.bottom - s.top).fold(0.0, f32::max);
+    let sheet = width * print_h / print_w;
+    if tallest > sheet {
+        (svg, _, systems) = engrave((tallest / sheet).min(4.0))?;
+    }
     let tree = svg2pdf::usvg::Tree::from_str(&svg, &opts)?;
     let svg_size = tree.size();
     let svg_w = svg_size.width().max(1.0);
@@ -198,7 +199,6 @@ pub fn export_score_pdf_with_bars(
     };
 
     // Whole systems on every page (page 1 is shorter if header/copyright are present).
-    let systems = systems(&svg, config.options().staff_size);
     let breaks = |measure: usize| {
         let staves = score.parts.iter().flat_map(|p| &p.staves);
         staves.filter_map(|s| s.measures.get(measure)).any(|m| m.page_break)

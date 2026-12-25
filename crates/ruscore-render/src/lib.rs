@@ -1,4 +1,5 @@
 mod connectors;
+mod lines;
 mod rows;
 mod signatures;
 mod svg;
@@ -8,6 +9,7 @@ mod voices;
 
 pub use acorde_render_svg::*;
 pub use connectors::{bracket_bounds, BracketBounds};
+pub use lines::{sheet_layout, wide_sheet_layout};
 pub use rows::{only_systems, systems, System};
 pub use signatures::{signature_bounds, SignatureBounds};
 
@@ -46,7 +48,13 @@ pub fn default_sheet_config() -> SvgRenderConfig {
 
 /// Sheet rendering configuration with a custom `measures_per_system` (`1..=16`).
 pub fn sheet_config_with_bars(bars_per_line: usize) -> SvgRenderConfig {
+    sheet_config(bars_per_line, 1.0)
+}
+
+/// As [`sheet_config_with_bars`], on a sheet `wider` times as wide.
+fn sheet_config(bars_per_line: usize, wider: f32) -> SvgRenderConfig {
     let mut opts = default_sheet_options();
+    opts.width *= wider;
     opts.measures_per_system = bars_per_line.clamp(1, 16);
     SvgRenderConfig::new(opts)
         .with_smufl_font(DEFAULT_SMUFL_FONT)

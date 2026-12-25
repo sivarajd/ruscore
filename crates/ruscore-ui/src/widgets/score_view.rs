@@ -6,9 +6,8 @@ use egui::{
 };
 use ruscore_core::brackets::BracketSpan;
 use ruscore_core::{clef_at_note, signature_source, tab, NoteAddr, SignatureAddr, SignatureKind};
-use ruscore_layout::LayoutConfig;
 use ruscore_render::{
-    compute_layout_for_score, render_page, sheet_config_with_bars, signature_bounds, bracket_bounds, AddressBounds, BracketBounds,
+    render_page, sheet_layout, signature_bounds, bracket_bounds, AddressBounds, BracketBounds,
     SignatureBounds,
 };
 use std::collections::BTreeMap;
@@ -762,19 +761,12 @@ impl ScoreView {
     fn render_score(
         &mut self,
         score: &ruscore_core::Score,
-        bars_per_line: usize,
+        bars_per_line: Option<usize>,
         ctx: &egui::Context,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let engraved = ruscore_core::engraved_score(score);
         let score = engraved.as_ref();
-        let config = sheet_config_with_bars(bars_per_line);
-        let layout = compute_layout_for_score(
-            score,
-            &LayoutConfig {
-                measures_per_row: config.measures_per_system,
-                ..Default::default()
-            },
-        );
+        let (layout, config) = sheet_layout(score, bars_per_line);
         let (svg, mut metadata) = render_page(score, &layout, &config)?;
         let mut signatures = signature_bounds(&svg, config.options().staff_size);
         let mut brackets = bracket_bounds(&svg, score);
@@ -1566,7 +1558,7 @@ mod tests {
             ..Default::default()
         };
         let mut view = ScoreView::new();
-        view.render_score(&setup.build().unwrap(), 4, &egui::Context::default())
+        view.render_score(&setup.build().unwrap(), Some(4), &egui::Context::default())
             .unwrap();
         play(&mut view, bar);
         view
@@ -1642,7 +1634,7 @@ mod tests {
         let mut backend = Backend::new();
         backend.new_score();
         let last = backend.score().parts[0].staves[0].measures.len() - 1;
-        backend.set_bars_per_line(1);
+        backend.set_bars_per_line(Some(1));
         let mut view = ScoreView::new();
         let ctx = egui::Context::default();
         let top = |view: &mut ScoreView, time: f64| {
@@ -1691,7 +1683,7 @@ mod tests {
         }
         let score = app.score();
         let mut view = ScoreView::new();
-        view.render_score(score, 2, &egui::Context::default()).unwrap();
+        view.render_score(score, Some(2), &egui::Context::default()).unwrap();
         let bound = |addr| {
             let found = view.address_bounds.iter().find(|b| bound_to_addr(b) == addr);
             found.cloned().unwrap()
@@ -1741,7 +1733,7 @@ mod tests {
         app.set_clef_from(0, 0, 2, Clef::Bass).unwrap();
         let mut view = ScoreView::new();
         let ctx = egui::Context::default();
-        view.render_score(app.score(), 4, &ctx).unwrap();
+        view.render_score(app.score(), Some(4), &ctx).unwrap();
         // The clef repeated at the start of the second line belongs to bar 3.
         let repeated = view.signatures.iter().find(|b| {
             b.addr.kind == SignatureKind::Clef && b.addr.measure == 4
@@ -1775,7 +1767,7 @@ mod tests {
         app.toggle_bracket(outer, PartGroupSymbol::Bracket).unwrap();
         app.toggle_bracket(inner, PartGroupSymbol::Square).unwrap();
         let mut view = ScoreView::new();
-        view.render_score(app.score(), 4, &egui::Context::default()).unwrap();
+        view.render_score(app.score(), Some(4), &egui::Context::default()).unwrap();
         assert_eq!(view.brackets.len(), 4);
         for b in view.brackets.clone() {
             // Between the staves, where only the brackets are.

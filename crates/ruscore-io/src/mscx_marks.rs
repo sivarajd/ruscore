@@ -126,7 +126,7 @@ fn restore_tempos(score: &mut Score, root: Node) {
     }
 }
 
-fn chords(score: &Score) -> impl Iterator<Item = &Note> {
+pub fn chords(score: &Score) -> impl Iterator<Item = &Note> {
     let measures = score.parts.iter().flat_map(|p| &p.staves).flat_map(|s| &s.measures);
     measures.flat_map(|m| &m.voices).flatten().filter(|n| !n.is_rest)
 }

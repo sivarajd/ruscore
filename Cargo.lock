@@ -3679,6 +3679,7 @@ name = "ruscore-io"
 version = "0.1.0"
 dependencies = [
  "acorde-io",
+ "midly",
  "roxmltree 0.21.3",
  "ruscore-core",
  "serde_json",

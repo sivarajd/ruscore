@@ -1,4 +1,8 @@
 mod losses;
+mod midi_import;
+mod midi_names;
+mod midi_rhythm;
+mod mscx_drums;
 mod mscx_marks;
 mod mscx_mix;
 mod mscx_tab;
@@ -34,6 +38,7 @@ fn import_bytes(bytes: &[u8], extension: &str) -> Result<Score> {
             let text = acorde_io::decode_xml_text(bytes)?;
             let mut score = acorde_io::parse_mscx(&text)?;
             mscx_tab::restore(&mut score, &text);
+            mscx_drums::restore(&mut score);
             mscx_marks::restore(&mut score, &text);
             mscx_mix::restore(&mut score, &text, None);
             score
@@ -42,11 +47,12 @@ fn import_bytes(bytes: &[u8], extension: &str) -> Result<Score> {
             let mut score = acorde_io::parse_mscz(bytes)?;
             let text = mscx_tab::mscx_text(bytes)?;
             mscx_tab::restore(&mut score, &text);
+            mscx_drums::restore(&mut score);
             mscx_marks::restore(&mut score, &text);
             mscx_mix::restore(&mut score, &text, mscx_tab::audio_settings(bytes).as_deref());
             score
         }
-        "mid" | "midi" => acorde_io::parse_midi(bytes)?,
+        "mid" | "midi" => midi_import::parse(bytes)?,
         ext => return Err(format!("unsupported file extension: {ext}").into()),
     };
 
@@ -71,6 +77,7 @@ fn export_bytes(score: &Score, extension: &str) -> Result<Vec<u8>> {
         "mscx" => {
             let score = with_opening_signatures(score);
             let mut xml = mscx_tab::serialize(&score)?;
+            mscx_drums::write(&mut xml, &score);
             mscx_marks::write(&mut xml, &score);
             mscx_mix::write(&mut xml, &score);
             xml.into()
@@ -78,8 +85,9 @@ fn export_bytes(score: &Score, extension: &str) -> Result<Vec<u8>> {
         "mscz" => {
             let score = with_opening_signatures(score);
             let mixed = mscx_mix::needed(&score);
-            if mixed || mscx_tab::has_tab(&score) || mscx_marks::needed(&score) {
+            if mixed || mscx_tab::has_tab(&score) || mscx_drums::needed(&score) || mscx_marks::needed(&score) {
                 let mut xml = mscx_tab::serialize(&score)?;
+                mscx_drums::write(&mut xml, &score);
                 mscx_marks::write(&mut xml, &score);
                 mscx_mix::write(&mut xml, &score);
                 let settings = mixed.then(|| mscx_mix::audio_settings(&score));

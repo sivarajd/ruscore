@@ -1,6 +1,8 @@
+use super::midi_input::PlayedNote;
 use super::tab_input::{KeyPress, TabCursor};
 use crate::widgets::controls::key_for_app;
-use crate::widgets::score_view::ZOOM_STEP;
+use crate::widgets::entry_note::EntryNote;
+use crate::widgets::score_view::{clef_bottom_diatonic, pitch_diatonic, ZOOM_STEP};
 use crate::widgets::inspector::Inspector;
 use crate::widgets::mixer::mixer_panel;
 use crate::widgets::palette::{Palette, PanelToggles};
@@ -13,14 +15,18 @@ use ruscore_core::percussion::{
     drum_shortcut, is_kit_part, kit_note, kit_piece_for_letter, nearest_kit_piece,
 };
 use ruscore_core::tab::is_doubled_tab;
+use ruscore_core::lyrics::verses;
+use ruscore_core::signatures::clef_at_note;
 use ruscore_core::{
-    entry_alter, written_key_fifths, Duration, Note, NoteAddr, Pitch, SelectionFilter, SignatureKind, Step,
+    entry_alter, spell_in_key, written_key_fifths, Clef, Duration, Note, NoteAddr, Pitch, SelectionFilter, SignatureKind, Step,
 };
 
 /// Inline lyric editor state anchored directly beneath the active note on the score canvas.
 struct LyricEditorState {
     addr: NoteAddr,
     text: String,
+    /// The word as it is in the score.
+    was: String,
     /// True when the previous note ended with `-` (so the next syllable is `middle` or `end`).
     in_word: bool,
     needs_focus: bool,
@@ -59,7 +65,14 @@ pub struct EditorPage {
     context_menu: Option<(egui::Pos2, Option<NoteAddr>)>,
     /// Active inline lyric editor (`Ctrl+L`).
     lyric_editor: Option<LyricEditorState>,
+    /// The box had the keys of this frame, even if one of them closed it.
+    lyric_editor_had_keys: bool,
     pub(super) tab_cursor: TabCursor,
+    /// Keys down on the MIDI keyboard, and what they entered last.
+    pub(super) held_keys: Vec<u8>,
+    pub(super) played: Option<PlayedNote>,
+    /// The part on the page when the selection was last checked against it.
+    seen_part: Option<usize>,
 }
 
 impl EditorPage {
@@ -82,7 +95,11 @@ impl EditorPage {
             internal_clipboard: None,
             context_menu: None,
             lyric_editor: None,
+            lyric_editor_had_keys: false,
             tab_cursor: TabCursor::default(),
+            held_keys: Vec::new(),
+            played: None,
+            seen_part: None,
         }
     }
 
@@ -102,6 +119,10 @@ impl EditorPage {
         self.palette.note_input_active
     }
 
+    pub(crate) fn set_insert_mode(&mut self, on: bool) {
+        self.palette.insert_mode = on;
+    }
+
     pub fn insert_mode(&self) -> bool {
         self.palette.insert_mode
     }
@@ -117,6 +138,23 @@ impl EditorPage {
             voice: self.palette.active_voice,
             ..default_addr()
         };
+    }
+
+    /// While the part of one instrument is on the page, let go of everything selected on others,
+    /// so that no edit can reach what is out of sight.
+    fn keep_to_shown_part(&mut self, backend: &Backend) {
+        let shown = backend.shown_part();
+        if std::mem::replace(&mut self.seen_part, shown) != shown {
+            self.before_filter = None;
+            self.context_menu = None;
+        }
+        let Some(part) = shown else { return };
+        self.score_view.select_only_in(part);
+        self.lyric_editor.take_if(|editor| editor.addr.part != part);
+        if self.entry_cursor.part != part {
+            let NoteAddr { measure, voice, .. } = self.entry_cursor;
+            self.entry_cursor = NoteAddr { part, staff: 0, measure, voice, note: 0 };
+        }
     }
 
     fn set_active_voice(&mut self, voice: usize) {
@@ -163,6 +201,7 @@ impl EditorPage {
 
     /// Render the MuseScore-style editor workspace.
     pub fn ui(&mut self, ui: &mut egui::Ui, backend: &mut Backend) {
+        self.keep_to_shown_part(backend);
         // Top Note Input toolbar strip.
         egui::Panel::top("note_input_panel").show(ui, |ui| {
             let has_selection = !self.score_view.selected_items.is_empty();
@@ -176,15 +215,7 @@ impl EditorPage {
             self.filter_button = actions.filter_button;
 
             if actions.toggle_insert_mode {
-                self.palette.insert_mode = !self.palette.insert_mode;
-                backend.set_status(
-                    if self.palette.insert_mode {
-                        "Insert mode on (reflows across bars)"
-                    } else {
-                        "Overwrite mode on"
-                    },
-                    false,
-                );
+                self.toggle_insert_mode(backend);
             }
             if let Some(v) = actions.set_voice {
                 self.set_active_voice(v);
@@ -233,9 +264,6 @@ impl EditorPage {
             }
             if actions.toggle_mixer {
                 self.show_mixer = !self.show_mixer;
-            }
-            if actions.add_note {
-                self.add_note_from_palette(backend, self.target_addr_for_insert());
             }
             if actions.toggle_tie && has_selection && self.selection_filter.ties {
                 let items = self.filtered_selection(backend);
@@ -326,7 +354,8 @@ impl EditorPage {
                     let primary = self.score_view.selected.clone();
                     let place = match (self.score_view.selected_signature(), &primary) {
                         (Some(sign), _) => Some((sign.part, sign.staff)),
-                        (None, note) => note.as_ref().map(|a| (a.part, a.staff)),
+                        (None, Some(note)) => Some((note.part, note.staff)),
+                        (None, None) => backend.shown_part().map(|part| (part, 0)),
                     };
                     self.inspector.set_selection_count(count, primary);
                     self.inspector.follow_staff(place);
@@ -334,6 +363,8 @@ impl EditorPage {
                 });
         }
 
+        // An instrument may just have been added or deleted.
+        self.keep_to_shown_part(backend);
         // Sync caret/ghost/voice-dimming + live playback highlight before drawing canvas.
         self.score_view.set_editor_overlay(
             self.palette.note_input_active,
@@ -341,6 +372,8 @@ impl EditorPage {
             self.palette.active_voice,
             Some(self.entry_cursor.clone()),
         );
+        let (accidental, duration, dots, is_rest) = self.palette.params();
+        self.score_view.set_entry_note(EntryNote { duration, dots, accidental, is_rest });
         let string_cursor = self.tab_cursor_on_page(backend);
         self.score_view.set_string_cursor(string_cursor);
         self.score_view
@@ -488,7 +521,7 @@ impl EditorPage {
                 .hit
                 .clone()
                 .or(click.nearest)
-                .unwrap_or_else(default_addr);
+                .unwrap_or_else(|| self.entry_cursor.clone());
 
             if self.palette.note_input_active && !click.modifiers.ctrl && !click.modifiers.command && !click.modifiers.shift {
                 self.entry_cursor = target.clone();
@@ -546,6 +579,12 @@ impl EditorPage {
                     Err(why) => why,
                 };
                 backend.set_status(told, false);
+            } else if let Some(word) = click.lyric {
+                self.entry_cursor = word.0.clone();
+                // The box for lyrics has the first verse only.
+                let edit = if word.1 == 1 { ", or Ctrl+L to edit it" } else { "" };
+                self.score_view.select_lyric(word);
+                backend.set_status(format!("Lyric: press Delete to remove it{edit}"), false);
             } else {
                 self.score_view.clear_selection();
                 self.entry_cursor = target;
@@ -580,7 +619,8 @@ impl EditorPage {
         self.entry_cursor = addr.clone();
         self.lyric_editor = Some(LyricEditorState {
             addr,
-            text: existing,
+            text: existing.clone(),
+            was: existing,
             in_word: false,
             needs_focus: true,
         });
@@ -621,6 +661,7 @@ impl EditorPage {
         let Some(mut state) = self.lyric_editor.take() else {
             return;
         };
+        self.lyric_editor_had_keys = true;
 
         let anchor_pos = if let Some(r) = self.score_view.note_screen_rect(&state.addr) {
             egui::pos2((r.center().x - 48.0).max(8.0), r.bottom() + 26.0)
@@ -640,6 +681,8 @@ impl EditorPage {
         });
 
         let mut close_editor = esc;
+        let in_word = state.in_word;
+        let mut typed_end = false;
         let mut commit_action: Option<(&'static str, bool, Option<bool>)> = None; // (syllabic, extend, step_forward)
 
         let area_resp = egui::Area::new(egui::Id::unique("inline_lyric_editor"))
@@ -673,16 +716,19 @@ impl EditorPage {
                 state.text = stripped.to_string();
                 let syl = if state.in_word { "end" } else { "single" };
                 state.in_word = false;
+                typed_end = true;
                 commit_action = Some((syl, false, Some(true)));
             } else if let Some(stripped) = state.text.strip_suffix('-') {
                 state.text = stripped.to_string();
                 let syl = if state.in_word { "middle" } else { "begin" };
                 state.in_word = true;
+                typed_end = true;
                 commit_action = Some((syl, false, Some(true)));
             } else if let Some(stripped) = state.text.strip_suffix('_') {
                 state.text = stripped.to_string();
                 let syl = if state.in_word { "end" } else { "single" };
                 state.in_word = false;
+                typed_end = true;
                 commit_action = Some((syl, true, Some(true)));
             } else if enter {
                 let syl = if state.in_word { "end" } else { "single" };
@@ -711,7 +757,12 @@ impl EditorPage {
 
         if let Some((syl, extend, step_dir)) = commit_action {
             let trimmed = state.text.trim();
-            if !trimmed.is_empty() {
+            if trimmed.is_empty() {
+                if !state.was.is_empty() {
+                    backend.remove_lyrics(&[(state.addr.clone(), 1)]);
+                }
+            } else if typed_end || in_word || trimmed != state.was {
+                // Only looking at a word leaves its hyphen or line as it is.
                 backend.set_lyric_full(&state.addr, Some(trimmed.to_string()), syl, extend, Some(1));
             }
             if let Some(forward) = step_dir {
@@ -726,6 +777,7 @@ impl EditorPage {
                         .set_single_selection(Some(next_addr.clone()));
                     self.entry_cursor = next_addr.clone();
                     state.addr = next_addr;
+                    state.was = next_text.clone();
                     state.text = next_text;
                     state.needs_focus = true;
                 } else {
@@ -764,11 +816,11 @@ impl EditorPage {
         let active_part = target
             .as_ref()
             .or(self.score_view.selected.as_ref())
-            .map_or(0, |a| a.part);
+            .map_or(self.entry_cursor.part, |a| a.part);
         let active_staff = target
             .as_ref()
             .or(self.score_view.selected.as_ref())
-            .map_or(0, |a| a.staff);
+            .map_or(self.entry_cursor.staff, |a| a.staff);
         let measure_count = backend.score().measure_count();
 
         let area_resp = egui::Area::new(egui::Id::unique("score_context_menu"))
@@ -825,6 +877,16 @@ impl EditorPage {
                             }
                             close_menu = true;
                         }
+                    }
+                    let words: Vec<_> = self
+                        .filtered_selection(backend)
+                        .into_iter()
+                        .filter_map(|addr| Some((verses(backend.app().note_at(&addr)?).collect::<Vec<_>>(), addr)))
+                        .flat_map(|(all, addr)| all.into_iter().map(move |verse| (addr.clone(), verse)))
+                        .collect();
+                    if !words.is_empty() && menu_item(ui, "Delete lyrics", false).clicked() {
+                        backend.remove_lyrics(&words);
+                        close_menu = true;
                     }
                     if multi || is_pitched || is_rest {
                         let triplet_label = if single_note
@@ -989,20 +1051,16 @@ impl EditorPage {
         addr: NoteAddr,
         backend: &mut Backend,
     ) {
-        let (step, octave, alter, duration, dot_count, is_rest) = self.palette.params();
-        let mut pitch = self
-            .score_view
-            .snap_pitch_at(click_pos, backend.score())
-            .map(|(_, p)| p)
-            .unwrap_or_else(|| Pitch {
-                step,
-                octave,
-                alter: 0,
-                microtone_cents: 0,
-            });
-        pitch.alter = self.alter_for(backend, &addr, alter, &pitch.step, pitch.octave);
+        let (alter, duration, dot_count, is_rest) = self.palette.params();
+        let mut pitch = self.score_view.snap_pitch_at(click_pos, backend.score());
+        if pitch.is_none() && !is_rest {
+            return;
+        }
+        if let Some(pitch) = &mut pitch {
+            pitch.alter = self.alter_for(backend, &addr, alter, &pitch.step, pitch.octave);
+        }
 
-        self.insert_note_and_advance(backend, addr, Some(pitch), duration, dot_count, is_rest);
+        self.insert_note_and_advance(backend, addr, pitch, duration, dot_count, is_rest);
     }
 
     /// The chosen accidental, or what the key signature and the bar so far ask for.
@@ -1018,8 +1076,51 @@ impl EditorPage {
         chosen.unwrap_or_else(|| entry_alter(backend.score(), &addr, step, octave))
     }
 
-    fn add_note_from_palette(&mut self, backend: &mut Backend, addr: NoteAddr) {
-        let (step, octave, alter, duration, dot_count, is_rest) = self.palette.params();
+    /// The last note before `addr` in the voice being written, however many rests or bars back.
+    /// Of a chord, the lowest.
+    fn pitch_before<'a>(&self, backend: &'a Backend, addr: &NoteAddr) -> Option<&'a Pitch> {
+        let part = backend.score().parts.get(addr.part)?;
+        let bars = &part.staves.get(addr.staff)?.measures;
+        let voices = bars.iter().enumerate().take(addr.measure + 1).rev();
+        let notes = voices.flat_map(|(bar, measure)| {
+            let voice = measure.voices.get(self.palette.active_voice).map_or(&[][..], Vec::as_slice);
+            let end = if bar == addr.measure { addr.note.min(voice.len()) } else { voice.len() };
+            voice[..end].iter().rev()
+        });
+        notes.filter(|note| !note.is_rest).find_map(|note| note.pitches.iter().min_by_key(|p| p.to_midi()))
+    }
+
+    /// The octave that puts a note nearest to the one before it, or to the middle of the staff if
+    /// it is the first.
+    fn nearest_octave(&self, backend: &Backend, addr: &NoteAddr, step: &Step) -> i8 {
+        let near = self.pitch_before(backend, addr).map(pitch_diatonic).unwrap_or_else(|| {
+            let staff = backend.score().parts.get(addr.part).and_then(|part| part.staves.get(addr.staff));
+            let clef = staff.map(|staff| clef_at_note(staff, addr.measure, self.palette.active_voice, addr.note));
+            clef_bottom_diatonic(&clef.unwrap_or(Clef::Treble)) + 4
+        });
+        let place = pitch_diatonic(&Pitch { step: step.clone(), octave: 0, alter: 0, microtone_cents: 0 });
+        (near - place + 3).div_euclid(7).clamp(0, 8) as i8
+    }
+
+    /// Say where the next typed note goes, which nothing else shows.
+    fn shift_next_note(&mut self, backend: &mut Backend, octaves: i8) {
+        let shift = self.palette.shift_octave(octaves);
+        let told = match shift {
+            0 => "Next typed note: usual octave".to_string(),
+            _ => format!(
+                "Next typed note: {} octave{} {}",
+                shift.abs(),
+                if shift.abs() == 1 { "" } else { "s" },
+                if shift > 0 { "higher" } else { "lower" },
+            ),
+        };
+        backend.set_status(&told, false);
+    }
+
+    /// Enter the note of a typed letter, or a rest if those are being written.
+    fn enter_letter(&mut self, backend: &mut Backend, addr: NoteAddr, step: Step) {
+        let (alter, duration, dot_count, is_rest) = self.palette.params();
+        let shift = self.palette.take_octave_shift();
         // On a drum staff the letters pick kit pieces (B = bass drum, A = snare, ...).
         if let Some(part) = backend.score().parts.get(addr.part).filter(|p| is_kit_part(p)) {
             if !is_rest {
@@ -1032,6 +1133,7 @@ impl EditorPage {
                 return;
             }
         }
+        let octave = (self.nearest_octave(backend, &addr, &step) + shift).clamp(0, 8);
         let alter = self.alter_for(backend, &addr, alter, &step, octave);
         let pitch = Pitch {
             step,
@@ -1074,7 +1176,9 @@ impl EditorPage {
     /// - In **Insert Mode** (`I`): pushes downstream notes forward across barlines with auto-ties.
     /// - In **Overwrite Mode**: replaces only the beats covered without silently losing later notes
     ///   (auto-tying across the barline if a note extends past the end of the bar).
-    fn enter_note(&mut self, backend: &mut Backend, addr: NoteAddr, note: Note) {
+    ///
+    /// Returns how many steps undo it: none if it failed, two if a bar was added after it.
+    pub(super) fn enter_note(&mut self, backend: &mut Backend, addr: NoteAddr, note: Note) -> usize {
         let target = NoteAddr {
             voice: self.palette.active_voice,
             ..addr
@@ -1087,61 +1191,42 @@ impl EditorPage {
             ..target.clone()
         };
 
+        let length = note.beats();
         let ok = if self.palette.insert_mode {
             backend.insert_note_reflow(&insert_addr, note)
         } else {
             backend.overwrite_note_at(&insert_addr, note)
         };
+        let mut steps = 1;
         if !ok {
-            return;
+            return 0;
         }
 
         // Select the note that was just entered (matches MuseScore).
         self.score_view.set_single_selection(Some(insert_addr.clone()));
 
-        // Check whether the measure is now full up through the newly inserted note.
-        let score = backend.score();
-        let (measure_full, measure_count) = {
-            let mc = score.measure_count();
-            let full = score
-                .parts
-                .get(target.part)
-                .and_then(|p| p.staves.get(target.staff))
-                .and_then(|s| {
-                    let capacity = s.measure_beats(target.measure, &score.settings.time_signature);
-                    let voice = s.measures.get(target.measure)?.voices.get(target.voice)?;
-                    let beats_through: f64 = voice
-                        .iter()
-                        .take(insert_pos + 1)
-                        .map(Note::beats)
-                        .sum();
-                    Some(beats_through >= capacity - 1e-6)
-                })
-                .unwrap_or(false);
-            (full, mc)
-        };
-
-        if measure_full {
-            let next_measure = target.measure + 1;
-            if next_measure >= measure_count {
-                backend.append_measure();
+        // Go on after everything the note covers: tied over a barline it takes several slots.
+        let in_tuplet = backend.app().note_at(&insert_addr).is_some_and(|n| n.tuplet.is_some());
+        let mut cursor = insert_addr;
+        let mut left = length;
+        while let Some((beats, full)) = slot_at(backend.score(), &cursor) {
+            left -= beats;
+            cursor.note += 1;
+            if full {
+                cursor.measure += 1;
+                cursor.note = 0;
+                if cursor.measure >= backend.score().measure_count() {
+                    steps += usize::from(backend.append_measure());
+                    break;
+                }
             }
-            self.entry_cursor = NoteAddr {
-                part: target.part,
-                staff: target.staff,
-                measure: next_measure,
-                voice: target.voice,
-                note: 0,
-            };
-        } else {
-            self.entry_cursor = NoteAddr {
-                part: target.part,
-                staff: target.staff,
-                measure: target.measure,
-                voice: target.voice,
-                note: insert_pos + 1,
-            };
+            // A note in a tuplet is shorter than its value, and always one slot.
+            if left <= 1e-6 || in_tuplet {
+                break;
+            }
         }
+        self.entry_cursor = cursor;
+        steps
     }
 
     fn apply_duration_to_addrs(
@@ -1182,7 +1267,8 @@ impl EditorPage {
                 }
             }
         }
-        self.entry_cursor = found.pop().flatten().unwrap_or_else(default_addr);
+        let part = backend.shown_part().unwrap_or(0);
+        self.entry_cursor = found.pop().flatten().unwrap_or(NoteAddr { part, ..default_addr() });
         let signs = self.score_view.selected_signatures().to_vec();
         let items: Vec<NoteAddr> = found.into_iter().flatten().collect();
         match items.first().cloned() {
@@ -1193,6 +1279,11 @@ impl EditorPage {
     }
 
     pub(crate) fn delete_selected(&mut self, backend: &mut Backend) {
+        if let Some(word) = self.score_view.selected_lyric().cloned() {
+            backend.remove_lyrics(&[word]);
+            self.score_view.clear_selection();
+            return;
+        }
         if let Some(span) = self.score_view.selected_bracket() {
             let removed = match bracket_span(backend.score(), &span.ends()) {
                 Ok(span) => bracket_on(backend.score(), span)
@@ -1282,7 +1373,9 @@ impl EditorPage {
     /// - Single in Normal mode: deletes the slot immediately before `selected` (crossing bars).
     fn backspace_note(&mut self, backend: &mut Backend) {
         let view = &self.score_view;
-        let sign = view.selected_signature().is_some() || view.selected_bracket().is_some();
+        let sign = view.selected_signature().is_some()
+            || view.selected_bracket().is_some()
+            || view.selected_lyric().is_some();
         if sign || self.score_view.selected_items.len() > 1 {
             self.delete_selected(backend);
             return;
@@ -1422,9 +1515,11 @@ impl EditorPage {
             .set_multi_selection(range, Some(target.clone()));
     }
 
-    /// Select every note/rest in the score matching the active `SelectionFilter` (Ctrl+A).
+    /// Select every note/rest on the page matching the active `SelectionFilter` (Ctrl+A).
     fn select_all(&mut self, backend: &Backend) {
-        let all = self.passing(backend, &collect_all_note_addrs(backend.score()));
+        let mut all = collect_all_note_addrs(backend.score());
+        all.retain(|a| backend.shown_part().is_none_or(|part| a.part == part));
+        let all = self.passing(backend, &all);
         if let Some(first) = all.first().cloned() {
             let last = all.last().cloned();
             self.score_view.selection_anchor = Some(first);
@@ -1435,11 +1530,12 @@ impl EditorPage {
     /// Move selection & entry cursor left/right, seamlessly crossing measure boundaries.
     /// When `extend_range` is true (Shift+Left/Right), extends selection from `selection_anchor`.
     fn move_selection(&mut self, backend: &Backend, delta: isize, extend_range: bool) {
-        let mut addr = self
-            .score_view
-            .selected
-            .clone()
-            .unwrap_or_else(|| self.entry_cursor.clone());
+        // After a note is typed it is selected, and the cursor stands behind it.
+        let mut addr = if self.palette.note_input_active && !extend_range {
+            self.entry_cursor.clone()
+        } else {
+            self.current_nav_addr()
+        };
 
         let Some(staff) = backend
             .score()
@@ -1506,6 +1602,51 @@ impl EditorPage {
             .unwrap_or_else(|| self.entry_cursor.clone())
     }
 
+    /// Move to the staff above or below, to what sounds there at the same moment.
+    /// The top and bottom staves stay where they are, and so does a part shown alone.
+    fn move_by_staff(&mut self, backend: &Backend, down: bool) {
+        let typing = self.palette.note_input_active;
+        let from = if typing { self.entry_cursor.clone() } else { self.current_nav_addr() };
+        let score = backend.score();
+        let mut staves = Vec::new();
+        for (p, part) in score.parts.iter().enumerate() {
+            if backend.shown_part().is_none_or(|shown| shown == p) {
+                staves.extend((0..part.staves.len()).map(|s| (p, s)));
+            }
+        }
+        let Some(at) = staves.iter().position(|&place| place == (from.part, from.staff)) else {
+            return;
+        };
+        let next = if down { at.checked_add(1) } else { at.checked_sub(1) };
+        let Some(&(part, staff)) = next.and_then(|i| staves.get(i)) else {
+            return;
+        };
+
+        let voices = |part: usize, staff: usize| {
+            let staff = score.parts.get(part)?.staves.get(staff)?;
+            Some(&staff.measures.get(from.measure)?.voices)
+        };
+        let Some(there) = voices(part, staff) else { return };
+        let is_empty = |voice: usize| there.get(voice).is_none_or(|notes| notes.is_empty());
+        // Typing goes on in the same voice, even where it has no notes yet.
+        let voice = if is_empty(from.voice) && !typing { 0 } else { from.voice };
+        let start: f64 = voices(from.part, from.staff)
+            .and_then(|voices| voices.get(from.voice))
+            .map_or(0.0, |notes| notes.iter().take(from.note).map(Note::beats).sum());
+        let mut note = 0;
+        let mut end = 0.0;
+        for (i, slot) in there.get(voice).into_iter().flatten().enumerate() {
+            if end > start + 1e-6 {
+                break;
+            }
+            note = i;
+            end += slot.beats();
+        }
+        let target = NoteAddr { part, staff, measure: from.measure, voice, note };
+        self.navigate_to(backend, target.clone(), false);
+        self.follow_selected_string(backend, &target, None);
+    }
+
     fn move_by_bar(&mut self, backend: &Backend, delta: isize, extend_range: bool) {
         let mut addr = self.current_nav_addr();
         let Some(staff) = backend
@@ -1546,10 +1687,7 @@ impl EditorPage {
         if staff.measures.is_empty() {
             return;
         }
-        let mps = ruscore_render::default_sheet_config()
-            .measures_per_system
-            .max(1);
-        let (sys_start, sys_end) = system_bounds_for_measure(staff, addr.measure, mps);
+        let (sys_start, sys_end) = self.score_view.line_of(addr.measure, staff.measures.len());
         if to_end {
             addr.measure = sys_end;
             let len = staff
@@ -1597,7 +1735,8 @@ impl EditorPage {
     /// MuseScore-compatible keyboard shortcuts.
     /// Typing in a field keeps every key; other focused controls keep the ones that work them.
     pub fn handle_keyboard_input(&mut self, ctx: &egui::Context, backend: &mut Backend) {
-        if ctx.text_edit_focused() {
+        let in_lyrics = std::mem::take(&mut self.lyric_editor_had_keys);
+        if in_lyrics || ctx.text_edit_focused() {
             return;
         }
 
@@ -1606,6 +1745,7 @@ impl EditorPage {
         let mut did_cut = false;
         let mut did_paste = false;
         for event in events {
+            self.keep_to_shown_part(backend);
             match &event {
                 egui::Event::Copy => {
                     if !did_copy {
@@ -1741,19 +1881,19 @@ impl EditorPage {
                     egui::Key::ArrowUp => {
                         if !self.score_view.selected_items.is_empty() {
                             if !self.transpose_selection(backend, 12) {
-                                self.palette.shift_octave(1);
+                                self.shift_next_note(backend, 1);
                             }
                         } else {
-                            self.palette.shift_octave(1);
+                            self.shift_next_note(backend, 1);
                         }
                     }
                     egui::Key::ArrowDown => {
                         if !self.score_view.selected_items.is_empty() {
                             if !self.transpose_selection(backend, -12) {
-                                self.palette.shift_octave(-1);
+                                self.shift_next_note(backend, -1);
                             }
                         } else {
-                            self.palette.shift_octave(-1);
+                            self.shift_next_note(backend, -1);
                         }
                     }
                     egui::Key::ArrowLeft => self.move_by_bar(backend, -1, shift),
@@ -1780,6 +1920,10 @@ impl EditorPage {
             }
 
             if !ctrl && (modifiers.alt || ctx_mods.alt) {
+                if !shift && matches!(key, egui::Key::ArrowUp | egui::Key::ArrowDown) {
+                    self.move_by_staff(backend, key == egui::Key::ArrowDown);
+                    continue;
+                }
                 let steps = match key {
                     egui::Key::Num1 => Some(0),
                     egui::Key::Num2 => Some(1),
@@ -1807,15 +1951,7 @@ impl EditorPage {
                 egui::Key::F10 => self.show_mixer = !self.show_mixer,
                 egui::Key::P => self.show_piano = !self.show_piano,
                 egui::Key::I => {
-                    self.palette.insert_mode = !self.palette.insert_mode;
-                    backend.set_status(
-                        if self.palette.insert_mode {
-                            "Insert mode on (reflows across bars)"
-                        } else {
-                            "Overwrite mode on"
-                        },
-                        false,
-                    );
+                    self.toggle_insert_mode(backend);
                 }
                 egui::Key::Space => {
                     if backend.is_playing() {
@@ -1857,7 +1993,7 @@ impl EditorPage {
                 egui::Key::Period => {
                     self.palette.toggle_dot();
                     if !self.palette.note_input_active && !self.score_view.selected_items.is_empty() {
-                        let (_, _, _, dur, dots, _) = self.palette.params();
+                        let (_, dur, dots, _) = self.palette.params();
                         let items = self.filtered_selection(backend);
                         self.apply_duration_to_addrs(backend, &items, dur, dots);
                     }
@@ -1866,7 +2002,7 @@ impl EditorPage {
                     if self.palette.note_input_active {
                         // In MuseScore Note Input mode, `0` inserts one rest of current duration
                         // and advances without locking the user in rest mode.
-                        let (_, _, _, duration, dot_count, _) = self.palette.params();
+                        let (_, duration, dot_count, _) = self.palette.params();
                         let target = self.target_addr_for_insert();
                         self.insert_note_and_advance(backend, target, None, duration, dot_count, true);
                     } else if !self.score_view.selected_items.is_empty() {
@@ -1928,28 +2064,65 @@ impl EditorPage {
                 }
                 egui::Key::A | egui::Key::B | egui::Key::C | egui::Key::D | egui::Key::E
                 | egui::Key::F | egui::Key::G
-                    if self.palette.note_input_active =>
+                    if self.palette.note_input_active || !shift && self.start_by_typing(backend) =>
                 {
                     let step = key_to_step(&key);
-                    self.palette.set_step(step);
-                    self.add_note_from_palette(backend, self.target_addr_for_insert());
+                    self.enter_letter(backend, self.target_addr_for_insert(), step);
                 }
                 _ => {}
             }
         }
     }
 
+    fn toggle_insert_mode(&mut self, backend: &mut Backend) {
+        self.palette.insert_mode = !self.palette.insert_mode;
+        let mut settings = backend.settings().clone();
+        settings.insert_mode = self.palette.insert_mode;
+        backend.set_settings(settings);
+        let told = if self.palette.insert_mode {
+            "Insert mode on (reflows across bars)"
+        } else {
+            "Overwrite mode on"
+        };
+        backend.set_status(told, false);
+    }
+
+    /// Start note input because a note name was typed, unless that is switched off or it is not
+    /// clear where the note should go.
+    fn start_by_typing(&mut self, backend: &mut Backend) -> bool {
+        let view = &self.score_view;
+        let sign = view.selected_signature().is_some()
+            || view.selected_bracket().is_some()
+            || view.selected_lyric().is_some();
+        if !backend.settings().type_to_enter || sign || view.selected_items.len() > 1 {
+            return false;
+        }
+        let at = &self.entry_cursor;
+        let staff = backend.score().parts.get(at.part).and_then(|part| part.staves.get(at.staff));
+        if staff.is_none_or(ruscore_core::tab::is_tab_staff) {
+            return false;
+        }
+        // Without a selection the cursor cannot be seen: never write over a note there.
+        if view.selected.is_none() && backend.app().note_at(at).is_some_and(|note| !note.is_rest) {
+            backend.set_status("Click the note or rest to start from, then type", false);
+            return false;
+        }
+        self.palette.note_input_active = true;
+        backend.set_status("Note input on. Press Esc to stop", false);
+        true
+    }
+
     pub(super) fn apply_duration_key(&mut self, backend: &mut Backend, dur: Duration) {
         self.palette.set_duration(dur.clone());
         if !self.palette.note_input_active && !self.score_view.selected_items.is_empty() {
-            let (_, _, _, _, dots, _) = self.palette.params();
+            let (_, _, dots, _) = self.palette.params();
             let items = self.filtered_selection(backend);
             self.apply_duration_to_addrs(backend, &items, dur, dots);
         }
     }
 
     fn chord_pitch_for_note(&self, backend: &Backend, addr: &NoteAddr, step: Step) -> Pitch {
-        let (_, palette_oct, chosen, _, _, _) = self.palette.params();
+        let (chosen, ..) = self.palette.params();
         let drum = backend
             .score()
             .parts
@@ -1966,7 +2139,7 @@ impl EditorPage {
         };
         let note = backend.app().note_at(addr);
         let Some(top) = note.and_then(|n| n.pitches.iter().max_by_key(|p| p.to_midi())) else {
-            return pitch(palette_oct);
+            return pitch(self.nearest_octave(backend, addr, &step));
         };
         // Place stacked chord pitch above the current top pitch (same octave if higher step, else +1).
         let same = pitch(top.octave);
@@ -2050,7 +2223,7 @@ impl EditorPage {
         });
         if let Some(mut note) = hit {
             if self.palette.note_input_active {
-                let (_, _, _, duration, dot_count, _) = self.palette.params();
+                let (_, duration, dot_count, _) = self.palette.params();
                 note.duration = duration;
                 note.dot_count = dot_count;
                 self.enter_note(backend, target, note);
@@ -2129,8 +2302,8 @@ impl EditorPage {
                 target.staff,
                 target.measure,
             );
-            let pitch = Pitch::from_midi(midi, key < 0);
-            let (_, _, _, duration, dot_count, _) = self.palette.params();
+            let pitch = spell_in_key(midi, key);
+            let (_, duration, dot_count, _) = self.palette.params();
             if self.palette.note_input_active {
                 self.insert_note_and_advance(backend, target, Some(pitch), duration, dot_count, false);
             } else {
@@ -2248,6 +2421,16 @@ pub(crate) fn key_label(midi: u8) -> String {
     format!("{letter}{}", i16::from(midi / 12) - 1)
 }
 
+/// The beats of the note or rest at `addr`, and whether its bar is full up to its end.
+fn slot_at(score: &ruscore_core::Score, addr: &NoteAddr) -> Option<(f64, bool)> {
+    let staff = score.parts.get(addr.part)?.staves.get(addr.staff)?;
+    let voice = staff.measures.get(addr.measure)?.voices.get(addr.voice)?;
+    let beats = voice.get(addr.note)?.beats();
+    let through: f64 = voice[..=addr.note].iter().map(Note::beats).sum();
+    let capacity = staff.measure_beats(addr.measure, &score.settings.time_signature);
+    Some((beats, through >= capacity - 1e-6))
+}
+
 fn default_addr() -> NoteAddr {
     NoteAddr {
         part: 0,
@@ -2282,32 +2465,6 @@ fn voice_len_at(backend: &Backend, addr: &NoteAddr) -> Option<usize> {
         .voices
         .get(addr.voice)
         .map(Vec::len)
-}
-
-fn system_bounds_for_measure(
-    staff: &ruscore_core::Staff,
-    target_m: usize,
-    measures_per_system: usize,
-) -> (usize, usize) {
-    let total = staff.measures.len();
-    if total == 0 {
-        return (0, 0);
-    }
-    let target_m = target_m.min(total - 1);
-    let mut start = 0;
-    let mut count = 0;
-    for (i, m) in staff.measures.iter().enumerate() {
-        count += 1;
-        let is_break = m.system_break || m.page_break || count >= measures_per_system || i + 1 == total;
-        if is_break {
-            if target_m >= start && target_m <= i {
-                return (start, i);
-            }
-            start = i + 1;
-            count = 0;
-        }
-    }
-    (0, total - 1)
 }
 
 /// Return the slot immediately after `addr` in the same `(part, staff, voice)`,
@@ -2518,9 +2675,8 @@ mod tests {
     }
 
     fn enter_pitch(editor: &mut EditorPage, backend: &mut Backend, step: Step) {
-        editor.palette.set_step(step);
         let addr = editor.target_addr_for_insert();
-        editor.add_note_from_palette(backend, addr);
+        editor.enter_letter(backend, addr, step);
     }
 
     fn pitched_steps_in_measure(backend: &Backend, measure: usize) -> Vec<char> {
@@ -2564,12 +2720,71 @@ mod tests {
         // The next bar starts over. One accidental replaces another.
         press(&mut editor, &mut backend, &[F, C, Plus, Minus, G, Minus, G]);
         assert_eq!(bar(&backend, 2), [('F', 1), ('C', 0), ('G', -1), ('G', -1)]);
-        assert_eq!(editor.palette.params().2, None);
+        assert_eq!(editor.palette.params().0, None);
 
         // Stacking a note on a chord follows the key as well.
         let first = NoteAddr { measure: 3, ..default_addr() };
         press(&mut editor, &mut backend, &[C]);
         assert_eq!(editor.chord_pitch_for_note(&backend, &first, Step::F).alter, 1);
+    }
+
+    #[test]
+    fn typed_notes_go_nearest_to_the_note_before() {
+        let mut backend = Backend::new();
+        let mut editor = EditorPage::new();
+        editor.palette.note_input_active = true;
+        let ctx = egui::Context::default();
+        let press = |editor: &mut EditorPage, backend: &mut Backend, keys: &[egui::Key], modifiers| {
+            for &key in keys {
+                let event = egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+                let input = egui::RawInput { events: vec![event], ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| editor.handle_keyboard_input(ui.ctx(), backend));
+                out.textures_delta.clear();
+            }
+        };
+        let bar = |backend: &Backend, bar: usize| -> Vec<String> {
+            let notes = &backend.score().parts[0].staves[0].measures[bar].voices[0];
+            notes.iter().flat_map(|n| &n.pitches).map(|p| format!("{}{}", p.step.to_char(), p.octave)).collect()
+        };
+        use egui::Key::{ArrowDown, ArrowUp, Num0, A, B, C, E, F, G};
+        let (plain, ctrl) = (egui::Modifiers::NONE, egui::Modifiers::CTRL);
+
+        // The first is nearest to the middle of the staff.
+        press(&mut editor, &mut backend, &[G, B, C, E], plain);
+        assert_eq!(bar(&backend, 0), ["G4", "B4", "C5", "E5"]);
+        // On from the bar before, past a rest, and down as well.
+        press(&mut editor, &mut backend, &[Num0, C, A, F], plain);
+        assert_eq!(bar(&backend, 1), ["C5", "A4", "F4"]);
+        // From where a note was moved to.
+        press(&mut editor, &mut backend, &[ArrowUp], ctrl);
+        press(&mut editor, &mut backend, &[G], plain);
+        assert_eq!((bar(&backend, 1), bar(&backend, 2)), (vec!["C5".into(), "A4".into(), "F5".into()], vec!["G5".into()]));
+        // Moving the next note by octaves counts once.
+        editor.palette.shift_octave(-2);
+        press(&mut editor, &mut backend, &[C, B], plain);
+        assert_eq!(bar(&backend, 2), ["G5", "C4", "B3"]);
+        press(&mut editor, &mut backend, &[ArrowDown], ctrl);
+        press(&mut editor, &mut backend, &[C], plain);
+        assert_eq!(bar(&backend, 2), ["G5", "C4", "B2", "C3"]);
+    }
+
+    #[test]
+    fn the_first_typed_note_is_in_the_middle_of_its_staff() {
+        let first = |clef: Clef, step: Step, octaves: i8| {
+            let mut backend = Backend::new();
+            assert!(backend.set_clefs(&[(0, 0, 0)], clef));
+            let mut editor = EditorPage::new();
+            if octaves != 0 {
+                editor.shift_next_note(&mut backend, octaves);
+            }
+            enter_pitch(&mut editor, &mut backend, step);
+            backend.score().parts[0].staves[0].measures[0].voices[0][0].pitches[0].octave
+        };
+        assert_eq!(first(Clef::Treble, Step::G, 0), 4);
+        assert_eq!(first(Clef::Treble, Step::C, 0), 5);
+        assert_eq!(first(Clef::Bass, Step::C, 0), 3);
+        assert_eq!(first(Clef::Bass, Step::A, 0), 2);
+        assert_eq!(first(Clef::Bass, Step::C, -1), 2);
     }
 
     #[test]
@@ -2655,7 +2870,7 @@ mod tests {
         editor.palette.set_duration(Duration::Quarter);
 
         enter_pitch(&mut editor, &mut backend, Step::C);
-        let (_, _, _, dur, dots, _) = editor.palette.params();
+        let (_, dur, dots, _) = editor.palette.params();
         let target = editor.target_addr_for_insert();
         editor.insert_note_and_advance(&mut backend, target, None, dur, dots, true);
         enter_pitch(&mut editor, &mut backend, Step::D);
@@ -2703,6 +2918,113 @@ mod tests {
         // Ctrl+A selects all notes/rests across the score.
         editor.select_all(&backend);
         assert!(editor.score_view.selected_items.len() >= 5);
+    }
+
+    #[test]
+    fn edits_on_a_part_reach_only_that_instrument() {
+        use ruscore_core::setup::{ScoreSetup, TEMPLATES};
+        let template = TEMPLATES.iter().find(|t| t.name == "Jazz Combo").unwrap();
+        let setup = ScoreSetup { instruments: template.choices(), bars: 4, ..Default::default() };
+        let mut backend = Backend::new();
+        let mut editor = EditorPage::new();
+        assert!(backend.new_score_from(&setup));
+        let note = Note::new(Pitch::new(Step::G, 4), Duration::Quarter);
+        for part in 0..backend.score().parts.len() {
+            for measure in 0..4 {
+                assert!(backend.overwrite_note_at(&NoteAddr { part, measure, ..default_addr() }, note.clone()));
+            }
+        }
+        let ctx = egui::Context::default();
+        let frame = |editor: &mut EditorPage, backend: &mut Backend, events: Vec<egui::Event>| {
+            let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0)));
+            let input = egui::RawInput { events, screen_rect, ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| {
+                editor.ui(ui, backend);
+                editor.handle_keyboard_input(ui.ctx(), backend);
+            });
+            output.textures_delta.clear();
+        };
+        let key = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+        let plain = |k| key(k, egui::Modifiers::NONE);
+        let ctrl = |k| key(k, egui::Modifiers::CTRL);
+        let music = |backend: &Backend, part: usize| {
+            let staves = &backend.score().parts[part].staves;
+            // Typing past the end adds bars to every part.
+            let bars = staves.iter().flat_map(|s| s.measures.iter().take(4));
+            bars.map(|m| m.voices.clone()).collect::<Vec<_>>()
+        };
+        use egui::Key::{ArrowUp, Backspace, Delete, End, Num0, Num5, A, D, N, S, T, Z};
+
+        frame(&mut editor, &mut backend, vec![]);
+        // Something of another instrument is selected when the part comes up.
+        for shown in [2, 0, backend.score().parts.len() - 1] {
+            backend.show_part(None);
+            frame(&mut editor, &mut backend, vec![ctrl(A)]);
+            let everyone = editor.score_view.selected_items.len();
+            let before: Vec<_> = (0..backend.score().parts.len()).map(|p| music(&backend, p)).collect();
+            let others_untouched = |backend: &Backend| {
+                (0..before.len()).all(|p| p == shown || music(backend, p) == before[p])
+            };
+            backend.show_part(Some(shown));
+            for keys in [
+                vec![Delete],
+                vec![A, D],
+                vec![ArrowUp, T, S],
+                vec![N, A, D, Num5, Num0, N],
+                vec![Backspace, End, Backspace],
+            ] {
+                frame(&mut editor, &mut backend, keys.into_iter().map(plain).collect());
+                assert!(others_untouched(&backend), "part {shown}");
+                assert_eq!(editor.entry_cursor.part, shown);
+                assert!(editor.score_view.selected_items.iter().all(|a| a.part == shown));
+            }
+            assert_ne!(music(&backend, shown), before[shown]);
+            frame(&mut editor, &mut backend, vec![ctrl(A)]);
+            let own = editor.score_view.selected_items.len();
+            assert!(own > 0 && own < everyone);
+            frame(&mut editor, &mut backend, vec![plain(Delete)]);
+            assert!(others_untouched(&backend));
+            assert!(music(&backend, shown).iter().flatten().flatten().all(|n| n.is_rest));
+            frame(&mut editor, &mut backend, vec![ctrl(Z)]);
+            assert!(others_untouched(&backend));
+        }
+
+        // Notes of two instruments do not fit on the part of one.
+        let from = [0, 1].map(|part| NoteAddr { part, ..default_addr() });
+        let passage = ruscore_core::Passage::copy(backend.score(), &from).unwrap();
+        let to = NoteAddr { measure: 2, ..default_addr() };
+        backend.show_part(Some(0));
+        assert!(!backend.paste_passage(&to, &passage, false));
+        backend.show_part(None);
+        assert!(backend.paste_passage(&to, &passage, false));
+    }
+
+    #[test]
+    fn deleting_the_shown_instrument_never_moves_the_cursor_into_another_part() {
+        use ruscore_core::setup::{ScoreSetup, TEMPLATES};
+        let template = TEMPLATES.iter().find(|t| t.name == "Jazz Combo").unwrap();
+        let setup = ScoreSetup { instruments: template.choices(), bars: 2, ..Default::default() };
+        let mut backend = Backend::new();
+        let mut editor = EditorPage::new();
+        assert!(backend.new_score_from(&setup));
+        backend.show_part(Some(2));
+        editor.keep_to_shown_part(&backend);
+        assert_eq!(editor.entry_cursor.part, 2);
+        // Another instrument goes: the part stays with its own.
+        assert!(backend.delete_part(0));
+        assert_eq!(backend.shown_part(), Some(1));
+        editor.keep_to_shown_part(&backend);
+        assert_eq!(editor.entry_cursor.part, 1);
+        // Its own goes: the full score comes back, and undo brings the part back.
+        assert!(backend.delete_part(1));
+        assert_eq!(backend.shown_part(), None);
+        assert!(backend.undo());
+        assert_eq!(backend.shown_part(), Some(1));
+        // Breaks cannot be seen on a part, so they cannot be set there.
+        assert!(!backend.set_system_break(0, true) && !backend.set_page_break(0, true));
+        backend.new_score();
+        assert_eq!(backend.shown_part(), None);
+        assert!(backend.set_system_break(0, true));
     }
 
     #[test]
@@ -2758,6 +3080,78 @@ mod tests {
     }
 
     #[test]
+    fn alt_up_and_down_move_between_staves_at_the_same_moment() {
+        let mut score = ruscore_core::Score::new("T", 120, 4, 4, 0, 2);
+        let fill = |part: &mut ruscore_core::Part, count: usize, duration: Duration| {
+            for m in &mut part.staves[0].measures {
+                m.voices[0] = (0..count)
+                    .map(|_| Note::new(Pitch::new(Step::C, 4), duration.clone()))
+                    .collect();
+            }
+        };
+        fill(&mut score.parts[0], 4, Duration::Quarter);
+        let mut second = score.parts[0].clone();
+        fill(&mut second, 2, Duration::Half);
+        let below = second.staves[0].clone();
+        second.staves.push(below);
+        let mut third = score.parts[0].clone();
+        fill(&mut third, 8, Duration::Eighth);
+        score.parts.extend([second, third]);
+        let mut backend = Backend::new();
+        backend.edit("load", |app| {
+            app.engine_mut().replace_score(score);
+            app.set_key_from(0, 0)
+        });
+        let before = format!("{:?}", backend.score());
+
+        let ctx = egui::Context::default();
+        let mut editor = EditorPage::new();
+        let go = |editor: &mut EditorPage, backend: &mut Backend, key| {
+            let modifiers = egui::Modifiers::ALT;
+            let event =
+                egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+            let raw = egui::RawInput { events: vec![event], ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| editor.handle_keyboard_input(ui.ctx(), backend));
+            out.textures_delta.clear();
+            assert_eq!(editor.score_view.selected.as_ref(), Some(&editor.entry_cursor));
+            let at = editor.entry_cursor.clone();
+            (at.part, at.staff, at.measure, at.voice, at.note)
+        };
+        let (up, down) = (egui::Key::ArrowUp, egui::Key::ArrowDown);
+        let at = |part, voice, note| NoteAddr { part, staff: 0, measure: 1, voice, note };
+
+        // From beat 4: into the half note sounding then, and on through both staves of that part.
+        editor.navigate_to(&backend, at(0, 0, 3), false);
+        assert_eq!(go(&mut editor, &mut backend, up), (0, 0, 1, 0, 3));
+        assert_eq!(go(&mut editor, &mut backend, down), (1, 0, 1, 0, 1));
+        assert_eq!(go(&mut editor, &mut backend, down), (1, 1, 1, 0, 1));
+        assert_eq!(go(&mut editor, &mut backend, down), (2, 0, 1, 0, 4));
+        assert_eq!(go(&mut editor, &mut backend, down), (2, 0, 1, 0, 4));
+        assert_eq!(go(&mut editor, &mut backend, up), (1, 1, 1, 0, 1));
+
+        // A voice with no notes there gives way to the first one, except while typing.
+        editor.navigate_to(&backend, at(0, 1, 0), false);
+        assert_eq!(go(&mut editor, &mut backend, down), (1, 0, 1, 0, 0));
+        editor.palette.note_input_active = true;
+        editor.navigate_to(&backend, at(0, 1, 0), false);
+        assert_eq!(go(&mut editor, &mut backend, down), (1, 0, 1, 1, 0));
+
+        // While typing, the cursor counts, not the note just typed.
+        editor.navigate_to(&backend, at(0, 0, 1), false);
+        editor.entry_cursor = at(0, 0, 2);
+        assert_eq!(go(&mut editor, &mut backend, down), (1, 0, 1, 0, 1));
+
+        // One part on the page: its neighbours are out of reach.
+        editor.palette.note_input_active = false;
+        backend.show_part(Some(1));
+        editor.navigate_to(&backend, at(1, 0, 0), false);
+        assert_eq!(go(&mut editor, &mut backend, up), (1, 0, 1, 0, 0));
+        assert_eq!(go(&mut editor, &mut backend, down), (1, 1, 1, 0, 0));
+        assert_eq!(go(&mut editor, &mut backend, down), (1, 1, 1, 0, 0));
+        assert_eq!(format!("{:?}", backend.score()), before);
+    }
+
+    #[test]
     fn a_focused_button_keeps_only_the_keys_that_work_it() {
         let mut backend = Backend::new();
         let mut editor = EditorPage::new();
@@ -2781,6 +3175,148 @@ mod tests {
         };
         assert_eq!(press(egui::Key::N), (true, true));
         assert_eq!(press(egui::Key::Space), (true, false));
+    }
+
+    /// Show the editor for a moment, with these keys pressed in it.
+    fn press(ctx: &egui::Context, editor: &mut EditorPage, backend: &mut Backend, keys: &[egui::Key]) {
+        let key = |&key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let input = egui::RawInput {
+            events: keys.iter().map(key).collect(),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 700.0))),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            editor.ui(ui, backend);
+            editor.handle_keyboard_input(ui.ctx(), backend);
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn lyrics_are_deleted_in_their_box_and_on_the_page() {
+        use egui::Key::{Backspace, Delete, Enter, Tab};
+        let (ctx, mut backend, mut editor) = (egui::Context::default(), Backend::new(), EditorPage::new());
+        for step in [Step::C, Step::D, Step::E] {
+            enter_pitch(&mut editor, &mut backend, step);
+        }
+        editor.palette.note_input_active = false;
+        let at = |note| NoteAddr { note, ..default_addr() };
+        backend.set_lyric_full(&at(0), Some("a".into()), "begin", false, Some(1));
+        backend.set_lyric_full(&at(1), Some("b".into()), "end", true, Some(1));
+        backend.set_lyric_full(&at(1), Some("two".into()), "single", false, Some(2));
+        let words = |backend: &Backend| -> Vec<(usize, u8)> {
+            let note = |n| backend.app().note_at(&at(n)).unwrap();
+            (0..3).flat_map(|n| verses(note(n)).map(move |verse| (n, verse))).collect()
+        };
+
+        // Going through the words without changing them leaves them as they are.
+        editor.open_lyric_editor(&backend, at(0));
+        for keys in [&[][..], &[], &[Tab], &[], &[Enter], &[]] {
+            press(&ctx, &mut editor, &mut backend, keys);
+        }
+        assert!(editor.lyric_editor.is_none());
+        let word = |backend: &Backend, n| backend.app().note_at(&at(n)).unwrap().lyric.clone().unwrap();
+        assert_eq!(word(&backend, 0).syllabic, "begin");
+        assert!(word(&backend, 1).syllabic == "end" && word(&backend, 1).extend);
+
+        // Emptying the box takes the word away, and undo brings it back.
+        editor.open_lyric_editor(&backend, at(0));
+        for keys in [&[][..], &[], &[Backspace], &[Enter]] {
+            press(&ctx, &mut editor, &mut backend, keys);
+        }
+        assert_eq!(words(&backend), [(1, 1), (1, 2)]);
+        backend.undo();
+        assert_eq!(words(&backend), [(0, 1), (1, 1), (1, 2)]);
+
+        // A word picked on the page goes without its note, one verse at a time.
+        for (key, left) in [(Delete, vec![(0, 1), (1, 1)]), (Backspace, vec![(0, 1)])] {
+            let verse = if key == Delete { 2 } else { 1 };
+            editor.score_view.select_lyric((at(1), verse));
+            press(&ctx, &mut editor, &mut backend, &[key]);
+            assert_eq!(words(&backend), left);
+            assert!(editor.score_view.selected_lyric().is_none());
+        }
+        assert!((0..3).all(|n| !backend.app().note_at(&at(n)).unwrap().is_rest));
+    }
+
+    #[test]
+    fn typing_a_note_name_starts_note_input() {
+        use egui::Key::{ArrowLeft, ArrowRight, Escape, C, D, E};
+        let (ctx, mut backend, mut editor) = (egui::Context::default(), Backend::new(), EditorPage::new());
+        backend.new_score();
+        let slot = |backend: &Backend, note: usize| {
+            let n = &backend.score().parts[0].staves[0].measures[0].voices[0][note];
+            n.pitches.first().map(|p| p.step.clone())
+        };
+        press(&ctx, &mut editor, &mut backend, &[C, D]);
+        assert!(editor.palette.note_input_active);
+        assert_eq!((slot(&backend, 0), slot(&backend, 1)), (Some(Step::C), Some(Step::D)));
+        // The cursor is behind the last note, and goes one place at a time from there.
+        assert_eq!(editor.entry_cursor.note, 2);
+        press(&ctx, &mut editor, &mut backend, &[ArrowLeft]);
+        assert_eq!(editor.entry_cursor.note, 1);
+        press(&ctx, &mut editor, &mut backend, &[ArrowRight]);
+        assert_eq!((editor.entry_cursor.measure, editor.entry_cursor.note), (0, 2));
+
+        // Nothing selected: a note that is there is not written over.
+        press(&ctx, &mut editor, &mut backend, &[Escape, Escape]);
+        editor.entry_cursor = default_addr();
+        assert!(editor.score_view.selected.is_none());
+        press(&ctx, &mut editor, &mut backend, &[E]);
+        assert!(!editor.palette.note_input_active);
+        assert_eq!(slot(&backend, 0), Some(Step::C));
+        // On a selected one it is.
+        editor.score_view.set_single_selection(Some(default_addr()));
+        press(&ctx, &mut editor, &mut backend, &[E]);
+        assert_eq!(slot(&backend, 0), Some(Step::E));
+
+        // Switched off, letters do nothing until N is pressed.
+        let settings = crate::backend::AppSettings { type_to_enter: false, ..backend.settings().clone() };
+        backend.set_settings(settings);
+        press(&ctx, &mut editor, &mut backend, &[Escape, C]);
+        assert!(!editor.palette.note_input_active);
+    }
+
+    #[test]
+    fn the_page_scrolls_to_the_cursor() {
+        use egui::Key::{ArrowRight, End, Home};
+        let (ctx, mut backend, mut editor) = (egui::Context::default(), Backend::new(), EditorPage::new());
+        backend.new_score();
+        while backend.score().measure_count() < 60 {
+            backend.append_measure();
+        }
+        press(&ctx, &mut editor, &mut backend, &[]);
+        // End goes to the last bar of the line as it is drawn.
+        press(&ctx, &mut editor, &mut backend, &[End]);
+        let (_, last) = editor.score_view.line_of(0, 60);
+        assert_eq!(editor.entry_cursor.measure, last);
+        press(&ctx, &mut editor, &mut backend, &[Home]);
+        assert_eq!(editor.entry_cursor.measure, 0);
+
+        let on_screen = |editor: &EditorPage| {
+            let rect = editor.score_view.note_screen_rect(&editor.entry_cursor).unwrap();
+            (0.0..700.0).contains(&rect.min.y) && (0.0..700.0).contains(&rect.max.y)
+        };
+        for _ in 0..59 {
+            press(&ctx, &mut editor, &mut backend, &[ArrowRight]);
+        }
+        assert_eq!(editor.entry_cursor.measure, 59);
+        for _ in 0..60 {
+            press(&ctx, &mut editor, &mut backend, &[]);
+        }
+        assert!(on_screen(&editor));
+        // And back up.
+        editor.navigate_to(&backend, default_addr(), false);
+        for _ in 0..60 {
+            press(&ctx, &mut editor, &mut backend, &[]);
+        }
+        assert!(on_screen(&editor));
     }
 
     #[test]
@@ -3170,9 +3706,9 @@ mod tests {
         enter_pitch(&mut editor, &mut backend, Step::D);
         let a0 = NoteAddr { part: 0, staff: 0, measure: 0, voice: 0, note: 0 };
         let a1 = NoteAddr { part: 0, staff: 0, measure: 0, voice: 0, note: 1 };
-        let e4 = editor.chord_pitch_for_note(&backend, &a0, Step::E);
-        assert!(backend.add_pitch_to_note(&a0, e4));
-        assert!(backend.add_diatonic_interval_above(&a0, 2)); // G4
+        let e5 = editor.chord_pitch_for_note(&backend, &a0, Step::E);
+        assert!(backend.add_pitch_to_note(&a0, e5));
+        assert!(backend.add_diatonic_interval_above(&a0, 2)); // G5
 
         // Ctrl+Click when nothing selected selects pitch 0, then Ctrl+Click pitch 2 in SAME chord!
         editor.score_view.clear_selection();
@@ -3184,7 +3720,7 @@ mod tests {
             Some([0usize, 2usize].as_slice())
         );
 
-        // Up arrow transposes ONLY pitches 0 and 2 (C4->C#4, G4->G#4), leaving E4 unchanged.
+        // Up arrow transposes ONLY pitches 0 and 2 (C5->C#5, G5->G#5), leaving E5 unchanged.
         assert!(editor.transpose_selection(&mut backend, 1));
         let note = backend.app().note_at(&a0).unwrap();
         assert_eq!(note.pitches[0].alter, 1);
@@ -3196,9 +3732,9 @@ mod tests {
         assert!(!editor.score_view.has_notehead_selection());
         assert!(editor.transpose_selection(&mut backend, 12));
         let note = backend.app().note_at(&a0).unwrap();
-        assert_eq!(note.pitches[0].octave, 5);
-        assert_eq!(note.pitches[1].octave, 5);
-        assert_eq!(note.pitches[2].octave, 5);
+        assert_eq!(note.pitches[0].octave, 6);
+        assert_eq!(note.pitches[1].octave, 6);
+        assert_eq!(note.pitches[2].octave, 6);
 
         // Ctrl+Click on another note adds a1 to selection.
         editor.score_view.toggle_pitch_in_selection(a1.clone(), None);
@@ -3210,6 +3746,9 @@ mod tests {
         let mut backend = Backend::new();
         let mut editor = EditorPage::new();
         // Default score has 8 measures (4 per system: bars 0..=3, 4..=7).
+        let ctx = egui::Context::default();
+        backend.set_bars_per_line(Some(4));
+        press(&ctx, &mut editor, &mut backend, &[]);
         editor.score_view.set_single_selection(Some(NoteAddr {
             part: 0,
             staff: 0,
@@ -3248,6 +3787,7 @@ mod tests {
 
         // Explicit system break after bar 1 splits system 0 into bars 0..=1.
         backend.set_system_break(1, true);
+        press(&ctx, &mut editor, &mut backend, &[]);
         editor.move_to_score_edge(&backend, false, false);
         editor.move_to_system_edge(&backend, true, false);
         assert_eq!(editor.score_view.selected.as_ref().unwrap().measure, 1);

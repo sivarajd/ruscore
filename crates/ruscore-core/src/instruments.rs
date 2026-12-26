@@ -106,6 +106,40 @@ pub fn preset(id: &str) -> Option<&'static InstrumentPreset> {
     INSTRUMENTS.iter().find(|i| i.id == id)
 }
 
+/// The abbreviation of an instrument of kind `preset` that the user calls `name`: the usual one
+/// if the name has the instrument in it ("Violin 3": "Vln. 3"), or else one made from its words.
+pub fn abbreviation(preset: &InstrumentPreset, name: &str) -> String {
+    let name = name.trim();
+    if let Some(known) = INSTRUMENTS.iter().find(|i| i.name.eq_ignore_ascii_case(name)) {
+        return known.short_name.to_string();
+    }
+    let kind: Vec<&str> = preset.name.split(' ').collect();
+    let words: Vec<&str> = name.split_whitespace().collect();
+    let same = |some: &[&str]| some.iter().zip(&kind).all(|(a, b)| a.eq_ignore_ascii_case(b));
+    let known = words.windows(kind.len()).position(same);
+    let known = known.map_or(words.len()..words.len(), |start| start..start + kind.len());
+    let mut short: Vec<String> = words[..known.start].iter().map(|word| shortened(word)).collect();
+    if !known.is_empty() {
+        short.push(preset.short_name.to_string());
+        short.extend(words[known.end..].iter().map(|word| shortened(word)));
+    }
+    short.join(" ")
+}
+
+/// A long word up to the consonant after its first vowels: "Fretless" becomes "Fret.".
+fn shortened(word: &str) -> String {
+    let vowel = |c: &char| "aeiouyAEIOUY".contains(*c);
+    let letters: Vec<char> = word.chars().collect();
+    let start = letters.iter().skip(1).position(vowel).map(|i| i + 1);
+    let end = start.and_then(|start| Some(start + letters[start..].iter().position(|c| !vowel(c))? + 1));
+    match end {
+        Some(end) if letters.len() > 5 && end + 1 < letters.len() && word.is_ascii() => {
+            format!("{}.", letters[..end].iter().collect::<String>())
+        }
+        _ => word.to_string(),
+    }
+}
+
 /// Lowest MIDI channel no part uses yet, skipping the drum channel.
 ///
 /// Channels only matter for MIDI export; they wrap once all fifteen are taken.

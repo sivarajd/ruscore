@@ -7,10 +7,11 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
+use ruscore_core::tempo::without_notes;
 use ruscore_core::{clef_at_note, Clef, Duration, Measure, Note, Score, Step};
 use ruscore_layout::{LayoutConfig, LayoutResult};
 
-use crate::{compute_layout_for_score, SvgRenderConfig};
+use crate::{compute_layout_for_score, AddressBounds, SvgRenderConfig};
 
 /// Distance the renderer leaves between voices without anything wide, in staff spaces.
 const PLAIN_GAP: f32 = 0.65;
@@ -24,16 +25,21 @@ type Key = (usize, usize, usize, usize, usize);
 /// The notes of one bar that begin at the same moment, as (voice, note index).
 type Beat = Vec<(usize, usize)>;
 
-/// `score` with offsets on the notes of bars that have several voices.
-pub(crate) fn align<'a>(
+/// `score` with offsets on the notes of bars that have several voices, and the renderer's page
+/// of it if that had to be made to find out where notes go: `draw` makes it, and `bounds` finds
+/// its notes. Only the bars that are `shown` matter.
+pub(crate) fn align<'a, P>(
     score: &'a Score,
     layout: &LayoutResult,
     config: &SvgRenderConfig,
-) -> Cow<'a, Score> {
+    shown: &dyn Fn(usize) -> bool,
+    draw: &dyn Fn(&Score) -> Option<P>,
+    bounds: fn(&P) -> &[AddressBounds],
+) -> (Cow<'a, Score>, Option<P>) {
     let mut beats: Vec<((usize, usize, usize), Beat)> = Vec::new();
     for (p, part) in score.parts.iter().enumerate() {
         for (s, staff) in part.staves.iter().enumerate() {
-            for (m, measure) in staff.measures.iter().enumerate() {
+            for (m, measure) in staff.measures.iter().enumerate().filter(|(m, _)| shown(*m)) {
                 if measure.voices.iter().filter(|v| !v.is_empty()).count() > 1 {
                     beats.extend(beats_of(measure).into_iter().map(|beat| ((p, s, m), beat)));
                 }
@@ -41,7 +47,7 @@ pub(crate) fn align<'a>(
         }
     }
     if beats.is_empty() {
-        return Cow::Borrowed(score);
+        return (Cow::Borrowed(score), None);
     }
 
     let gaps = renderer_gaps(score, &beats, config);
@@ -113,8 +119,8 @@ pub(crate) fn align<'a>(
             }
         }
     }
-    catch_up(&mut out, &wanted, layout, config);
-    Cow::Owned(out)
+    let page = catch_up(&mut out, &wanted, config.options().staff_size, draw, bounds);
+    (Cow::Owned(out), page)
 }
 
 /// Move a note, and the grace notes before it, by tenths of a staff space.
@@ -127,22 +133,17 @@ fn move_right(voice: &mut [Note], n: usize, by: f64) {
 
 /// In a tight bar the renderer spreads a voice until its syllables fit, and leaves the others
 /// behind. Bring those along to the `wanted` place: the beat a note belongs to and its distance
-/// from it.
-fn catch_up(
+/// from it. Returns the page, unless notes were still moved after it was made.
+fn catch_up<P>(
     score: &mut Score,
     wanted: &HashMap<Key, (usize, f32)>,
-    layout: &LayoutResult,
-    config: &SvgRenderConfig,
-) {
-    let space = config.options().staff_size;
+    space: f32,
+    draw: &dyn Fn(&Score) -> Option<P>,
+    bounds: fn(&P) -> &[AddressBounds],
+) -> Option<P> {
     for _ in 0..2 {
-        let Ok(metadata) =
-            acorde_render_svg::render_svg_metadata_with_config(score, layout, config)
-        else {
-            return;
-        };
-        let places: Vec<(Key, usize, f32)> = metadata
-            .address_bounds
+        let page = draw(score)?;
+        let places: Vec<(Key, usize, f32)> = bounds(&page)
             .iter()
             .filter_map(|b| {
                 let key = (b.part, b.staff, b.measure, b.voice, b.note);
@@ -165,13 +166,14 @@ fn catch_up(
             }
         }
         if !moved {
-            return;
+            return Some(page);
         }
     }
+    None
 }
 
 /// Step of the middle staff line in a clef.
-fn middle_step(clef: &Clef) -> i32 {
+pub(crate) fn middle_step(clef: &Clef) -> i32 {
     let (letter, octave) = match clef {
         Clef::Bass => (Step::D, 3),
         Clef::Bass8vb => (Step::D, 2),
@@ -235,7 +237,7 @@ fn renderer_gaps(
         &LayoutConfig { measures_per_row: per_row, ..Default::default() },
     );
     let Ok(metadata) =
-        acorde_render_svg::render_svg_metadata_with_config(&probe, &layout, config)
+        acorde_render_svg::render_svg_metadata_with_config(&without_notes(&probe), &layout, &config.clone().with_measure_spacing(None))
     else {
         return gaps;
     };
@@ -252,7 +254,8 @@ fn renderer_gaps(
     let space = config.options().staff_size;
     for (bar, (first, last)) in ends {
         let i = together[bar];
-        gaps[i] = (last - first) / (beats[i].1.len() - 1) as f32 / space;
+        // Rounded, so that it does not depend on where in the row the bar stood.
+        gaps[i] = ((last - first) / (beats[i].1.len() - 1) as f32 / space * 1000.0).round() / 1000.0;
     }
     gaps
 }
@@ -340,7 +343,7 @@ fn collide(a: &Head, b: &Head) -> bool {
 }
 
 /// Staff steps of a chord from the lowest, counted from C0.
-fn steps(note: &Note) -> Vec<i32> {
+pub(crate) fn steps(note: &Note) -> Vec<i32> {
     let mut steps: Vec<i32> = note.pitches.iter().map(|p| step(&p.step, p.octave)).collect();
     steps.sort_unstable();
     steps
@@ -447,9 +450,9 @@ mod tests {
         let (svg, metadata) = render_page(app.score(), &layout, &config).unwrap();
         let mut bar: f32 = 0.0;
         crate::svg::walk(&svg, |e, _| {
-            let region = crate::svg::has_class(e.attrs, "acorde-measure-hit-region");
-            if region && crate::svg::number(e.attrs, "data-measure") == Some(1) {
-                bar = crate::svg::number(e.attrs, "x").unwrap();
+            let region = e.has_class("acorde-measure-hit-region");
+            if region && e.number("data-measure") == Some(1) {
+                bar = e.number("x").unwrap();
             }
         });
         let first = metadata.address_bounds.iter().filter(|b| b.measure == 1).map(|b| b.x);
@@ -461,6 +464,6 @@ mod tests {
         let score = Score::new("T", 120, 4, 4, 0, 4);
         let layout = compute_layout_for_score(&score, &LayoutConfig::default());
         let config = sheet_config_with_bars(4);
-        assert!(matches!(align(&score, &layout, &config), Cow::Borrowed(_)));
+        assert!(matches!(crate::align(&score, &layout, &config).0, Cow::Borrowed(_)));
     }
 }

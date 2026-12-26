@@ -261,12 +261,12 @@ mod tests {
             {"instrumentId":"metronome","partId":"999","out":{"balance":0,"volumeDb":-30}},
             {"instrumentId":"wagner-tuba","partId":"2","out":{"balance":-1,"volumeDb":-12}},
             {"instrumentId":"voice","partId":"1","out":{"balance":0,"volumeDb":0}}]}"#;
-        let new = read(&pack_mscz(&text, Some(settings)).unwrap(), "mscz");
+        let new = read(&pack_mscz(&text, Some(settings), None).unwrap(), "mscz");
         assert_eq!(mixes(&new), [(100, 64), (50, 0)]);
-        let old = read(&pack_mscz(&text, None).unwrap(), "mscz");
+        let old = read(&pack_mscz(&text, None, None).unwrap(), "mscz");
         assert_eq!(mixes(&old), [(50, 64), (42, 64)]);
         // Broken settings leave the older ones standing.
-        let broken = read(&pack_mscz(&text, Some("{")).unwrap(), "mscz");
+        let broken = read(&pack_mscz(&text, Some("{"), None).unwrap(), "mscz");
         assert_eq!(mixes(&broken), [(50, 64), (42, 64)]);
     }
 

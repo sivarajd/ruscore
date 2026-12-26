@@ -35,8 +35,9 @@ pre { white-space: pre-wrap; background: #f3f4f6; color: #111; padding: 1rem; }
 <h1>Third-party licenses in RuScore</h1>
 <p>RuScore itself is under the GNU General Public License, version 3. It contains the work below,
 under the licenses shown. Each text applies to every package listed above it. Beside a package are
-its copyright lines, or its authors if its license names no holder. RuScore uses the packages
-unchanged; "source" leads to the source code of each.</p>
+its copyright lines, or its authors if its license names no holder. "source" leads to the source
+code of each. RuScore uses them unchanged, except for acorde-render-svg, whose changed copy is in
+<a href="https://github.com/sivarajd/ruscore/tree/main/vendor/acorde-render-svg">RuScore's own source</a>.</p>
 """
 
 

@@ -10,3 +10,4 @@ acorde-render-svg = "3.3"
 ruscore-core = { path = "../ruscore-core" }
 ruscore-layout = { path = "../ruscore-layout" }
 rustybuzz = "0.20"
+serde = "1"

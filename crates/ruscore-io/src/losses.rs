@@ -24,7 +24,8 @@ const NAMES: &[(&str, &[&str])] = &[
     ("Title and other text printed above the music", &["Text"]),
     ("Hidden instruments", &["Part/Part/show"]),
     ("Figured bass, saved as plain text", &["FiguredBass"]),
-    ("Tempo words", &["Tempo", "Tempo/text", "GradualTempoChange"]),
+    ("Tempo words", &["Tempo", "Tempo/text"]),
+    ("Gradual tempo changes, such as rit.", &["GradualTempoChange"]),
     ("Lines with text", &["TextLine"]),
     ("Fretboard diagrams", &["FretDiagram"]),
     ("Instrument changes", &["InstrumentChange"]),
@@ -54,7 +55,7 @@ const IGNORED_PROPERTIES: &[&str] = &["Harmony/name", "Harmony/root", "Harmony/b
 
 /// Things lost as a whole, so what is inside them needs no mention.
 const WHOLE: &[&str] = &[
-    "TextLine", "GradualTempoChange", "FretDiagram", "InstrumentChange", "PlayTechAnnotation",
+    "TextLine", "FretDiagram", "InstrumentChange", "PlayTechAnnotation",
     "Sticking", "HarpPedalDiagram", "Image", "TBox", "SystemText", "Expression",
     "FiguredBass", "Text",
 ];
@@ -95,7 +96,13 @@ fn compare(path: &Path, extension: &str) -> Result<Vec<String>> {
     }
 
     let old = inventory(&old_text)?;
-    let new = inventory(&new_text)?;
+    let mut new = inventory(&new_text)?;
+    // MuseScore 4 has the style in a file of its own.
+    if let Some(style) = crate::mscx_tab::style(&after).filter(|_| extension == "mscz") {
+        for setting in Document::parse(&style)?.descendants().filter(|n| n.parent().is_some_and(|p| p.has_tag_name("Style"))) {
+            *new.entry(format!("Style/{}", setting.tag_name().name())).or_default() += 1;
+        }
+    }
     let mut info = Vec::new();
     for (key, count) in old {
         if new.get(&key).is_some_and(|left| *left >= count) {
@@ -199,6 +206,8 @@ fn count(node: Node, parent: &str, in_part: bool, counts: &mut Counts) {
         "next" | "prev" if parent == "Spanner" => return,
         _ if WHOLE.contains(&name) => return add(name.to_string()),
         "Ornament" => add("Articulation".to_string()),
+        "TremoloSingleChord" | "TremoloTwoChord" => add("Tremolo".to_string()),
+        "color" => add(format!("{parent}/color")),
         "Clef" if opens_staff(node) => return, // Kept as the clef of the instrument.
         // Whole blocks that go or stay together.
         "Score" => return add(PARTS.to_string()),
@@ -222,7 +231,11 @@ fn count(node: Node, parent: &str, in_part: bool, counts: &mut Counts) {
             }
         }
     }
-    let name = if name == "Ornament" { "Articulation" } else { name };
+    let name = match name {
+        "Ornament" => "Articulation",
+        "TremoloSingleChord" | "TremoloTwoChord" => "Tremolo",
+        name => name,
+    };
     for child in node.children().filter(Node::is_element) {
         count(child, name, in_part || name == "Part", counts);
     }
@@ -292,8 +305,27 @@ mod tests {
     fn known_losses_are_named() {
         let diagram = "<FretDiagram><strings>6</strings></FretDiagram>";
         assert_eq!(losses_with(diagram, ""), ["Fretboard diagrams"]);
-        let color = "<color r=\"200\" g=\"0\" b=\"0\" a=\"255\"/>";
-        assert_eq!(losses_with("", color), ["Colors"]);
+        let moved = "<offset x=\"1\" y=\"2\"/>";
+        assert_eq!(losses_with("", moved), ["Positions adjusted by hand"]);
+    }
+
+    #[test]
+    fn tempo_words_and_gradual_changes_are_kept_but_not_their_looks() {
+        let tempo = |inside: &str| format!("<Tempo><tempo>2.2</tempo>{inside}</Tempo>");
+        assert_eq!(losses_with(&tempo("<text>Allegro</text>"), ""), [""; 0]);
+        assert_eq!(losses_with(&tempo("<text>Allegro</text><placement>below</placement>"), ""), ["Tempo words"]);
+        assert_eq!(losses_with(&tempo("<text><i>Allegro</i></text>"), ""), ["Text formatting"]);
+        assert_eq!(losses_with(&tempo("<text>Allegro</text><visible>0</visible>"), ""), ["Tempo words"]);
+        let rit = |inside: &str| {
+            format!(
+                "<Spanner type=\"GradualTempoChange\"><GradualTempoChange><tempoChangeType>ritardando\
+                 </tempoChangeType>{inside}</GradualTempoChange><next><location><fractions>1/2</fractions>\
+                 </location></next></Spanner>"
+            )
+        };
+        assert_eq!(losses_with(&rit("<tempoChangeFactor>0.6</tempoChangeFactor>"), ""), [""; 0]);
+        let easing = rit("<tempoEasingMethod>ease-in</tempoEasingMethod>");
+        assert_eq!(losses_with(&easing, ""), ["Gradual tempo changes, such as rit."]);
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! create a pickup bar or bracket several instruments at once.
 
 use crate::editing::decompose_beats;
-use crate::instruments::{add_instrument_with_tab_command, preset, InstrumentPreset};
+use crate::instruments::{abbreviation, add_instrument_with_tab_command, preset, InstrumentPreset};
 use crate::tab::{TabLayout, TabOptions};
 use crate::AppScore;
 use acorde_core::*;
@@ -21,6 +21,8 @@ pub struct InstrumentChoice {
     pub preset: &'static InstrumentPreset,
     /// Custom name; blank uses the instrument's own name, numbered when it appears twice.
     pub name: String,
+    /// Custom abbreviation; blank uses one that goes with the name.
+    pub short_name: String,
     /// Tablature settings, for instruments that can use it.
     pub tab: Option<TabOptions>,
 }
@@ -30,6 +32,7 @@ impl InstrumentChoice {
         Self {
             preset,
             name: String::new(),
+            short_name: String::new(),
             tab: TabOptions::for_preset(preset.id),
         }
     }
@@ -222,7 +225,7 @@ impl ScoreSetup {
             let preset = choice.preset;
             if !unnamed(choice) {
                 let name = choice.name.trim();
-                names.push((name.to_string(), name.chars().take(4).collect()));
+                names.push((name.to_string(), abbreviation(preset, name)));
                 continue;
             }
             let same = |c: &&InstrumentChoice| unnamed(c) && c.preset.id == preset.id;
@@ -234,6 +237,11 @@ impl ScoreSetup {
                 ));
             } else {
                 names.push((preset.name.to_string(), preset.short_name.to_string()));
+            }
+        }
+        for ((_, short), choice) in names.iter_mut().zip(&self.instruments) {
+            if !choice.short_name.trim().is_empty() {
+                *short = choice.short_name.trim().to_string();
             }
         }
         names
@@ -469,6 +477,24 @@ mod tests {
         setup.instruments[1].name = "Fiddle".into();
         let names: Vec<_> = setup.resolved_names().into_iter().map(|n| n.0).collect();
         assert_eq!(names, ["Violin 1", "Fiddle", "Viola", "Violin 2"]);
+        let short = |setup: &ScoreSetup| -> Vec<_> { setup.resolved_names().into_iter().map(|n| n.1).collect() };
+        assert_eq!(short(&setup), ["Vln. 1", "Fid.", "Vla.", "Vln. 2"]);
+        setup.instruments[1].short_name = " Fdl. ".into();
+        assert_eq!(short(&setup)[1], "Fdl.");
+        assert_eq!(setup.build().unwrap().parts[1].short_name, "Fdl.");
+    }
+
+    #[test]
+    fn typed_names_are_abbreviated() {
+        let short = |id: &str, name: &str| abbreviation(preset(id).unwrap(), name);
+        assert_eq!(short("violin", "Violin 3"), "Vln. 3");
+        assert_eq!(short("violin", "Solo violin"), "Solo Vln.");
+        assert_eq!(short("bass-guitar", "Piano"), "Pno.");
+        assert_eq!(short("bass-guitar", "Fretless Bass"), "Fret. Bass");
+        assert_eq!(short("voice", "Lead Vocals"), "Lead Voc.");
+        assert_eq!(short("piano", "Right Hand"), "Right Hand");
+        assert_eq!(short("violin", "வயலின் 1"), "வயலின் 1");
+        assert_eq!(short("violin", ""), "");
     }
 
     #[test]

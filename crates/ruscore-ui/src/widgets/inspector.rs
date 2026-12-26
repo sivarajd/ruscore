@@ -1,13 +1,18 @@
 use crate::{Backend, Theme};
 use super::sidebar::section;
 use super::tab_options::{tab_options, tuning_and_capo};
+use ruscore_core::details::{NoteDetails, PLAIN_LOUDNESS};
 use ruscore_core::instruments::INSTRUMENTS;
+use ruscore_core::mid_changes::{can_change_to, instrument_change, repeat_times, MAX_TIMES};
+use crate::fonts::font_names;
+use ruscore_core::lyrics::lyrics_font;
+use ruscore_core::paper::{Paper, SIZES};
 use ruscore_core::tab::{
     can_add_tab_staff, is_fretted_part, is_tab_staff, linked_partner, tunings_for,
     tunings_for_part, TabOptions,
 };
 use ruscore_core::{
-    change_refused, format_chord_symbol, parse_chord_symbol, Barline, Clef, NoteAddr, OttavaKind, TimeSignature,
+    change_refused, format_chord_symbol, parse_chord_symbol, Barline, Clef, Note, NoteAddr, OttavaKind, TimeSignature,
 };
 
 /// Width of the label column in Properties rows, so every control lines up.
@@ -42,6 +47,7 @@ pub struct Inspector {
     selected: Option<NoteAddr>,
     selected_count: usize,
     new_part_name: String,
+    names: NameFields,
     new_instrument_idx: usize,
     /// Tablature choice for the instrument with this id.
     new_tab: Option<(&'static str, TabOptions)>,
@@ -59,6 +65,48 @@ pub struct Inspector {
     meta_dirty: bool,
 }
 
+/// The two names of an instrument. They change when the field is left, or with Enter.
+#[derive(Default)]
+struct NameFields {
+    texts: [String; 2],
+    /// The instrument they belong to.
+    part: usize,
+}
+
+impl NameFields {
+    fn ui(&mut self, ui: &mut egui::Ui, backend: &mut Backend, part: usize) {
+        let mut editing = false;
+        let mut done = false;
+        let fields = [
+            ("Name", "Printed on the first line"),
+            ("Short name", "Printed on every line but the first"),
+        ];
+        for (text, (label, hint)) in self.texts.iter_mut().zip(fields) {
+            ui.horizontal(|ui| {
+                prop_label(ui, label);
+                let field = egui::TextEdit::singleline(text).id_salt(label).desired_width(ui.available_width() - 16.0);
+                let response = ui.add(field).on_hover_text(hint);
+                editing |= response.has_focus();
+                done |= response.lost_focus();
+            });
+        }
+        let kept = |part: usize, backend: &Backend| {
+            backend.score().parts.get(part).map(|p| [p.name.clone(), p.short_name.clone()])
+        };
+        if done && !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            // Selecting something else may already have moved on to another instrument.
+            let changed = kept(self.part, backend).is_some_and(|names| names != self.texts);
+            if changed {
+                backend.set_part_names(self.part, &self.texts[0], &self.texts[1]);
+            }
+        }
+        if !editing {
+            self.texts = kept(part, backend).unwrap_or_default();
+            self.part = part;
+        }
+    }
+}
+
 /// Every instrument by family; choosing one gives it to `part`.
 fn change_menu(ui: &mut egui::Ui, backend: &mut Backend, part: usize) {
     for family in INSTRUMENTS.chunk_by(|a, b| a.family == b.family) {
@@ -74,6 +122,144 @@ fn change_menu(ui: &mut egui::Ui, backend: &mut Backend, part: usize) {
                 }
             }
         });
+    }
+}
+
+/// Colors offered for noteheads.
+const NOTE_COLORS: [(&str, Option<[u8; 3]>); 6] = [
+    ("Black", None),
+    ("Red", Some([200, 30, 30])),
+    ("Orange", Some([220, 120, 0])),
+    ("Green", Some([30, 140, 60])),
+    ("Blue", Some([30, 90, 200])),
+    ("Purple", Some([130, 50, 170])),
+];
+
+/// Loudness, muting and color of one note.
+fn note_details(ui: &mut egui::Ui, backend: &mut Backend, addr: &NoteAddr, note: &Note) {
+    let details = NoteDetails::of(note);
+    let at = std::slice::from_ref(addr);
+    ui.horizontal(|ui| {
+        prop_label(ui, "Loudness");
+        let own = details.loudness.first().copied();
+        // One change for the whole drag, so that it is undone at once.
+        let id = ui.scope_id().with(("loudness", &note.id));
+        let dragged = ui.data(|data| data.get_temp::<u8>(id));
+        let mut loudness = dragged.or(own).unwrap_or(PLAIN_LOUDNESS);
+        let field = egui::DragValue::new(&mut loudness).range(1..=127);
+        let hint = "How loud this note is played, from 1 to 127. Dynamics such as p and f still count.";
+        let response = ui.add(field).on_hover_text(hint);
+        if response.changed() {
+            ui.data_mut(|data| data.insert_temp(id, loudness));
+        }
+        let done = !response.dragged() && !response.has_focus();
+        if done && ui.data_mut(|data| data.remove_temp::<u8>(id)).is_some() {
+            // A chord keeps the balance between its notes.
+            let change = i16::from(loudness) - i16::from(own.unwrap_or(PLAIN_LOUDNESS));
+            backend.set_note_details(at, "Loudness", |details| {
+                if details.loudness.is_empty() {
+                    details.loudness = vec![PLAIN_LOUDNESS];
+                }
+                for each in &mut details.loudness {
+                    *each = (i16::from(*each) + change).clamp(1, 127) as u8;
+                }
+            });
+        }
+        if own.is_some() && ui.button("×").on_hover_text("Back to plain loudness").clicked() {
+            backend.set_note_details(at, "Loudness", |details| details.loudness.clear());
+        }
+        let count = note.pitches.len();
+        let mut play = details.silent.len() < count;
+        if ui.checkbox(&mut play, "Play").on_hover_text("Whether this note sounds").changed() {
+            backend.set_note_details(at, "Note playback", |details| {
+                details.silent = if play { Vec::new() } else { (0..count).collect() };
+            });
+        }
+    });
+    ui.horizontal(|ui| {
+        prop_label(ui, "Color");
+        for (name, color) in NOTE_COLORS {
+            let chosen = details.color == color;
+            let [r, g, b] = color.unwrap_or_default();
+            let (area, response) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::click());
+            ui.painter().circle_filled(area.center(), 6.0, egui::Color32::from_rgb(r, g, b));
+            let ring = if chosen { ui.visuals().strong_text_color() } else { Theme::muted_text(ui.visuals()) };
+            ui.painter().circle_stroke(area.center(), 7.0, egui::Stroke::new(if chosen { 2.0 } else { 1.0 }, ring));
+            response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, chosen, name));
+            if response.on_hover_text(name).clicked() {
+                backend.set_note_details(at, "Note color", |details| details.color = color);
+            }
+        }
+    });
+}
+
+/// The paper and staff size of the PDF.
+fn paper_controls(ui: &mut egui::Ui, backend: &mut Backend) {
+    let paper = Paper::of(backend.score());
+    let mut wanted = paper;
+    ui.horizontal(|ui| {
+        prop_label(ui, "Paper");
+        let name = paper.size_name();
+        let mut landscape = paper.is_landscape();
+        egui::ComboBox::from_id_salt("insp_paper").width(76.0).selected_text(name.unwrap_or("Custom")).show_ui(ui, |ui| {
+            for size in SIZES {
+                if ui.selectable_label(name == Some(size.0), size.0).clicked() {
+                    wanted = paper.with_size(size, landscape);
+                }
+            }
+        });
+        if ui.checkbox(&mut landscape, "Wide").on_hover_text("Print with the long side of the paper at the top").changed() {
+            (wanted.width, wanted.height) = (paper.height, paper.width);
+        }
+    });
+    ui.horizontal(|ui| {
+        prop_label(ui, "Staff size");
+        let size = paper.staff_height();
+        let label = |mm: Option<f32>| mm.map_or("Auto".to_string(), |mm| format!("{mm:.1} mm"));
+        let combo = egui::ComboBox::from_id_salt("insp_staff_size").width(76.0).selected_text(label(size));
+        let response = combo.show_ui(ui, |ui| {
+            for mm in [None, Some(4.0), Some(5.0), Some(6.0), Some(7.0), Some(8.0), Some(10.0)] {
+                if ui.selectable_label(size == mm, label(mm)).clicked() {
+                    wanted = paper.with_staff_height(mm);
+                }
+            }
+        });
+        response.response.on_hover_text("Height of a staff on paper. MuseScore's own is 7 mm.");
+    });
+    if wanted != paper {
+        backend.set_paper(wanted);
+    }
+}
+
+/// The font of all the lyrics, on the page and in the PDF.
+fn lyrics_font_control(ui: &mut egui::Ui, backend: &mut Backend) {
+    const USUAL: &str = "Default";
+    let current = lyrics_font(backend.score());
+    let mut wanted = None;
+    ui.horizontal(|ui| {
+        prop_label(ui, "Lyrics font");
+        let names = font_names();
+        let shown = current.as_deref().unwrap_or(USUAL);
+        let combo = egui::ComboBox::from_id_salt("insp_lyrics_font").width(130.0).truncate().selected_text(shown);
+        let response = combo.show_ui(ui, |ui| {
+            if ui.selectable_label(current.is_none(), USUAL).clicked() {
+                wanted = Some(None);
+            }
+            for name in names {
+                if ui.selectable_label(current.as_ref() == Some(name), name).clicked() {
+                    wanted = Some(Some(name.as_str()));
+                }
+            }
+        });
+        let missing = current.as_ref().is_some_and(|name| !names.contains(name));
+        response.response.on_hover_text(if missing {
+            "This font is not on this computer, so the default one is shown instead"
+        } else {
+            "Font of all the lyrics in this score"
+        });
+    });
+    if let Some(name) = wanted.filter(|name| *name != current.as_deref()) {
+        backend.set_lyrics_font(name);
     }
 }
 
@@ -130,6 +316,7 @@ impl Inspector {
                 });
         });
         let part = *part;
+        self.names.ui(ui, backend, part);
         ui.horizontal(|ui| {
             action_indent(ui);
             let button = ui.menu_button("Change instrument...", |ui| change_menu(ui, backend, part));
@@ -197,7 +384,8 @@ impl Inspector {
 
     /// Tuning and capo of the selected part, or a way to add tablature to it.
     fn tablature_section(&self, ui: &mut egui::Ui, backend: &mut Backend) {
-        let (p, s) = self.selected.as_ref().map_or((0, 0), |a| (a.part, a.staff));
+        let home = (backend.shown_part().unwrap_or(0), 0);
+        let (p, s) = self.selected.as_ref().map_or(home, |a| (a.part, a.staff));
         let Some(part) = backend.score().parts.get(p) else {
             return;
         };
@@ -399,6 +587,9 @@ impl Inspector {
                                         }
                                     });
                             });
+                            if !note.is_rest {
+                                note_details(ui, backend, &addr, &note);
+                            }
 
                         } else {
                             ui.label(
@@ -473,15 +664,23 @@ impl Inspector {
                     });
                     ui.horizontal(|ui| {
                         prop_label(ui, "Bars / line");
-                        let mut bpl = backend.bars_per_line();
+                        let mut fixed = backend.bars_per_line();
+                        let mut fit = fixed.is_none();
                         if ui
-                            .add(egui::DragValue::new(&mut bpl).range(1..=16))
-                            .on_hover_text("Number of bars per line (also used for PDF export)")
+                            .checkbox(&mut fit, "Auto")
+                            .on_hover_text("Fit as many bars on each line as the notes leave room for")
                             .changed()
                         {
-                            backend.set_bars_per_line(bpl);
+                            fixed = (!fit).then_some(4);
                         }
+                        if let Some(count) = &mut fixed {
+                            ui.add(egui::DragValue::new(count).range(1..=16))
+                                .on_hover_text("Number of bars per line (also used for PDF export)");
+                        }
+                        backend.set_bars_per_line(fixed);
                     });
+                    paper_controls(ui, backend);
+                    lyrics_font_control(ui, backend);
                     ui.label(
                         egui::RichText::new(format!(
                             "{part_count} instrument(s) · {measure_count} bar(s)"
@@ -552,7 +751,8 @@ impl Inspector {
 
             // Measure-level ops (Barlines, Breaks, Rehearsal Mark, Copy/Paste)
             let active_meas = self.selected.as_ref().map_or(0, |a| a.measure);
-            let active_part = self.selected.as_ref().map_or(0, |a| a.part);
+            let home = backend.shown_part().unwrap_or(0);
+            let active_part = self.selected.as_ref().map_or(home, |a| a.part);
             let active_staff = self.selected.as_ref().map_or(0, |a| a.staff);
             section(ui, "measure", &format!("Bar {}", active_meas + 1), false, |ui| {
                     let meas_info = backend
@@ -566,11 +766,13 @@ impl Inspector {
                                 m.barline_left.clone(),
                                 m.barline_right.clone(),
                                 m.rehearsal.clone(),
-                                m.volta.as_ref().map(|v| v.number),
+                                m.volta.as_ref().filter(|_| !m.volta_hidden).map(|v| v.number),
                                 m.navigation.clone(),
+                                repeat_times(m).filter(|_| m.volta.is_none() || m.volta_hidden),
+                                instrument_change(&backend.score().parts[active_part], active_meas).map(|i| i.name.clone()),
                             )
                         });
-                    if let Some((bl_left, bl_right, reh, volta_num, nav_mark)) =
+                    if let Some((bl_left, bl_right, reh, volta_num, nav_mark, times, instrument)) =
                         meas_info
                     {
                         ui.horizontal(|ui| {
@@ -596,6 +798,48 @@ impl Inspector {
                                         }
                                     }
                                 });
+                        });
+                        if let Some(times) = times {
+                            ui.horizontal(|ui| {
+                                prop_label(ui, "Play");
+                                egui::ComboBox::from_id_salt("insp_times")
+                                    .width(62.0)
+                                    .selected_text(format!("{times} times"))
+                                    .show_ui(ui, |ui| {
+                                        for n in 2..=MAX_TIMES {
+                                            if ui.selectable_label(times == n, format!("{n} times")).clicked() {
+                                                backend.set_repeat_times(active_meas, n);
+                                            }
+                                        }
+                                    });
+                            });
+                        }
+                        ui.horizontal(|ui| {
+                            prop_label(ui, "Instrument");
+                            let name = instrument.as_deref().unwrap_or("No change");
+                            ui.menu_button(crate::fonts::ui_text(name), |ui| {
+                                let families = INSTRUMENTS.chunk_by(|a, b| a.family == b.family);
+                                for family in families {
+                                    let Some(part) = backend.score().parts.get(active_part) else { return };
+                                    let fit: Vec<_> = family.iter().filter(|i| can_change_to(part, i)).collect();
+                                    if fit.is_empty() {
+                                        continue;
+                                    }
+                                    ui.menu_button(family[0].family, |ui| {
+                                        for item in fit {
+                                            if ui.button(crate::fonts::ui_text(item.name)).clicked() {
+                                                backend.change_instrument_from(active_part, active_meas, Some(item));
+                                                ui.close();
+                                            }
+                                        }
+                                    });
+                                }
+                            })
+                            .response
+                            .on_hover_text("Play another instrument from this bar on. Only instruments that read the same notes are offered.");
+                            if instrument.is_some() && ui.button("×").on_hover_text("No change here").clicked() {
+                                backend.change_instrument_from(active_part, active_meas, None);
+                            }
                         });
                         ui.horizontal(|ui| {
                             prop_label(ui, "Left barline");
@@ -839,5 +1083,35 @@ fn barline_label(b: &Barline) -> &'static str {
         Barline::Dotted => "Dotted",
         Barline::Invisible => "Invisible",
         _ => "Normal",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_names_of_an_instrument_can_be_typed() {
+        let mut backend = Backend::new();
+        backend.set_part_names(0, "Piano", "Pian");
+        let mut fields = NameFields::default();
+        let ctx = egui::Context::default();
+        let mut frame = |backend: &mut Backend, events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| fields.ui(ui, backend, 0));
+            out.textures_delta.clear();
+        };
+        let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        let names = |backend: &Backend| (backend.score().parts[0].name.clone(), backend.score().parts[0].short_name.clone());
+        frame(&mut backend, vec![]);
+        // On to the second field, whose text Tab selects.
+        frame(&mut backend, vec![key(egui::Key::Tab)]);
+        frame(&mut backend, vec![key(egui::Key::Tab)]);
+        frame(&mut backend, vec![]);
+        frame(&mut backend, vec![key(egui::Key::End), egui::Event::Text("o".into())]);
+        assert_eq!(names(&backend).1, "Pian", "only when it is done");
+        frame(&mut backend, vec![key(egui::Key::Enter)]);
+        assert_eq!(names(&backend), ("Piano".into(), "Piano".into()));
+        assert!(backend.undo());
+        assert_eq!(names(&backend).1, "Pian");
     }
 }

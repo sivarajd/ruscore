@@ -49,6 +49,8 @@ pub struct Voice {
     is_drum: bool,
     in_section: bool,
     hz: f32,
+    /// Times the pitch it started with.
+    bend: f32,
     level: f32,
     send: f32,
     seed: u32,
@@ -117,6 +119,7 @@ impl Voice {
         is_drum: false,
         in_section: false,
         hz: 0.0,
+        bend: 1.0,
         level: 0.0,
         send: 0.0,
         seed: 1,
@@ -195,8 +198,9 @@ impl Voice {
         if self.made < SAMPLE_RATE as usize / 10 { 1.0 + self.power } else { self.power }
     }
 
-    /// Add this voice's next `frames` to `out`, from `at` on.
-    pub fn mix(&mut self, out: &mut Block, at: usize, frames: usize, noise: &Noise) {
+    /// Add this voice's next `frames` to `out`, from `at` on. `bend` multiplies its pitch.
+    pub fn mix(&mut self, bend: f32, out: &mut Block, at: usize, frames: usize, noise: &Noise) {
+        self.bend = bend;
         let mut done = 0;
         while done < frames {
             if self.used == BLOCK {
@@ -313,7 +317,7 @@ impl Voice {
         } else {
             (self.tone.cents.at(curve_at), self.tone.loudness.at_or_last(curve_at))
         };
-        let turn = self.hz * (cents / 1200.0).exp2() * TAU / RATE;
+        let turn = self.hz * self.bend * (cents / 1200.0).exp2() * TAU / RATE;
 
         let (keep, change) = if frames == BLOCK { (0.988, 0.268) } else { (0.953, 0.525) };
         let wavers = !self.in_section && sustained && now > 0.12;

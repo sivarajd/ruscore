@@ -1,7 +1,7 @@
 //! The systems of a rendered page: which one an element belongs to, and moving them apart
 //! where marks between two of them would touch.
 
-use crate::svg::{attr, has_class, number, walk, Element};
+use crate::svg::{attr, walk, Element};
 use crate::texts::{drawn_area, Area};
 use std::collections::HashMap;
 use std::ops::Range;
@@ -16,16 +16,16 @@ impl Rows {
     pub fn read(svg: &str) -> Self {
         let mut rows = Self { staves: Vec::new(), of_measure: HashMap::new() };
         walk(svg, |e, _| {
-            if !has_class(e.attrs, "acorde-measure-hit-region") {
+            if !e.has_class("acorde-measure-hit-region") {
                 return;
             }
             let (Some(measure), Some(row)) =
-                (number(e.attrs, "data-measure"), number::<usize>(e.attrs, "data-system-row"))
+                (e.number("data-measure"), e.number::<usize>("data-system-row"))
             else {
                 return;
             };
-            let top: f32 = number(e.attrs, "y").unwrap_or(0.0);
-            let bottom = top + number::<f32>(e.attrs, "height").unwrap_or(0.0);
+            let top: f32 = e.number("y").unwrap_or(0.0);
+            let bottom = top + e.number::<f32>("height").unwrap_or(0.0);
             if rows.staves.len() <= row {
                 rows.staves.resize(row + 1, (f32::INFINITY, f32::NEG_INFINITY));
             }
@@ -42,26 +42,61 @@ impl Rows {
 
     /// The system an element belongs to: by the bar or note it names, else by where it is.
     pub fn of(&self, e: &Element, open: &[Element], area: &Area) -> usize {
+        self.named(e, open).unwrap_or_else(|| self.nearest(area))
+    }
+
+    fn named(&self, e: &Element, open: &[Element]) -> Option<usize> {
         let note = |g: &Element, name| {
-            let measure = attr(g.attrs, name)?.split(':').nth(2)?.parse().ok()?;
+            let measure = g.attr(name)?.split(':').nth(2)?.parse().ok()?;
             self.of_measure(measure)
         };
         let named = |g: &Element| {
             let line = note(g, "data-start-note-addr").zip(note(g, "data-end-note-addr"));
-            number(g.attrs, "data-row")
-                .or_else(|| self.of_measure(number(g.attrs, "data-measure")?))
+            g.number("data-row")
+                .or_else(|| self.of_measure(g.number("data-measure")?))
                 .or_else(|| note(g, "data-note-addr"))
                 // A line over a system break is drawn in both.
                 .or_else(|| line.filter(|(a, b)| a == b).map(|(a, _)| a))
         };
         let found = named(e).or_else(|| open.iter().rev().find_map(named));
-        found.filter(|r| *r < self.staves.len()).unwrap_or_else(|| {
-            let middle = (area.top + area.bottom) / 2.0;
-            let away = |(top, bottom): (f32, f32)| (middle - middle.clamp(top.min(bottom), bottom)).abs();
-            let rows = 0..self.staves.len();
-            rows.min_by(|&a, &b| away(self.staves[a]).total_cmp(&away(self.staves[b]))).unwrap_or(0)
-        })
+        found.filter(|r| *r < self.staves.len())
     }
+
+    fn nearest(&self, area: &Area) -> usize {
+        let middle = (area.top + area.bottom) / 2.0;
+        let away = |(top, bottom): (f32, f32)| (middle - middle.clamp(top.min(bottom), bottom)).abs();
+        let rows = 0..self.staves.len();
+        rows.min_by(|&a, &b| away(self.staves[a]).total_cmp(&away(self.staves[b]))).unwrap_or(0)
+    }
+}
+
+/// The staff lines of one bar, from barline to barline.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BarBounds {
+    pub part: usize,
+    pub staff: usize,
+    pub measure: usize,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// Every bar of every staff on a rendered page.
+pub fn bar_bounds(svg: &str) -> Vec<BarBounds> {
+    let mut bars = Vec::new();
+    walk(svg, |e, _| {
+        if !e.has_class("acorde-measure-hit-region") {
+            return;
+        }
+        let at = ["data-part", "data-staff", "data-measure"].map(|name| e.number(name));
+        let area = ["x", "y", "width", "height"].map(|name| e.number(name));
+        if let ([Some(part), Some(staff), Some(measure)], [Some(x), Some(y), Some(width), Some(height)]) = (at, area) {
+            let (x, y) = e.place.point(x, y);
+            bars.push(BarBounds { part, staff, measure, x, y, width, height });
+        }
+    });
+    bars
 }
 
 /// Where the group whose opening tag starts at `start` ends.
@@ -192,63 +227,73 @@ fn moved_path(path: &str, dy: f32) -> String {
 /// The pieces of the page that move as one with a system: the children of the score group,
 /// and of lines that run over a system break.
 fn pieces(svg: &str, rows: &Rows) -> Vec<(Range<usize>, usize)> {
-    let mut out: Vec<(Range<usize>, usize)> = Vec::new();
-    let mut inside: Option<usize> = None;
+    struct Piece {
+        span: Range<usize>,
+        area: Option<Area>,
+        /// The system its first element with a place is in, if it has any.
+        inner: Option<Option<usize>>,
+        /// The system by what is around it.
+        outer: Option<usize>,
+    }
+    let mut out: Vec<Piece> = Vec::new();
     walk(svg, |e, open| {
-        // Skip what is inside a piece already taken.
-        if inside.is_some_and(|end| e.span.start < end) || !open.iter().any(|g| has_class(g.attrs, "acorde-score")) {
-            return;
-        }
-        let whole = if e.tag == "g" { e.span.start..group_end(svg, e.span.start) } else { e.span.clone() };
-        let row_of_end = |name| {
-            let measure = attr(e.attrs, name)?.split(':').nth(2)?.parse().ok()?;
-            rows.of_measure(measure)
-        };
-        if e.tag == "g" && row_of_end("data-start-note-addr") != row_of_end("data-end-note-addr") {
-            return; // Its parts are looked at one by one.
-        }
-        let mut area: Option<Area> = None;
-        walk(&svg[whole.clone()], |inner, _| {
-            // Coordinates inside a piece are the page's own but for small sideways shifts.
-            if let Some(a) = drawn_area(inner, 0.0).or_else(|| hidden_line(inner)) {
-                area = Some(area.map_or(a, |old| old.with(&a)));
+        if out.last().is_none_or(|piece| e.span.start >= piece.span.end) {
+            if !open.iter().any(|g| g.has_class("acorde-score")) {
+                return;
             }
-        });
-        let area = area.unwrap_or(Area { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 });
-        let mut row = None;
-        walk(&svg[whole.clone()], |inner, _| {
-            if row.is_none() && names_a_place(inner) {
-                row = Some(rows.of(inner, &[], &area));
+            let row_of_end = |name| {
+                let measure = e.attr(name)?.split(':').nth(2)?.parse().ok()?;
+                rows.of_measure(measure)
+            };
+            if e.tag == "g" && row_of_end("data-start-note-addr") != row_of_end("data-end-note-addr") {
+                return; // Its parts are looked at one by one.
             }
-        });
-        out.push((whole.clone(), row.unwrap_or_else(|| rows.of(e, open, &area))));
-        inside = Some(whole.end);
+            let span = if e.tag == "g" { e.span.start..group_end(svg, e.span.start) } else { e.span.clone() };
+            out.push(Piece { span, area: None, inner: None, outer: rows.named(e, open) });
+        }
+        let Some(piece) = out.last_mut() else { return };
+        if let Some(a) = drawn_area(e, 0.0).or_else(|| hidden_line(e)) {
+            piece.area = Some(piece.area.map_or(a, |old| old.with(&a)));
+        }
+        if piece.inner.is_none() && names_a_place(e) {
+            piece.inner = Some(rows.named(e, &[]));
+        }
     });
-    out
+    let row = |piece: Piece| {
+        let area = piece.area.unwrap_or(Area { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 });
+        let row = piece.inner.unwrap_or(piece.outer).unwrap_or_else(|| rows.nearest(&area));
+        (piece.span, row)
+    };
+    out.into_iter().map(row).collect()
 }
 
 fn names_a_place(e: &Element) -> bool {
-    ["data-row", "data-measure", "data-note-addr"].iter().any(|n| attr(e.attrs, n).is_some())
+    ["data-row", "data-measure", "data-note-addr"].iter().any(|n| e.attr(n).is_some())
 }
 
 /// Barlines are no obstacle for words but still belong to a system.
 fn hidden_line(e: &Element) -> Option<Area> {
-    let n = |name| number::<f32>(e.attrs, name);
+    let n = |name| e.number::<f32>(name);
     Some(Area { left: n("x1")?, top: n("y1")?.min(n("y2")?), right: n("x2")?, bottom: n("y1")?.max(n("y2")?) })
 }
 
-/// Move systems down so far that nothing hanging below one touches what stands above the
-/// next. Returns the page and how far each system moved.
-pub(crate) fn spread(svg: &str, space: f32) -> (String, Vec<f32>) {
-    let rows = Rows::read(svg);
-    let count = rows.staves.len();
-    if count < 2 {
-        return (svg.to_string(), vec![0.0; count]);
-    }
-    let pieces = pieces(svg, &rows);
-    // What each system has below its staves and above them.
-    let mut below: Vec<Vec<Area>> = vec![Vec::new(); count];
-    let mut above: Vec<Vec<Area>> = vec![Vec::new(); count];
+/// How far the drawing of a system goes past its staves.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Reach {
+    staves: (f32, f32),
+    /// What it has below its staves and above them.
+    below: Vec<Area>,
+    above: Vec<Area>,
+}
+
+/// The reach of every system. Those that are not drawn have none.
+pub(crate) fn reaches(svg: &str, rows: &Rows, space: f32) -> Vec<Reach> {
+    reaches_of(svg, rows, &pieces(svg, rows), space)
+}
+
+fn reaches_of(svg: &str, rows: &Rows, pieces: &[(Range<usize>, usize)], space: f32) -> Vec<Reach> {
+    let new = |staves: &(f32, f32)| Reach { staves: *staves, ..Default::default() };
+    let mut out: Vec<Reach> = rows.staves.iter().map(new).collect();
     let mut next = 0;
     walk(svg, |e, _| {
         while pieces.get(next).is_some_and(|(span, _)| span.end <= e.span.start) {
@@ -258,32 +303,52 @@ pub(crate) fn spread(svg: &str, space: f32) -> (String, Vec<f32>) {
             return;
         };
         let Some(area) = drawn_area(e, space) else { return };
-        let (top, bottom) = rows.staves[*row];
-        if area.bottom > bottom {
-            below[*row].push(area);
+        let reach = &mut out[*row];
+        if area.bottom > reach.staves.1 {
+            reach.below.push(area);
         }
-        if area.top < top {
-            above[*row].push(area);
+        if area.top < reach.staves.0 {
+            reach.above.push(area);
         }
     });
-    let mut shifts = vec![0.0_f32; count];
-    for row in 1..count {
-        let floor = rows.staves[row - 1].1;
+    out
+}
+
+/// How far down each system has to go so that nothing hanging below one touches what stands
+/// above the next.
+pub(crate) fn shifts(systems: &[&Reach], space: f32) -> Vec<f32> {
+    let mut shifts = vec![0.0_f32; systems.len()];
+    for (row, pair) in systems.windows(2).enumerate() {
+        let (upper, lower) = (pair[0], pair[1]);
+        let floor = upper.staves.1;
         let mut need = 0.0_f32;
-        for a in &above[row] {
+        for a in &lower.above {
             // Something above the staff of its own system, however far, stays off the last staff.
             need = need.max(floor + space - a.top);
-            for b in &below[row - 1] {
+            for b in &upper.below {
                 if a.left < b.right + space && b.left < a.right + space {
                     need = need.max(b.bottom + 0.6 * space - a.top);
                 }
             }
         }
-        for b in &below[row - 1] {
-            need = need.max(b.bottom + space - rows.staves[row].0);
+        for b in &upper.below {
+            need = need.max(b.bottom + space - lower.staves.0);
         }
-        shifts[row] = shifts[row - 1] + need;
+        shifts[row + 1] = shifts[row] + need;
     }
+    shifts
+}
+
+/// Move the systems by their [`shifts`]. Returns the page and how far each system moved.
+pub(crate) fn spread(svg: &str, space: f32) -> (String, Vec<f32>) {
+    let rows = Rows::read(svg);
+    let count = rows.staves.len();
+    if count < 2 {
+        return (svg.to_string(), vec![0.0; count]);
+    }
+    let pieces = pieces(svg, &rows);
+    let reaches = reaches_of(svg, &rows, &pieces, space);
+    let shifts = shifts(&reaches.iter().collect::<Vec<_>>(), space);
     let total = shifts[count - 1];
     if total < 0.01 {
         return (svg.to_string(), shifts);
@@ -337,6 +402,70 @@ pub fn systems(svg: &str, staff_size: f32) -> Vec<System> {
         system.measures.sort_unstable();
     }
     out
+}
+
+/// One system of a page: its elements with the groups around them, and where they are drawn.
+pub(crate) struct Drawing {
+    pub body: String,
+    pub top: f32,
+    pub bottom: f32,
+}
+
+/// Take a page apart into its systems, without those that are not drawn. Everything drawn is in
+/// one of them.
+pub(crate) fn apart(svg: &str, staff_size: f32) -> Vec<Option<Drawing>> {
+    let rows = Rows::read(svg);
+    struct Line {
+        body: String,
+        /// Groups open at the end of `body`, by where they start on the page.
+        open: Vec<usize>,
+        top: f32,
+        bottom: f32,
+    }
+    // Clefs reach out of the staves further than their text box tells.
+    let reach = 2.5 * staff_size;
+    let new = |&(top, bottom): &(f32, f32)| Line { body: String::new(), open: Vec::new(), top: top - reach, bottom: bottom + reach };
+    let mut lines: Vec<Line> = rows.staves.iter().map(new).collect();
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    let pieces = pieces(svg, &rows);
+    let mut next = 0;
+    let mut taken = 0;
+    walk(svg, |e, open| {
+        while pieces.get(next).is_some_and(|(span, _)| span.end <= e.span.start) {
+            next += 1;
+        }
+        let piece = pieces.get(next).filter(|(span, _)| span.contains(&e.span.start));
+        let area = drawn_area(e, staff_size);
+        let row = match (piece, &area) {
+            (Some((_, row)), _) => *row,
+            (None, Some(area)) => rows.of(e, open, area),
+            _ => return,
+        };
+        let line = &mut lines[row];
+        if let Some(area) = area {
+            line.top = line.top.min(area.top - staff_size);
+            line.bottom = line.bottom.max(area.bottom + staff_size);
+        }
+        if e.span.start < taken {
+            return; // Inside something that was added whole.
+        }
+        let span = piece.map_or(&e.span, |(span, _)| span);
+        let around = || open.iter().filter(|g| g.tag == "g");
+        if !around().map(|g| g.span.start).eq(line.open.iter().copied()) {
+            line.body += &"</g>".repeat(line.open.len());
+            around().for_each(|g| line.body += &svg[g.span.clone()]);
+            line.open = around().map(|g| g.span.start).collect();
+        }
+        line.body += &svg[span.clone()];
+        taken = span.end;
+    });
+    let close = |Line { mut body, open, top, bottom }: Line| {
+        body += &"</g>".repeat(open.len());
+        (top.is_finite() && bottom.is_finite()).then_some(Drawing { body, top, bottom })
+    };
+    lines.into_iter().map(close).collect()
 }
 
 /// The page with only the systems in `keep` drawn, where they were.

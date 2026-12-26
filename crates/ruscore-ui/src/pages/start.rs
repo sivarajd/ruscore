@@ -259,11 +259,12 @@ impl StartPage {
                 &[
                     ("N", "Toggle Note Input mode"),
                     ("I", "Toggle Insert / Overwrite mode"),
-                    ("A–G", "Enter pitch (in Note Input mode)"),
+                    ("A–G", "Enter the pitch nearest to the last note"),
+                    ("MIDI keyboard", "Enter notes; keys held together make a chord"),
                     ("Shift+A–G", "Stack chord pitch onto note"),
                     ("Alt+1–8", "Stack diatonic interval above top"),
                     ("Up / Down", "Pitch ±1 semitone (head or chord)"),
-                    ("Ctrl+Up / Down", "Pitch ±1 octave"),
+                    ("Ctrl+Up / Down", "Pitch ±1 octave, or the next typed note"),
                     ("J", "Cycle enharmonic (F# <-> Gb)"),
                     ("- / = / +", "Flat / Natural / Sharp, again to clear"),
                 ],
@@ -283,7 +284,7 @@ impl StartPage {
             (
                 "Editing and clipboard",
                 &[
-                    ("Del", "Delete note/head (full bar -> rest)"),
+                    ("Del", "Delete note/head/lyric (full bar -> rest)"),
                     ("Backspace", "Delete previous note"),
                     ("Ctrl+Del / Bksp", "Force ripple-remove slot"),
                     ("Ctrl+C / X / V", "Copy / Cut / Paste (multi-note)"),
@@ -299,6 +300,7 @@ impl StartPage {
                 &[
                     ("Left / Right", "Previous / next note (+Shift extend)"),
                     ("Ctrl+Left / Right", "Previous / next bar (+Shift extend)"),
+                    ("Alt+Up / Down", "Staff above / below"),
                     ("Home / End", "Start / end of line (+Shift extend)"),
                     ("Ctrl+Home / End", "Start / end of score (+Shift extend)"),
                     ("Shift+Up / Down", "Expand notehead to whole chord"),

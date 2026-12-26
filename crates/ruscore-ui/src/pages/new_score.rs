@@ -243,7 +243,7 @@ impl NewScoreWizard {
                 if count == 0 {
                     muted(ui, "Pick a template or click an instrument on the left.");
                 }
-                for (i, (choice, (name, _))) in
+                for (i, (choice, (name, short))) in
                     self.setup.instruments.iter_mut().zip(names).enumerate()
                 {
                     let name = ui_text(&name);
@@ -251,9 +251,15 @@ impl NewScoreWizard {
                         ui.add(
                             field(egui::TextEdit::singleline(&mut choice.name))
                                 .hint_text(name.as_str())
-                                .desired_width((ui.available_width() - 108.0).max(60.0)),
+                                .desired_width((ui.available_width() - 196.0).max(60.0)),
                         )
                         .on_hover_text(format!("{} (type to rename)", ui_text(choice.preset.name)));
+                        ui.add(
+                            field(egui::TextEdit::singleline(&mut choice.short_name))
+                                .hint_text(ui_text(&short))
+                                .desired_width(64.0),
+                        )
+                        .on_hover_text("Short name, for every line but the first");
                         let mut button = |icon, enabled, tip: String| {
                             icon_button(ui, icon, 28.0, false, enabled, &tip).clicked() && enabled
                         };

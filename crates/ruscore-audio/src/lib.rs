@@ -1,17 +1,20 @@
+pub mod keyboard;
 mod builtin;
 mod mix;
+mod moving;
 mod output;
 
 pub use mix::{volume_gain, MixLevels};
 
 use builtin::BuiltInSource;
 use mix::{Frames, SharedMix, Stereo, Strip};
+use moving::{moved_volume, PartMoves};
 use output::{DefaultDevice, Output};
 
 use oxisynth::{MidiEvent, SoundFont, Synth, SynthDescriptor};
 use rodio::{Decoder, Source};
 use ruscore_core::{
-    mixer::StripMix, percussion::DRUM_CHANNEL, tab::without_doubled_tabs, to_playback_events, written_score, MetronomeConfig, NoteAddr,
+    details::{play_details, swing}, mid_changes::with_lasting_instruments, mixer::StripMix, moves::{moves, Move}, pedal::sounding_secs, percussion::DRUM_CHANNEL, tab::without_doubled_tabs, tempo::with_bar_speeds, to_playback_events, written_score, MetronomeConfig, NoteAddr,
     PlaybackEvent, PlaybackOptions, Score,
 };
 use std::cell::{Cell, RefCell};
@@ -51,10 +54,70 @@ pub struct AudioEngine {
     /// When a new device was last looked for, not to try all the time while there is none.
     looked: Cell<Option<Instant>>,
     /// The score being played or paused, to go on with on another device.
-    events: RefCell<Option<Arc<Vec<PlaybackEvent>>>>,
+    playing: RefCell<Option<Arc<Performance>>>,
     soundfont: Mutex<Option<SharedFont>>,
     state: Arc<Mutex<PlaybackState>>,
     mix: SharedMix,
+}
+
+/// The notes of a score and how long each of them sounds, which the sustain pedal makes longer
+/// than written.
+struct Performance {
+    events: Vec<PlaybackEvent>,
+    sounding_secs: Vec<f64>,
+    moves: Vec<Move>,
+}
+
+impl Performance {
+    fn new(score: &Score, cfg: &ScorePlaybackConfig) -> Self {
+        let (score, options) = (played_score(score), playback_options(score, cfg.tempo_multiplier, cfg.metronome));
+        let mut events = to_playback_events(&score, &options);
+        play_details(&score, &mut events);
+        let sounding_secs = sounding_secs(&score, &options, &events);
+        let moves = moves(&score, &options);
+        Self { events, sounding_secs, moves }
+    }
+
+    /// Seconds to the end of the last note as written.
+    fn secs(&self) -> f64 {
+        self.events.iter().map(|e| e.time_secs + e.duration_secs).fold(0.0, f64::max)
+    }
+
+    /// The volume changes and pitch bends from `origin` seconds on, with the last ones before it.
+    fn moves_from(&self, origin: f64) -> Vec<Move> {
+        self.moves.iter().map(|m| Move { secs: (m.secs - origin).max(0.0), ..*m }).collect()
+    }
+
+    /// What there is to hear from `origin` seconds on. Notes that only the pedal still held then
+    /// are left out, as they would all be struck again.
+    fn from(&self, origin: f64) -> Vec<PlaybackEvent> {
+        let still_to_come = self.events.iter().zip(&self.sounding_secs).filter(|(e, _)| e.time_secs + e.duration_secs > origin);
+        still_to_come
+            .map(|(event, secs)| {
+                let mut event = event.clone();
+                let end = event.time_secs + secs;
+                event.time_secs = (event.time_secs - origin).max(0.0);
+                event.duration_secs = end - origin - event.time_secs;
+                event
+            })
+            .collect()
+    }
+}
+
+fn played_score(score: &Score) -> Score {
+    let score = written_score(score);
+    let score = with_lasting_instruments(&score);
+    with_bar_speeds(&without_doubled_tabs(&score)).into_owned()
+}
+
+fn playback_options(score: &Score, tempo_multiplier: f64, metronome: bool) -> PlaybackOptions {
+    let mut options = PlaybackOptions::default();
+    options.tempo_multiplier = tempo_multiplier.clamp(0.25, 4.0);
+    options.metronome = metronome.then(MetronomeConfig::default);
+    if let Some((ratio, unit)) = swing(score) {
+        (options.swing, options.swing_unit) = (Some(ratio), unit);
+    }
+    options
 }
 
 struct PlaybackState {
@@ -97,7 +160,7 @@ impl AudioEngine {
             output: RefCell::new(output),
             default_device,
             looked: Cell::new(None),
-            events: RefCell::new(None),
+            playing: RefCell::new(None),
             soundfont: Mutex::new(None),
             state: Arc::new(Mutex::new(PlaybackState {
                 playing: false,
@@ -129,8 +192,8 @@ impl AudioEngine {
         if nothing_to_play {
             return;
         }
-        let events = self.events.borrow().clone();
-        let resumed = events.is_some_and(|events| self.start_events(&events, secs).is_ok());
+        let playing = self.playing.borrow().clone();
+        let resumed = playing.is_some_and(|playing| self.start(&playing, secs).is_ok());
         if !resumed {
             self.stop();
         } else if !was_playing {
@@ -193,38 +256,18 @@ impl AudioEngine {
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         self.stop();
         self.follow_device();
-        let events = Arc::new(Self::compute_events(score, cfg.tempo_multiplier, cfg.metronome));
-        self.start_events(&events, cfg.start_secs)?;
-        *self.events.borrow_mut() = Some(events);
+        let performance = Arc::new(Performance::new(score, &cfg));
+        self.start(&performance, cfg.start_secs)?;
+        *self.playing.borrow_mut() = Some(performance);
         Ok(())
     }
 
-    /// Play `events` from `start_secs` on, instead of what was playing.
-    fn start_events(&self, events: &[PlaybackEvent], start_secs: f64) -> Result<(), rodio::PlayError> {
-        let total_score_secs = events
-            .iter()
-            .map(|e| e.time_secs + e.duration_secs)
-            .fold(0.0_f64, f64::max);
-
+    /// Play from `start_secs` on, instead of what was playing.
+    fn start(&self, performance: &Performance, start_secs: f64) -> Result<(), rodio::PlayError> {
+        let total_score_secs = performance.secs();
         let origin = start_secs.max(0.0).min(total_score_secs);
-        let shifted: Vec<PlaybackEvent> = events
-            .iter()
-            .cloned()
-            .filter_map(|mut e| {
-                let end = e.time_secs + e.duration_secs;
-                if end <= origin {
-                    return None;
-                }
-                if e.time_secs < origin {
-                    let cut = origin - e.time_secs;
-                    e.time_secs = 0.0;
-                    e.duration_secs = (e.duration_secs - cut).max(0.0);
-                } else {
-                    e.time_secs -= origin;
-                }
-                Some(e)
-            })
-            .collect();
+        let shifted = performance.from(origin);
+        let moves = performance.moves_from(origin);
 
         let sf_opt = self.soundfont.lock().unwrap().clone();
         let mut output = self.output.borrow_mut();
@@ -232,12 +275,12 @@ impl AudioEngine {
         sink.set_volume(self.volume());
         let mix = self.mix.clone();
         let remaining_secs = if let Some(sf) = sf_opt {
-            let source = Stereo::new(SoundFontSource::new(sf, shifted, mix));
+            let source = Stereo::new(SoundFontSource::new(sf, shifted, moves, mix));
             let secs = source.total_duration().map_or(0.0, |d| d.as_secs_f64());
             sink.append(source);
             secs
         } else {
-            let source = Stereo::new(BuiltInSource::new(&shifted, mix));
+            let source = Stereo::new(BuiltInSource::new(&shifted, moves, mix));
             let secs = source.total_duration().map_or(0.0, |d| d.as_secs_f64());
             sink.append(source);
             secs
@@ -254,7 +297,7 @@ impl AudioEngine {
 
     pub fn stop(&self) {
         self.output.borrow().sink.stop();
-        *self.events.borrow_mut() = None;
+        *self.playing.borrow_mut() = None;
         let mut state = self.state.lock().unwrap();
         state.playing = false;
         state.start_time = None;
@@ -371,9 +414,9 @@ impl AudioEngine {
         let Ok(sink) = output.renew_preview() else { return };
         sink.set_volume(self.volume());
         if let Some(sf) = sf_opt {
-            sink.append(Stereo::new(SoundFontSource::new(sf, events, mix)));
+            sink.append(Stereo::new(SoundFontSource::new(sf, events, Vec::new(), mix)));
         } else {
-            sink.append(Stereo::new(BuiltInSource::new(&events, mix)));
+            sink.append(Stereo::new(BuiltInSource::new(&events, Vec::new(), mix)));
         }
     }
 
@@ -409,7 +452,7 @@ impl AudioEngine {
 
     /// Compute playback events from a score with default options.
     pub fn compute_playback_events(score: &Score) -> Vec<PlaybackEvent> {
-        to_playback_events(&without_doubled_tabs(&written_score(score)), &Default::default())
+        to_playback_events(&played_score(score), &playback_options(score, 1.0, false))
     }
 
     /// Compute playback events with tempo multiplier and optional metronome clicks.
@@ -418,12 +461,7 @@ impl AudioEngine {
         tempo_multiplier: f64,
         metronome: bool,
     ) -> Vec<PlaybackEvent> {
-        let mut options = PlaybackOptions::default();
-        options.tempo_multiplier = tempo_multiplier.clamp(0.25, 4.0);
-        if metronome {
-            options.metronome = Some(MetronomeConfig::default());
-        }
-        to_playback_events(&without_doubled_tabs(&written_score(score)), &options)
+        to_playback_events(&played_score(score), &playback_options(score, tempo_multiplier, metronome))
     }
 
     /// Return the start time (in seconds) of `addr` in `events`, if present.
@@ -513,6 +551,8 @@ struct ChannelStrip {
     strip: Strip,
     /// What the synthesizer was last told; `None` before the first block.
     sent: Option<StripMix>,
+    /// Expression and pitch bend it was last told.
+    moved: (u8, f32),
 }
 
 impl ChannelStrip {
@@ -522,7 +562,25 @@ impl ChannelStrip {
     const STEP: u8 = 16;
 
     fn new(channel: u8, strip: Strip) -> Self {
-        Self { channel, strip, sent: None }
+        Self { channel, strip, sent: None, moved: (127, 0.0) }
+    }
+
+    /// Take on the expression and pitch bend of a part.
+    fn play_like(&mut self, synth: &mut Synth, now: &Move) {
+        let wanted = (now.expression, now.cents);
+        if wanted == self.moved {
+            return;
+        }
+        // The whole way of a bend, in semitones.
+        let range = (now.cents.abs() / 100.0).ceil().clamp(2.0, 24.0);
+        let value = (8192.0 + now.cents / (range * 100.0) * 8192.0).round().clamp(0.0, 16383.0) as u16;
+        let channel = self.channel;
+        // Select the range, set it, and let go of it.
+        for (ctrl, value) in [(101, 0), (100, 0), (6, range as u8), (101, 127), (100, 127), (11, now.expression)] {
+            let _ = synth.send_event(MidiEvent::ControlChange { channel, ctrl, value });
+        }
+        let _ = synth.send_event(MidiEvent::PitchBend { channel, value });
+        self.moved = wanted;
     }
 
     fn follow(&mut self, synth: &mut Synth, target: StripMix) {
@@ -600,6 +658,7 @@ struct SoundFontSource {
     synth: Synth,
     font: SharedFont,
     mix: SharedMix,
+    moves: PartMoves,
     strips: Vec<ChannelStrip>,
     events: Vec<SfMidiEvent>,
     next_event: usize,
@@ -616,7 +675,7 @@ impl SoundFontSource {
     /// Brings a typical General MIDI font to about the loudness of the built-in synthesizer.
     const GAIN: f32 = 1.0;
 
-    fn new(font: SharedFont, playback_events: Vec<PlaybackEvent>, mix: SharedMix) -> Self {
+    fn new(font: SharedFont, playback_events: Vec<PlaybackEvent>, moves: Vec<Move>, mix: SharedMix) -> Self {
         let sr = SAMPLE_RATE as f64;
         let mut events = Vec::with_capacity(playback_events.len() * 2);
         let mut max_end = 0u64;
@@ -674,6 +733,7 @@ impl SoundFontSource {
             synth,
             font,
             mix,
+            moves: PartMoves::new(moves),
             strips: channels.strips(),
             events,
             next_event: 0,
@@ -688,10 +748,17 @@ impl SoundFontSource {
 
     fn render_next_block(&mut self) {
         let now = self.current_sample;
+        self.moves.go_to(now);
         {
             let mix = self.mix.lock().unwrap();
             for strip in &mut self.strips {
-                strip.follow(&mut self.synth, mix.strip(strip.strip));
+                let mut target = mix.strip(strip.strip);
+                if let Strip::Part(part) = strip.strip {
+                    let now = self.moves.of(part);
+                    target.volume = moved_volume(target.volume, &now);
+                    strip.play_like(&mut self.synth, &now);
+                }
+                strip.follow(&mut self.synth, target);
             }
         }
         while let Some(ev) = self.events.get(self.next_event) {
@@ -754,6 +821,22 @@ mod tests {
         Staff, Step,
     };
 
+    #[test]
+    fn a_ritardando_is_played_and_undone_by_a_repeat() {
+        let mut score = Score::new("T", 120, 4, 4, 0, 3);
+        for bar in &mut score.parts[0].staves[0].measures {
+            bar.voices[0] = (0..4).map(|_| Note::new(Pitch::new(Step::C, 4), Duration::Quarter)).collect();
+        }
+        score.parts[0].staves[0].measures[1].barline_right = ruscore_core::Barline::RepeatEnd;
+        let mut app = ruscore_core::AppScore::new_with_score(score);
+        app.toggle_gradual((1, 0.0), 4.0, "ritardando").unwrap();
+        let events = to_playback_events(&played_score(app.score()), &PlaybackOptions::default());
+        let gap = |i: usize| events[i + 1].time_secs - events[i].time_secs;
+        assert!((gap(0) - 0.5).abs() < 1e-6 && gap(4) < gap(5) && gap(5) < gap(6));
+        assert!((gap(8) - 0.5).abs() < 1e-6, "the repeat starts at {}", gap(8));
+        assert!((gap(16) - 0.5 / 0.75).abs() < 1e-3, "the end is at {}", gap(16));
+    }
+
     /// Every frame of `source`, left and right apart.
     fn sides(mut source: impl Frames) -> (Vec<f32>, Vec<f32>) {
         std::iter::from_fn(|| source.next_frame()).unzip()
@@ -786,8 +869,8 @@ mod tests {
     /// Both synthesizers playing `events`.
     fn both(events: &[PlaybackEvent], mix: &SharedMix) -> [(Vec<f32>, Vec<f32>); 2] {
         [
-            sides(BuiltInSource::new(events, mix.clone())),
-            sides(SoundFontSource::new(muffled_font(), events.to_vec(), mix.clone())),
+            sides(BuiltInSource::new(events, Vec::new(), mix.clone())),
+            sides(SoundFontSource::new(muffled_font(), events.to_vec(), Vec::new(), mix.clone())),
         ]
     }
 
@@ -827,8 +910,8 @@ mod tests {
     fn levels_change_while_playing() {
         let levels = mix(&[(100, 64)]);
         let sources: [Box<dyn Frames>; 2] = [
-            Box::new(BuiltInSource::new(&[event(0, 0, 0)], levels.clone())),
-            Box::new(SoundFontSource::new(muffled_font(), vec![event(0, 0, 0)], levels.clone())),
+            Box::new(BuiltInSource::new(&[event(0, 0, 0)], Vec::new(), levels.clone())),
+            Box::new(SoundFontSource::new(muffled_font(), vec![event(0, 0, 0)], Vec::new(), levels.clone())),
         ];
         for mut source in sources {
             levels.lock().unwrap().parts[0].volume = 100;
@@ -852,16 +935,16 @@ mod tests {
         click.is_metronome = true;
         click.pitch_midi = 76;
         let levels = mix(&[(0, 64)]);
-        let loud = peak(&left(BuiltInSource::new(&[click.clone()], levels.clone())));
+        let loud = peak(&left(BuiltInSource::new(&[click.clone()], Vec::new(), levels.clone())));
         assert!(loud > 0.05, "an instrument's level leaves it alone");
         levels.lock().unwrap().metronome = 50;
-        let soft = peak(&left(BuiltInSource::new(&[click], levels)));
+        let soft = peak(&left(BuiltInSource::new(&[click], Vec::new(), levels)));
         assert!((soft / loud - 0.25).abs() < 0.01);
     }
 
     #[test]
     fn stereo_reports_its_length_in_samples() {
-        let mut source = Stereo::new(BuiltInSource::new(&[event(0, 0, 0)], SharedMix::default()));
+        let mut source = Stereo::new(BuiltInSource::new(&[event(0, 0, 0)], Vec::new(), SharedMix::default()));
         let total = source.current_frame_len().unwrap();
         assert_eq!(total, 2 * source.frames_total());
         source.next();
@@ -874,7 +957,7 @@ mod tests {
         let font = test_font(true);
         let events = [event(0, DRUM_CHANNEL, 0), event(1, DRUM_CHANNEL, 0)];
         let heard = |events: &[PlaybackEvent], levels: &SharedMix| {
-            peak(&left(SoundFontSource::new(font.clone(), events.to_vec(), levels.clone())))
+            peak(&left(SoundFontSource::new(font.clone(), events.to_vec(), Vec::new(), levels.clone())))
         };
         let one = heard(&events[..1], &SharedMix::default());
         assert!(one > 0.02, "a kit away from the drum channel finds the drums");
@@ -934,7 +1017,7 @@ mod tests {
     #[test]
     fn instruments_and_drums_sound_different() {
         let sounds = [(0, 0), (0, 40), (0, 73), (0, 56), (DRUM_CHANNEL, 0)].map(|(channel, program)| {
-            left(BuiltInSource::new(&[event(0, channel, program)], SharedMix::default()))
+            left(BuiltInSource::new(&[event(0, channel, program)], Vec::new(), SharedMix::default()))
         });
         for (i, a) in sounds.iter().enumerate() {
             assert!((0.02..0.6).contains(&peak(a)), "sound {i} peaks at {}", peak(a));
@@ -949,7 +1032,7 @@ mod tests {
     fn notes_sound_for_their_written_time() {
         let mut second = event(0, 0, 73);
         second.time_secs = 1.0;
-        let sound = left(BuiltInSource::new(&[event(0, 0, 73), second], SharedMix::default()));
+        let sound = left(BuiltInSource::new(&[event(0, 0, 73), second], Vec::new(), SharedMix::default()));
         let at = |secs: f64| {
             let from = (secs * f64::from(SAMPLE_RATE)) as usize;
             peak(&sound[from..from + 2000])
@@ -963,7 +1046,7 @@ mod tests {
     fn built_in_sounds_produce_samples() {
         let score = score_with_notes();
         let events = to_playback_events(&score, &PlaybackOptions::default());
-        let source = Stereo::new(BuiltInSource::new(&events, SharedMix::default()));
+        let source = Stereo::new(BuiltInSource::new(&events, Vec::new(), SharedMix::default()));
         let samples: Vec<f32> = source.take(1000).collect();
         assert_eq!(samples.len(), 1000);
         assert!(samples.iter().any(|s| *s != 0.0));
@@ -973,7 +1056,7 @@ mod tests {
     fn built_in_sounds_have_a_duration() {
         let score = score_with_notes();
         let events = to_playback_events(&score, &PlaybackOptions::default());
-        let source = Stereo::new(BuiltInSource::new(&events, SharedMix::default()));
+        let source = Stereo::new(BuiltInSource::new(&events, Vec::new(), SharedMix::default()));
         let duration = source.total_duration().unwrap();
         assert!(duration.as_secs_f64() > 0.0);
     }
@@ -1075,6 +1158,36 @@ mod tests {
     }
 
     #[test]
+    fn the_pedal_makes_notes_ring_on() {
+        let mut score = score_with_notes();
+        let voice = &mut score.parts[0].staves[0].measures[0].voices[0];
+        (voice[0].pedal_start, voice[1].pedal_end) = (true, true);
+        let performance = Performance::new(&score, &ScorePlaybackConfig::default());
+        let second = |secs: f64| performance.from(secs).iter().map(|e| (e.time_secs, e.duration_secs)).collect::<Vec<_>>();
+        let close = |a: &[(f64, f64)], b: &[(f64, f64)]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a.0 - b.0).abs() < 1e-3 && (a.1 - b.1).abs() < 1e-3)
+        };
+        assert!(close(&second(0.0), &[(0.0, 1.0), (0.5, 0.5)]), "{:?}", second(0.0));
+        assert!(close(&second(0.25), &[(0.0, 0.75), (0.25, 0.5)]), "{:?}", second(0.25));
+        assert!(close(&second(0.75), &[(0.0, 0.25)]), "not struck again: {:?}", second(0.75));
+        assert!((performance.secs() - 1.0).abs() < 1e-3);
+
+        // It can be heard with both kinds of sound, while the second note is not there to help.
+        let sound = |ring: bool| {
+            let mut event = event(0, 0, 0);
+            event.duration_secs = if ring { 1.0 } else { 0.3 };
+            [
+                left(BuiltInSource::new(&[event.clone()], Vec::new(), SharedMix::default())),
+                left(SoundFontSource::new(muffled_font(), vec![event], Vec::new(), SharedMix::default())),
+            ]
+        };
+        for (held, short) in sound(true).iter().zip(&sound(false)) {
+            let at = |s: &[f32]| peak(s.get(35_000..38_000).unwrap_or_default());
+            assert!(at(held) > at(short) * 3.0, "{} and {}", at(held), at(short));
+        }
+    }
+
+    #[test]
     fn metronome_events_and_active_addrs_work() {
         let score = score_with_notes();
         let events = AudioEngine::compute_events(&score, 1.0, true);
@@ -1091,7 +1204,7 @@ mod tests {
     fn harmonic_synthesis_stays_bounded_and_seek_updates_position() {
         let score = score_with_notes();
         let events = to_playback_events(&score, &PlaybackOptions::default());
-        let source = Stereo::new(BuiltInSource::new(&events, SharedMix::default()));
+        let source = Stereo::new(BuiltInSource::new(&events, Vec::new(), SharedMix::default()));
         let samples: Vec<f32> = source.take(1024).collect();
         assert!(samples.iter().all(|s| (-1.0..=1.0).contains(s)));
         assert!(samples.iter().any(|s| s.abs() > 0.01));
@@ -1196,7 +1309,7 @@ mod tests {
         ev.velocity = 90;
         ev.channel = channel;
         ev.program = program;
-        peak(&left(SoundFontSource::new(font.clone(), vec![ev], SharedMix::default())))
+        peak(&left(SoundFontSource::new(font.clone(), vec![ev], Vec::new(), SharedMix::default())))
     }
 
     #[test]
@@ -1221,7 +1334,7 @@ mod tests {
             ev.duration_secs = 0.2;
             ev.pitch_midi = 60;
             ev.velocity = 90;
-            Stereo::new(SoundFontSource::new(font.clone(), vec![ev], SharedMix::default()))
+            Stereo::new(SoundFontSource::new(font.clone(), vec![ev], Vec::new(), SharedMix::default()))
         };
         let (a, b): (Vec<f32>, Vec<f32>) = source().zip(source()).unzip();
         assert!(a.iter().any(|s| s.abs() > 0.02) && a == b);

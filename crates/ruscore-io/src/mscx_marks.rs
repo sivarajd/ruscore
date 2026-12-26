@@ -1,14 +1,11 @@
 //! Marks in MuseScore files that the engine's reader and writer leave out: brackets joining
-//! staves, the note a tempo is counted in, and a few articulations.
+//! staves and a few articulations.
 //!
 //! They are stored the way MuseScore itself stores them. Articulations are matched by counting
 //! chords, so nothing is touched when the text and the score disagree on how many there are.
 
 use roxmltree::{Document, Node};
-use ruscore_core::{
-    Articulation, Duration, Measure, Note, PartGroup, PartGroupSymbol, Score, StaffGroup,
-    WrittenTempo,
-};
+use ruscore_core::{Articulation, Note, PartGroup, PartGroupSymbol, Score, StaffGroup};
 
 /// MuseScore's symbol for an articulation the engine does not write.
 fn symbol(articulation: &Articulation) -> Option<&'static str> {
@@ -43,105 +40,13 @@ fn bracket_type(symbol: &PartGroupSymbol) -> Option<i8> {
     }
 }
 
-/// Notes in tempo marks: MuseScore's symbol, the same as a character of its text font.
-const TEMPO_NOTES: [(&str, char, Duration); 5] = [
-    ("metNoteWhole", '\u{ECA2}', Duration::Whole),
-    ("metNoteHalfUp", '\u{ECA3}', Duration::Half),
-    ("metNoteQuarterUp", '\u{ECA5}', Duration::Quarter),
-    ("metNote8thUp", '\u{ECA7}', Duration::Eighth),
-    ("metNote16thUp", '\u{ECA9}', Duration::Sixteenth),
-];
-
-fn tempo_text(tempo: &WrittenTempo) -> Option<String> {
-    let (note, ..) = TEMPO_NOTES.iter().find(|(.., unit)| *unit == tempo.unit)?;
-    let dots = "<sym>metAugmentationDot</sym>".repeat(usize::from(tempo.dots));
-    Some(format!("<text><sym>{note}</sym>{dots} = {}</text>", tempo.per_minute))
-}
-
-/// A tempo in the words of a MuseScore tempo mark, such as "Lively (half note = 60)".
-fn tempo_of_text(node: Node) -> Option<WrittenTempo> {
-    let words: String = node.descendants().filter(|n| n.is_text()).filter_map(|n| n.text()).collect();
-    let (left, right) = words.split_once('=')?;
-    let number = right.trim_start();
-    let digits = number.find(|c: char| !c.is_ascii_digit()).unwrap_or(number.len());
-    let per_minute = number[..digits].parse().ok().filter(|n| *n > 0)?;
-    let (.., unit) = TEMPO_NOTES.iter().find(|(name, sign, _)| left.contains(name) || left.contains(*sign))?;
-    let dots = left.matches("metAugmentationDot").count() + left.matches('\u{ECB7}').count();
-    Some(WrittenTempo { unit: unit.clone(), dots: dots.min(3) as u8, per_minute })
-}
-
-fn bars(score: &Score) -> impl Iterator<Item = (usize, usize, &Measure)> {
-    let staves = score.parts.iter().flat_map(|p| &p.staves).enumerate();
-    staves.flat_map(|(s, staff)| staff.measures.iter().enumerate().map(move |(b, m)| (s, b, m)))
-}
-
-/// Name the counted note in every tempo the engine wrote as a bare number.
-fn write_tempos(text: &mut String, score: &Score) {
-    const TEMPO: &str = "<Tempo>";
-    // The engine writes one for each bar with a tempo, and always one to open the score.
-    let written = || bars(score).filter(|(s, b, m)| m.tempo.is_some() || (*s, *b) == (0, 0));
-    if text.matches(TEMPO).count() != written().count() {
-        return;
-    }
-    let mut pieces = text.split(TEMPO);
-    let mut out = pieces.next().unwrap_or_default().to_string();
-    for ((.., bar), piece) in written().zip(pieces) {
-        out += TEMPO;
-        let mark = bar.metronome_mark.as_ref().and_then(WrittenTempo::of);
-        match mark.as_ref().and_then(tempo_text) {
-            Some(words) => {
-                let (body, rest) = piece.split_at(piece.find("</Tempo>").unwrap_or(piece.len()));
-                out += &body.replace("<visible>0</visible>", "");
-                out += &words;
-                out += rest;
-            }
-            None => out += piece,
-        }
-    }
-    *text = out;
-}
-
-fn restore_tempos(score: &mut Score, root: Node) {
-    let staves = score.parts.iter_mut().flat_map(|p| &mut p.staves);
-    let nodes = root.children().filter(|c| c.has_tag_name("Staff"));
-    let mut opening = None;
-    for (index, (staff, node)) in staves.zip(nodes).enumerate() {
-        let measures: Vec<Node> = node.children().filter(|c| c.has_tag_name("Measure")).collect();
-        if measures.len() != staff.measures.len() {
-            continue;
-        }
-        for (b, (bar, node)) in staff.measures.iter_mut().zip(measures).enumerate() {
-            let words = node.descendants().find(|n| n.has_tag_name("Tempo"));
-            let Some(tempo) = words.and_then(|n| tempo_of_text(child(n, "text")?)) else {
-                continue;
-            };
-            bar.metronome_mark = Some(tempo.mark());
-            if (index, b) == (0, 0) {
-                opening = bar.tempo.take();
-            }
-        }
-    }
-    if let Some(bpm) = opening {
-        score.settings.tempo_bpm = bpm;
-    }
-}
-
-fn chords(score: &Score) -> impl Iterator<Item = &Note> {
+pub fn chords(score: &Score) -> impl Iterator<Item = &Note> {
     let measures = score.parts.iter().flat_map(|p| &p.staves).flat_map(|s| &s.measures);
     measures.flat_map(|m| &m.voices).flatten().filter(|n| !n.is_rest)
 }
 
-/// Whether `score` has marks only this module can write.
-pub fn needed(score: &Score) -> bool {
-    !score.part_groups.is_empty()
-        || score.parts.iter().any(|p| !p.staff_groups.is_empty())
-        || bars(score).any(|(.., m)| m.metronome_mark.is_some())
-        || chords(score).any(|n| n.articulations.iter().any(|a| symbol(a).is_some()))
-}
-
 /// Add the marks of `score` to the MuseScore text written from it.
 pub fn write(text: &mut String, score: &Score) {
-    write_tempos(text, score);
     const CHORD: &str = "<Chord>";
     if text.matches(CHORD).count() == chords(score).count() {
         let mut out = String::with_capacity(text.len());
@@ -207,8 +112,7 @@ fn child<'a, 'i>(node: Node<'a, 'i>, name: &str) -> Option<Node<'a, 'i>> {
 pub fn restore(score: &mut Score, text: &str) {
     let marked = ["HandTapping", "wiggleVibrato", "ornamentTremblement"];
     let articulated = marked.iter().any(|m| text.contains(m));
-    let counted = text.contains("<Tempo>");
-    if !articulated && !counted && !text.contains("<bracket") {
+    if !articulated && !text.contains("<bracket") {
         return;
     }
     let Ok(document) = Document::parse(text) else {
@@ -238,9 +142,6 @@ pub fn restore(score: &mut Score, text: &str) {
                 }
             }
         }
-    }
-    if counted {
-        restore_tempos(score, root);
     }
     restore_brackets(score, root);
 }

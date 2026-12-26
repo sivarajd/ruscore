@@ -3,15 +3,23 @@ pub use acorde_core::*;
 mod change_instrument;
 mod commands;
 pub mod brackets;
+pub mod details;
 pub mod editing;
 pub mod instruments;
+pub mod lyrics;
 pub mod marks;
+pub mod mid_changes;
 pub mod mixer;
+pub mod moves;
 pub mod passage;
+pub mod paper;
+pub mod pedal;
 pub mod percussion;
+pub mod player_parts;
 pub mod setup;
 pub mod signatures;
 pub mod tab;
+pub mod tempo;
 pub mod written;
 use commands::*;
 pub use change_instrument::change_refused;
@@ -23,7 +31,7 @@ pub use signatures::{
     SignatureAddr, SignatureKind, WrittenTempo,
 };
 pub use written::{
-    engraved_score, entry_alter, normalize_loaded_score, page_title, written_key_fifths,
+    engraved_score, entry_alter, normalize_loaded_score, page_title, spell_in_key, written_key_fifths,
     written_score,
 };
 
@@ -71,6 +79,13 @@ impl AppScore {
     /// In a score with tablature, the step also updates the other staff of a linked pair and
     /// the frets of changed notes.
     pub fn apply(&mut self, command: Command) -> Result<ChangeHint, acorde_core::Error> {
+        let hint = self.apply_linked(command)?;
+        // Undo keeps the score from before the step, so this belongs to it.
+        tempo::retime(&mut self.engine.score);
+        Ok(hint)
+    }
+
+    fn apply_linked(&mut self, command: Command) -> Result<ChangeHint, acorde_core::Error> {
         let before = &self.engine.score;
         if !tab::has_tab(before) {
             return self.engine.apply(command);
@@ -2019,7 +2034,7 @@ impl AppScore {
                 ));
             }
             for note in &mut notes {
-                note.id = Note::rest(note.duration.clone()).id;
+                details::renew_id(note);
             }
             commands.push(editing::build_paste_voice_cmd(part, staff, measure, voice, notes)?);
         }
@@ -2101,7 +2116,7 @@ pub fn deserialize_clipboard_notes(text: &str) -> Option<Vec<Note>> {
     let mut notes: Vec<Note> = serde_json::from_str(body).ok()?;
     for n in &mut notes {
         // Assign a fresh unique ID so pasting never collides with the source note.
-        n.id = Note::rest(n.duration.clone()).id;
+        details::renew_id(n);
     }
     Some(notes)
 }

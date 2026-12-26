@@ -3,12 +3,12 @@ use crate::icons::{icon_button, icon_text_button, Icon};
 use crate::{Backend, Theme};
 use super::palette_catalog::{Action, Art, Item, Section, Target, SECTIONS};
 use super::sidebar::{fit_glyph, grid_cell, key_letter, section, stacked_numerals, TIME_SIZE};
-use ruscore_core::{tempo_in_force, Duration, Step};
+use ruscore_core::tempo::tempo_words_at;
+use ruscore_core::{tempo_in_force, Duration};
 
 /// Actions triggered from the MuseScore-style Note Input toolbar.
 #[derive(Default)]
 pub struct NoteInputToolbarActions {
-    pub add_note: bool,
     pub toggle_tie: bool,
     pub beam_join: bool,
     pub beam_break: bool,
@@ -44,8 +44,8 @@ pub struct Palette {
     pub note_input_active: bool,
     pub insert_mode: bool,
     pub active_voice: usize,
-    step: Step,
-    octave: i8,
+    /// How many octaves higher than usual the next typed note goes.
+    octave_shift: i8,
     /// -1 flat, 0 natural, 1 sharp. Without one, notes follow the key signature.
     accidental: Option<i8>,
     duration: Duration,
@@ -63,8 +63,7 @@ impl Default for Palette {
             note_input_active: false,
             insert_mode: false,
             active_voice: 0,
-            step: Step::C,
-            octave: 4,
+            octave_shift: 0,
             accidental: None,
             duration: Duration::Quarter,
             dot_count: 0,
@@ -259,40 +258,6 @@ impl Palette {
 
             ui.separator();
 
-            egui::ComboBox::from_id_salt("note_input_step")
-                .width(42.0)
-                .selected_text(format!("{}", self.step.to_char()))
-                .show_ui(ui, |ui| {
-                    for s in [
-                        Step::C,
-                        Step::D,
-                        Step::E,
-                        Step::F,
-                        Step::G,
-                        Step::A,
-                        Step::B,
-                    ] {
-                        ui.selectable_value(&mut self.step, s.clone(), format!("{}", s.to_char()));
-                    }
-                });
-
-            ui.add(
-                egui::DragValue::new(&mut self.octave)
-                    .range(0..=8)
-                    .prefix("Oct "),
-            )
-            .on_hover_text("Octave (Ctrl+Up / Ctrl+Down)");
-
-            if ui
-                .button("+ Note")
-                .on_hover_text("Insert note with current settings (or press A-G in Note Input mode)")
-                .clicked()
-            {
-                actions.add_note = true;
-            }
-
-            ui.separator();
-
             // Voice selector (V1–V4)
             // The selected one opens a menu of what can be done with that voice.
             for v in 0..4 {
@@ -439,24 +404,13 @@ impl Palette {
         });
     }
 
-    /// Legacy compact UI wrapper.
-    pub fn ui(&mut self, ui: &mut egui::Ui) -> bool {
-        self.note_input_bar(ui, false, PanelToggles::default()).add_note
-    }
-
-    pub fn params(&self) -> (Step, i8, Option<i8>, Duration, u8, bool) {
+    pub fn params(&self) -> (Option<i8>, Duration, u8, bool) {
         (
-            self.step.clone(),
-            self.octave,
             self.accidental,
             self.duration.clone(),
             self.dot_count,
             self.is_rest,
         )
-    }
-
-    pub fn set_step(&mut self, step: Step) {
-        self.step = step;
     }
 
     pub fn set_duration(&mut self, duration: Duration) {
@@ -476,8 +430,15 @@ impl Palette {
         self.is_rest = !self.is_rest;
     }
 
-    pub fn shift_octave(&mut self, delta: i8) {
-        self.octave = (self.octave + delta).clamp(0, 8);
+    /// Move the next typed note by octaves. Returns how far it is moved in all.
+    pub fn shift_octave(&mut self, delta: i8) -> i8 {
+        self.octave_shift = (self.octave_shift + delta).clamp(-4, 4);
+        self.octave_shift
+    }
+
+    /// How far to move the note typed now. It counts once.
+    pub fn take_octave_shift(&mut self) -> i8 {
+        std::mem::take(&mut self.octave_shift)
     }
 }
 
@@ -574,7 +535,31 @@ fn tempo_field(ui: &mut egui::Ui, backend: &mut Backend, bar: usize) {
     if new != now {
         backend.set_tempo(bar, new);
     }
+    tempo_words_field(ui, backend, bar);
     ui.add_space(4.0);
+}
+
+/// The words of the tempo mark, taken over when the field is left.
+fn tempo_words_field(ui: &mut egui::Ui, backend: &mut Backend, bar: usize) {
+    let now = tempo_words_at(backend.score(), bar).to_string();
+    let typing = ui.scope_id().with("tempo words");
+    // What is typed, and for which bar.
+    let draft: Option<(usize, String)> = ui.data(|d| d.get_temp(typing));
+    let (at, mut words) = draft.unwrap_or((bar, now));
+    let field = egui::TextEdit::singleline(&mut words).hint_text("Words, such as Allegro").desired_width(f32::INFINITY);
+    let response = ui.add(field).on_hover_text("Words in front of the tempo");
+    if response.has_focus() {
+        ui.data_mut(|d| d.insert_temp(typing, (at, words)));
+    } else if response.lost_focus() {
+        ui.data_mut(|d| d.remove::<(usize, String)>(typing));
+        let given_up = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        if !given_up && words.trim() != tempo_words_at(backend.score(), at) {
+            let what = format!("Tempo words changed in bar {}", at + 1);
+            backend.edit(&what, |app| app.set_tempo_words(at, &words));
+        }
+    } else {
+        ui.data_mut(|d| d.remove::<(usize, String)>(typing));
+    }
 }
 
 fn label_font() -> egui::FontId {

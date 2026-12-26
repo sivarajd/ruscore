@@ -198,7 +198,7 @@ impl EditorPage {
     fn type_duration(&mut self, backend: &mut Backend, addr: NoteAddr, digit: u8) {
         let duration = match digit {
             0 => {
-                let (_, _, _, duration, dots, _) = self.palette.params();
+                let (_, duration, dots, _) = self.palette.params();
                 self.insert_note_and_advance(backend, addr, None, duration, dots, true);
                 return;
             }
@@ -258,7 +258,7 @@ impl EditorPage {
         let ok = if is_note || !self.palette.note_input_active {
             backend.set_fret(addr, string, fret)
         } else {
-            let (_, _, _, duration, dots, _) = self.palette.params();
+            let (_, duration, dots, _) = self.palette.params();
             let mut note = Note::rest(duration);
             note.dot_count = dots;
             backend.enter_fret(addr, note, string, fret)
@@ -481,7 +481,7 @@ mod tests {
     fn digits_still_set_durations_on_notation() {
         let (mut editor, mut backend) = start(TabLayout::Both, 0);
         press(&mut editor, &mut backend, 0.0, Key::Num4, false);
-        assert_eq!(editor.palette.params().3, Duration::Eighth);
+        assert_eq!(editor.palette.params().1, Duration::Eighth);
         assert!(frets(&backend, 1, 0)[0].is_empty());
     }
 }

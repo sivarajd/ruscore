@@ -57,6 +57,147 @@ pub fn standard_drum_kit(score: &Score) -> Vec<PercussionInstrument> {
         .collect()
 }
 
+/// More General MIDI sounds with a usual place on the staff: `(MIDI key, name, staff position,
+/// notehead)`. They are not offered for note entry.
+const MORE_PIECES: [(u8, &str, i8, NoteHead); 9] = [
+    (35, "Acoustic Bass Drum", -4, NoteHead::Normal),
+    (39, "Hand Clap", 1, NoteHead::X),
+    (40, "Electric Snare", 1, NoteHead::Normal),
+    (43, "High Floor Tom", -2, NoteHead::Normal),
+    (48, "Hi-Mid Tom", 2, NoteHead::Normal),
+    (52, "China Cymbal", 8, NoteHead::X),
+    (55, "Splash Cymbal", 9, NoteHead::X),
+    (57, "Crash Cymbal 2", 7, NoteHead::X),
+    (59, "Ride Cymbal 2", 4, NoteHead::X),
+];
+
+/// Names of the hand percussion above the drum kit, from MIDI key 54.
+const HAND_PERCUSSION: [&str; 28] = [
+    "Tambourine",
+    "Splash Cymbal",
+    "Cowbell",
+    "Crash Cymbal 2",
+    "Vibraslap",
+    "Ride Cymbal 2",
+    "High Bongo",
+    "Low Bongo",
+    "Muted High Conga",
+    "Open High Conga",
+    "Low Conga",
+    "High Timbale",
+    "Low Timbale",
+    "High Agogo",
+    "Low Agogo",
+    "Cabasa",
+    "Maracas",
+    "Short Whistle",
+    "Long Whistle",
+    "Short Guiro",
+    "Long Guiro",
+    "Claves",
+    "High Woodblock",
+    "Low Woodblock",
+    "Muted Cuica",
+    "Open Cuica",
+    "Muted Triangle",
+    "Open Triangle",
+];
+
+/// Whether a kit piece is played with the feet, and so written with stems down.
+pub fn played_by_foot(midi_key: u8) -> bool {
+    matches!(midi_key, 35 | 36 | 44)
+}
+
+/// [`standard_drum_kit`] with a piece for each of `keys`. Those come first, because a chord
+/// member is known by its staff position alone.
+pub fn drum_kit_for(score: &Score, keys: &[u8]) -> Vec<PercussionInstrument> {
+    let mut kit = standard_drum_kit(score);
+    let prefix = kit[0].id.trim_end_matches(char::is_numeric).to_string();
+    let is = |piece: &PercussionInstrument, key: u8| piece.midi_unpitched == Some(key);
+    let add = |kit: &mut Vec<PercussionInstrument>, key: u8, name: String, position, head| {
+        let mut piece = PercussionInstrument::default();
+        piece.id = format!("{prefix}{key}");
+        piece.name = Some(name);
+        piece.midi_unpitched = Some(key);
+        piece.staff_position = Some(position);
+        piece.notehead = Some(head);
+        piece.preferred_voice = Some(if played_by_foot(key) { 2 } else { 1 });
+        kit.push(piece);
+    };
+    for (key, name, position, head) in MORE_PIECES {
+        if keys.contains(&key) {
+            add(&mut kit, key, name.to_string(), position, head);
+        }
+    }
+    for &key in keys {
+        if kit.iter().any(|piece| is(piece, key)) {
+            continue;
+        }
+        let taken = |position: i8| {
+            let used = |piece: &&PercussionInstrument| piece.midi_unpitched.is_some_and(|k| keys.contains(&k));
+            kit.iter().filter(used).any(|piece| piece.staff_position == Some(position))
+        };
+        let position = [2, 0, -2, 3, -1, 4, 5].into_iter().find(|p| !taken(*p)).unwrap_or(0);
+        let name = key.checked_sub(54).and_then(|i| HAND_PERCUSSION.get(usize::from(i)));
+        let name = name.map_or_else(|| format!("Percussion {key}"), |name| (*name).to_string());
+        add(&mut kit, key, name, position, NoteHead::X);
+    }
+    kit.sort_by_key(|piece| !piece.midi_unpitched.is_some_and(|key| keys.contains(&key)));
+    kit
+}
+
+/// Turn a note whose pitches are MIDI keys into one that plays those pieces of the part's kit.
+///
+/// Pieces drawn in the same place cannot both be in one chord. With `simplify` only one of them
+/// stays; without it such a note is left as it was, like one with a key outside the kit.
+/// Returns whether the note changed.
+pub fn note_from_drum_keys(part: &Part, note: &mut Note, simplify: bool) -> bool {
+    let kit = &part.percussion_instruments;
+    let piece = |pitch: &Pitch| kit.iter().find(|i| i.midi_unpitched.map(i16::from) == Some(pitch.to_midi()));
+    let Some(mut pieces) = note.pitches.iter().map(piece).collect::<Option<Vec<_>>>() else {
+        return false;
+    };
+    if note.is_rest || note.is_unpitched || pieces.is_empty() || pieces.iter().any(|p| p.staff_position.is_none()) {
+        return false;
+    }
+    let order: Vec<Option<u8>> = pieces.iter().map(|p| p.midi_unpitched).collect();
+    // Only the first can name its piece. The others are known by their staff position, so a
+    // piece that shares its position with another one goes first.
+    let shadowed = |p: &PercussionInstrument| {
+        let first = kit.iter().find(|i| i.staff_position == p.staff_position);
+        first.is_some_and(|i| i.id != p.id)
+    };
+    pieces.sort_by_key(|p| !shadowed(p));
+    let mut positions = Vec::new();
+    pieces.retain(|p| {
+        let new = !positions.contains(&p.staff_position);
+        positions.push(p.staff_position);
+        new
+    });
+    let mut changed = note.clone();
+    mark_as_piece(&mut changed, pieces[0]);
+    // A chord has one kind of notehead.
+    if pieces.iter().any(|p| p.notehead != pieces[0].notehead) {
+        changed.note_head = NoteHead::Normal;
+    }
+    changed.pitches = pieces.iter().map(|p| position_pitch(p.staff_position.unwrap_or(0))).collect();
+    if !simplify {
+        let exact = pieces.len() == order.len()
+            && (0..pieces.len()).all(|i| part.percussion_key(&changed, i) == pieces[i].midi_unpitched);
+        let moved = pieces.iter().map(|p| p.midi_unpitched).ne(order);
+        // Details kept for each pitch would end up at another one.
+        let details = !note.pitch_parentheses.is_empty()
+            || !note.pitch_tie_starts.is_empty()
+            || !note.pitch_tie_ends.is_empty()
+            || !note.pitch_fingerings.is_empty();
+        if !exact || (moved && details) {
+            return false;
+        }
+    }
+    *note = changed;
+    true
+}
+
 /// Note-entry letter (A-G) for a kit piece, identified by its General MIDI key.
 pub fn drum_shortcut(midi_key: u8) -> Option<char> {
     Some(match midi_key {

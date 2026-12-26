@@ -19,3 +19,6 @@ pdf-writer = "0.12"
 arboard = "3.7"
 rfd = "0.13"
 ruscore-lilypond = { path = "../ruscore-lilypond" }
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"

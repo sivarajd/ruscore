@@ -151,8 +151,6 @@ dependencies = [
 [[package]]
 name = "acorde-render-svg"
 version = "3.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d139536d95f82f15ceeba2642b2b72352521b7006b65efea5bac994c648e3013"
 dependencies = [
  "acorde-core",
  "acorde-layout",
@@ -3468,7 +3466,7 @@ dependencies = [
 
 [[package]]
 name = "ruscore"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "eframe",
  "resvg 0.44.0",
@@ -3478,17 +3476,18 @@ dependencies = [
 
 [[package]]
 name = "ruscore-audio"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "orchestrion",
  "oxisynth",
  "rodio",
  "ruscore-core",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "ruscore-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acorde-core",
  "serde_json",
@@ -3496,9 +3495,10 @@ dependencies = [
 
 [[package]]
 name = "ruscore-io"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acorde-io",
+ "midly",
  "roxmltree 0.21.3",
  "ruscore-core",
  "serde_json",
@@ -3507,36 +3507,38 @@ dependencies = [
 
 [[package]]
 name = "ruscore-layout"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acorde-layout",
 ]
 
 [[package]]
 name = "ruscore-lilypond"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ruscore-core",
 ]
 
 [[package]]
 name = "ruscore-render"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acorde-render-svg",
  "ruscore-core",
  "ruscore-layout",
  "rustybuzz 0.20.1",
+ "serde",
 ]
 
 [[package]]
 name = "ruscore-ui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arboard",
  "eframe",
  "egui",
  "pdf-writer",
+ "raw-window-handle 0.6.2",
  "resvg 0.44.0",
  "rfd",
  "ruscore-audio",

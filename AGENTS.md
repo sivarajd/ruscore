@@ -33,6 +33,8 @@
 - [ ] Undo/redo for delete (blocked by acorde-core 3.3 non-exhaustive API)
 - [ ] Accessibility labels + tooltips
 - [ ] Full playback-position highlighting (partial done: Transport shows position)
+- [ ] Split the synthesizer (`crates/orchestrion`) into a library of its own
+- [ ] Submit the changes in `vendor/acorde-render-svg` to its author (ask the user before contacting them)
 
 ## Useful Paths
 

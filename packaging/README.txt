@@ -3,7 +3,7 @@ RuScore
 
 RuScore is a light score editor that opens and saves MuseScore files.
 
-This is a beta. Keep a copy of any score that matters: RuScore does not support
+This is an alpha. Keep a copy of any score that matters: RuScore does not support
 everything a MuseScore file can hold. It warns you before saving would drop
 something.
 

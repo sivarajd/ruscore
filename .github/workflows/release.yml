@@ -1,4 +1,4 @@
-# Makes the downloads. A tag such as v0.1.0 also puts them in a draft release, which only becomes
+# Makes the downloads. A tag such as v0.2.0 also puts them in a draft release, which only becomes
 # public when someone publishes it. Started by hand, it only makes them, to try them out.
 name: Release
 
@@ -171,4 +171,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: >
           gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag
-          --draft --prerelease --title "RuScore ${GITHUB_REF_NAME#v} beta" --generate-notes
+          --draft --prerelease --title "RuScore ${GITHUB_REF_NAME#v} alpha" --generate-notes

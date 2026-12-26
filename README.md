@@ -2,6 +2,10 @@
 
 **MuseScore-compatible sheet music editor in Rust.**
 
+RuScore is a light score editor that opens and saves MuseScore files. It is an early alpha: keep a copy of any score that matters.
+
+**[Download it](https://github.com/sivarajd/ruscore/releases)** for Windows, Linux or macOS, and tell what went wrong in the [issues](https://github.com/sivarajd/ruscore/issues).
+
 ## Layout
 
 ```text
@@ -56,7 +60,7 @@ Work goes to `dev`, where a push runs nothing on GitHub. When a batch is ready, 
 
 ## Releases
 
-`.github/workflows/release.yml` makes the downloads with the scripts in `packaging/`: an installer and a portable `.zip` for Windows, a `.deb` and a `.tar.gz` for Linux, and a `.dmg` for macOS. Each contains the licenses of everything RuScore uses. Pushing a tag on `main` such as `v0.1.0`, which must match the version in `Cargo.toml`, puts them in a draft release on GitHub. Starting the workflow by hand only builds them.
+`.github/workflows/release.yml` makes the downloads with the scripts in `packaging/`: an installer and a portable `.zip` for Windows, a `.deb` and a `.tar.gz` for Linux, and a `.dmg` for macOS. Each contains the licenses of everything RuScore uses. Pushing a tag on `main` such as `v0.2.0`, which must match the version in `Cargo.toml`, puts them in a draft release on GitHub. Starting the workflow by hand only builds them.
 
 ## License
 
